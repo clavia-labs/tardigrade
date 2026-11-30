@@ -1,7 +1,7 @@
 import { RuntimeError } from "@clavia/tardigrade-core"
 import { createRequire } from "node:module"
 import { Effect } from "effect"
-import type { EventExporterOptions } from "../../shared/exporter"
+import type { EventExportWriter } from "../../shared/exporter"
 
 export function duckdbExportWriter(filename: string) {
   return Effect.gen(function* () {
@@ -32,7 +32,7 @@ export function duckdbExportWriter(filename: string) {
       catch: RuntimeError.from,
     }))
 
-    const write: EventExporterOptions["write"] = ({ thread, from, records }) => {
+    const write: EventExportWriter = ({ thread, from, records }) => {
       if (records.length === 0) return Effect.void
       return Effect.uninterruptible(Effect.tryPromise({
         try: async () => {

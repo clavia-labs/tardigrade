@@ -1,25 +1,25 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types"
-import { RuntimeError, scheduleWake, type ScheduledWake, type SchedulerTransaction, type ThreadCoordinate } from "@clavia/tardigrade-core"
+import { journalCall, RuntimeError, scheduleWake, type ScheduledWake, type SchedulerTransaction, type ThreadCoordinate } from "@clavia/tardigrade-core"
 import type { CloudflareAlarmOptions } from "@clavia/tardigrade-cloudflare/retry"
-import { SqliteClient } from "@effect/sql-sqlite-do"
 import { Cause, Clock, Effect, Exit } from "effect"
-import { DEFAULT_EXPORT_BATCH_SIZE, flushEventBatch, type EventExportBatch, type EventExportSource } from "../../shared/exporter"
-import { sqliteExportCursor } from "../../shared/exporter/cursor"
-import { DEFAULT_EXPORT_WORKER_POLICY, validateExportWorkerPolicy, type ExportWorkerPolicy } from "../../shared/exporter/policy"
+import { DEFAULT_EXPORT_BATCH_SIZE, exportPaused, flushEventBatch, type EventExportBatch, type EventExportSource } from "../../shared/exporter"
+import { DEFAULT_EXPORT_FROM, DEFAULT_EXPORT_WORKER_POLICY, exportRetryDelay, validateExportBatchSize, validateExportFrom, validateExportWorkerPolicy, type ExportFrom, type ExportWorkerPolicy } from "../../shared/exporter/policy"
 import { cloudflareSchedulerStorage } from "../scheduler"
 import { exportWakeId, readExportWake, recordExportWake } from "./wake"
 
 export interface CloudflareExporterOptions<Env> extends Partial<ExportWorkerPolicy> {
   readonly batchSize?: number
+  readonly from?: ExportFrom
   readonly write: (env: Env, batch: EventExportBatch) => Effect.Effect<void, Error>
 }
 
 export const cloudflareExporterPolicy = <Env>(options: CloudflareExporterOptions<Env>) => {
-  const { write, batchSize = DEFAULT_EXPORT_BATCH_SIZE, ...settings } = options
+  const { write, batchSize = DEFAULT_EXPORT_BATCH_SIZE, from = DEFAULT_EXPORT_FROM, ...settings } = options
   const policy = { ...DEFAULT_EXPORT_WORKER_POLICY, ...settings }
   Effect.runSync(validateExportWorkerPolicy(policy))
-  if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new RuntimeError("Export batch size must be a positive safe integer")
-  return { policy, batchSize, write }
+  Effect.runSync(validateExportBatchSize(batchSize))
+  Effect.runSync(validateExportFrom(from))
+  return { policy, batchSize, from, write }
 }
 
 export function cloudflareExporter<Env>(
@@ -27,15 +27,24 @@ export function cloudflareExporter<Env>(
   env: Env,
   storage: DurableObjectStorage,
   alarms: CloudflareAlarmOptions | undefined,
-  journal: () => Pick<EventExportSource, "readPosition" | "readRange">,
+  journal: () => EventExportSource,
   address: () => ThreadCoordinate,
 ) {
   const { batchSize, policy, write } = options
   const scheduler = cloudflareSchedulerStorage(storage, alarms)
-  const sqlite = SqliteClient.layer({ storage })
   let paused = false
   const record = (tx: SchedulerTransaction, head: number) =>
     paused ? Effect.void : recordExportWake(tx, policy, head)
+
+  const requestFlush = Effect.gen(function* () {
+    if (paused) return yield* exportPaused
+    const source = yield* journalCall(journal)
+    yield* source.exportCursor.read
+    const head = yield* journalCall(() => source.readPosition())
+    yield* scheduler.transaction(tx => Effect.suspend(() =>
+      paused ? exportPaused : recordExportWake(tx, policy, head, true),
+    ))
+  })
 
   const deliver = (wake: ScheduledWake) => Effect.gen(function* () {
     const target = yield* scheduler.transaction(tx => Effect.gen(function* () {
@@ -52,10 +61,9 @@ export function cloudflareExporter<Env>(
     const thread = address()
     const result = target.exhausted
       ? Exit.fail(new RuntimeError("Export attempt was interrupted"))
-      : yield* Effect.exit(Effect.gen(function* () {
-        const cursor = yield* sqliteExportCursor
-        return yield* flushEventBatch({ ...journal(), ...cursor }, batch => write(env, batch), thread, batchSize)
-      }).pipe(Effect.provide(sqlite)))
+      : yield* Effect.exit(journalCall(journal).pipe(
+        Effect.flatMap(source => flushEventBatch(source, batch => write(env, batch), thread, batchSize)),
+      ))
 
     const pause = Exit.isFailure(result) && target.attempts > policy.maxRetries
     if (pause) paused = true
@@ -75,7 +83,7 @@ export function cloudflareExporter<Env>(
         yield* tx.delete(exportWakeId)
         return
       }
-      const delay = Math.min(policy.retryDelayMs * 2 ** (target.attempts - 1), policy.maxRetryDelayMs)
+      const delay = exportRetryDelay(policy, target.attempts - 1)
       yield* scheduleWake(tx, { id: exportWakeId, dueAt: now + delay, target: pending })
     }))
 
@@ -84,5 +92,5 @@ export function cloudflareExporter<Env>(
     }
   })
 
-  return { record, deliver }
+  return { record, deliver, requestFlush }
 }

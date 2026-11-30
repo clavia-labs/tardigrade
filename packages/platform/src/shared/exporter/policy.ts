@@ -1,6 +1,14 @@
 import { RuntimeError } from "@clavia/tardigrade-core"
 import { Effect } from "effect"
 
+export type ExportFrom = "earliest" | "latest"
+
+export const DEFAULT_EXPORT_FROM: ExportFrom = "earliest"
+
+export const validateExportFrom = (from: ExportFrom) => from === "earliest" || from === "latest"
+  ? Effect.void
+  : Effect.fail(new RuntimeError('Export from must be "earliest" or "latest"'))
+
 export interface ExportWorkerPolicy {
   readonly idleMs: number
   readonly maxWaitMs: number
@@ -25,3 +33,10 @@ export const validateExportWorkerPolicy = (policy: ExportWorkerPolicy) => Effect
     }
   }
 })
+
+export const validateExportBatchSize = (size: number) => Number.isSafeInteger(size) && size > 0
+  ? Effect.void
+  : Effect.fail(new RuntimeError("Export batch size must be a positive safe integer"))
+
+export const exportRetryDelay = (policy: ExportWorkerPolicy, retries: number) =>
+  Math.min(policy.retryDelayMs * 2 ** retries, policy.maxRetryDelayMs)
