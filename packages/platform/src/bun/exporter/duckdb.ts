@@ -1,7 +1,6 @@
-import { RuntimeError } from "@clavia/tardigrade-core"
+import { EventExporter, RuntimeError } from "@clavia/tardigrade-core"
 import { createRequire } from "node:module"
 import { Effect, Layer } from "effect"
-import { EventExporter } from "../../shared/exporter/service"
 
 export function duckdbExporter(filename: string) {
   return Layer.effect(EventExporter, Effect.gen(function* () {

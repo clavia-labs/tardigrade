@@ -1,11 +1,10 @@
-import { journalCall, RuntimeError, type ThreadCoordinate } from "@clavia/tardigrade-core"
+import { EventExporter, journalCall, RuntimeError, type ThreadCoordinate } from "@clavia/tardigrade-core"
 import { Effect, Fiber, Layer, Scope, Semaphore } from "effect"
 import { existsSync } from "node:fs"
 import { bunThreadPath } from "../observe"
 import { flushEventBatch, type EventExportSource } from "../../shared/exporter"
 import { startExportWorker } from "./worker"
 import type { ExportOptions, resolveExportOptions } from "../../shared/exporter/policy"
-import { EventExporter } from "../../shared/exporter/service"
 
 export interface BunExporterOptions {
   readonly layer: Layer.Layer<EventExporter, Error>

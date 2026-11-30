@@ -1,8 +1,7 @@
 import { DurableObject } from "cloudflare:workers"
 import { Deferred, Effect, Layer } from "effect"
-import { RuntimeError } from "@clavia/tardigrade-core"
-import { cloudflareThreadName, host, type CloudflareObjectBindings, type EventExportBatch } from "../../../src/cloudflare"
-import { EventExporter } from "@clavia/tardigrade-platform/exporter"
+import { EventExporter, RuntimeError, type EventExportBatch } from "@clavia/tardigrade-core"
+import { cloudflareThreadName, host, type CloudflareObjectBindings } from "../../../src/cloudflare"
 import { checkpointActor } from "../atoms/checkpoint-actor"
 
 interface ExportSinkBinding {

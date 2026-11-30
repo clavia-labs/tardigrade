@@ -1,6 +1,5 @@
-import { journalCall, observeRecord, RuntimeError, type Journal, type ThreadCoordinate } from "@clavia/tardigrade-core"
+import { journalCall, observeRecord, RuntimeError, type EventExporter, type Journal, type ThreadCoordinate } from "@clavia/tardigrade-core"
 import { Effect } from "effect"
-import type { EventExporter } from "./service"
 
 export interface EventExportSource extends Pick<Journal<object>, "readPosition" | "readRange"> {
   readonly exportCursor: {

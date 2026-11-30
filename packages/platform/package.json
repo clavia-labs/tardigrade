@@ -7,7 +7,6 @@
     "./bun": "./src/bun/index.ts",
     "./boxd": "./src/boxd/index.ts",
     "./cloudflare": "./src/cloudflare/index.ts",
-    "./exporter": "./src/shared/exporter/service.ts",
     "./journal": "./src/shared/sql-journal.ts",
     "./workspace": "./src/shared/workspace/index.ts"
   },

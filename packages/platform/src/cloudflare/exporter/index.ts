@@ -1,10 +1,9 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types"
-import { journalCall, RuntimeError, scheduleWake, type ScheduledWake, type SchedulerTransaction, type ThreadCoordinate } from "@clavia/tardigrade-core"
+import { EventExporter, journalCall, RuntimeError, scheduleWake, type ScheduledWake, type SchedulerTransaction, type ThreadCoordinate } from "@clavia/tardigrade-core"
 import type { CloudflareAlarmOptions } from "@clavia/tardigrade-cloudflare/retry"
 import { Cause, Clock, Effect, Exit, Layer } from "effect"
 import { flushEventBatch, type EventExportSource } from "../../shared/exporter"
 import { exportRetryDelay, resolveExportOptions, type ExportOptions } from "../../shared/exporter/policy"
-import { EventExporter } from "../../shared/exporter/service"
 import { cloudflareSchedulerStorage } from "../scheduler"
 import { exportWakeId, readExportWake, recordExportWake } from "./wake"
 

@@ -1,4 +1,5 @@
-import type { ObservedRecord, ThreadCoordinate } from "@clavia/tardigrade-core"
+import type { ThreadCoordinate } from "../actor/thread"
+import type { ObservedRecord } from "./journal"
 import { Context, type Effect } from "effect"
 
 export interface EventExportBatch {
@@ -9,4 +10,4 @@ export interface EventExportBatch {
 
 export class EventExporter extends Context.Service<EventExporter, {
   readonly write: (batch: EventExportBatch) => Effect.Effect<void, Error>
-}>()("tardie/host/EventExporter") {}
+}>()("tardigrade/EventExporter") {}
