@@ -63,3 +63,6 @@ export { sqlIdempotencyStore } from "../shared/workspace/idempotency-store"
 export { objectStorageFromR2, DEFAULT_R2_OBJECT_PREFIX, DEFAULT_R2_MULTIPART_PART_BYTES, DEFAULT_R2_STAGING_PREFIX, R2_MIN_MULTIPART_PART_BYTES, R2_MAX_MULTIPART_PARTS, R2_MAX_UPLOAD_BYTES, type R2ObjectStorageOptions, type R2ObjectCacheOptions, type R2ObjectStreamOptions } from "@clavia/tardigrade-cloudflare/object-storage/r2"
 export { DEFAULT_WORKSPACE_NETWORK_POLICY, workspaceNetworkPolicy, type WorkspaceNetworkPolicy } from "./workspace"
 export { WorkspaceNetworkProxy } from "./workspace"
+
+export type { CloudflareExporterOptions } from "./exporter"
+export { DEFAULT_EXPORT_BATCH_SIZE, DEFAULT_EXPORT_FROM, DEFAULT_EXPORT_WORKER_POLICY, type ExportFrom, type ExportOptions, type ExportWorkerPolicy } from "../shared/exporter/policy"

@@ -1,4 +1,6 @@
 import { sqlLogSearch, type LogSearchIndexPolicy } from "./log-search"
+import { advanceExportCursor, createExportCursorTable, readExportCursor, seedExportCursor } from "./exporter/cursor"
+import type { ExportFrom } from "./exporter/policy"
 export { DEFAULT_LOG_SEARCH_INDEX_POLICY, type LogSearchIndexPolicy } from "./log-search"
 import { bridgeQuery, logQueryPolicy } from "./log-sql/bridge"
 import type { LogQueryEngine, LogQueryPolicy } from "./log-sql/types"
@@ -69,6 +71,7 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
   readonly scheduler?: { readonly alarm: typeof Alarm.Service; readonly deliver: (wake: ScheduledWake) => Effect.Effect<void, Error>; readonly policy?: Partial<SchedulerPolicy> | undefined } | undefined
   readonly limits?: SqlJournalLimits
   readonly layer: Layer.Layer<SqlClient.SqlClient, Error>
+  readonly exportFrom?: ExportFrom | undefined
   readonly flush?: Effect.Effect<void, Error>
   readonly acknowledge?: (write: () => undefined) => Effect.Effect<void, Error>
   readonly transaction?: <Value>(work: () => Value) => Value
@@ -113,6 +116,7 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
     // TODO: drop these statements once no database holds tables written by 0.49.0 to 0.50.0 checkpoint trees.
     for (const table of ["grove_nodes", "grove_chunks", "grove_owners", "checkpoint_trees"]) yield* sql.unsafe(`DROP TABLE IF EXISTS ${table}`)
     if (options.scheduler) yield* initializeSqlScheduler(sql)
+    if (options.exportFrom) yield* createExportCursorTable(sql)
     let complete = false
     while (!complete) complete = yield* transaction(sql, Effect.gen(function* () {
       const indexed = yield* sql<{ position: number }>`SELECT position FROM experimental_invocation_index WHERE actor = ${options.actor}`
@@ -181,6 +185,7 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
       const rows = yield* sql<{ seq: number }>`SELECT seq FROM experimental_events WHERE actor = ${options.actor} ORDER BY seq DESC LIMIT 1`
       const count = rows.length === 0 ? 0 : rows[0]!.seq + 1
       if (count !== expectedLength) return yield* Effect.fail(new JournalConflict(`Journal conflict for ${options.actor}: expected ${expectedLength}, found ${String(count)}`))
+      if (options.exportFrom === "latest" && events.length) yield* seedExportCursor(sql, expectedLength)
       for (const [index, event] of encoded.entries()) {
         yield* sql`INSERT INTO experimental_events (actor, seq, event) VALUES (${options.actor}, ${expectedLength + index}, ${event.text})`
         for (const chunk of event.chunks) yield* sql`INSERT INTO experimental_event_chunks (actor, seq, ordinal, payload) VALUES (${options.actor}, ${expectedLength + index}, ${chunk.ordinal}, ${chunk.payload})`
@@ -215,6 +220,24 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
     if (!Number.isSafeInteger(position) || position < 0) return yield* Effect.fail(new RuntimeError("Invalid journal position"))
     return position
   })
+  const exportCursor = {
+    read: Effect.gen(function* () {
+      if (!options.exportFrom) return yield* Effect.fail(new RuntimeError("Event export is unavailable for this journal"))
+      const sql = yield* client
+      const stored = yield* readExportCursor(sql)
+      if (stored !== undefined) return stored
+      return yield* transaction(sql, Effect.gen(function* () {
+        const initial = options.exportFrom === "latest" ? yield* readPosition : 0
+        yield* seedExportCursor(sql, initial)
+        const position = yield* readExportCursor(sql)
+        if (position === undefined) return yield* Effect.fail(new RuntimeError("Export cursor is missing"))
+        return position
+      }))
+    }),
+    advance: (expected: number, next: number) => client.pipe(
+      Effect.flatMap(sql => advanceExportCursor(sql, expected, next)),
+    ),
+  }
   const readRange = (from: number, to: number) => Effect.gen(function* () {
     if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from) return yield* Effect.fail(new RuntimeError("Invalid journal range"))
     const sql = yield* client
@@ -358,6 +381,7 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
       runSynchronous(familyIndex.prepare(sql, family, length))
       return runSynchronous(familyIndex.readKeys(sql, family, after, limit, position))
     },
+    exportCursor,
     read: () => runSynchronous(access.read),
     readAfter: (position: number) => runSynchronous(access.readAfter(position)),
     readBefore: (position: number) => runSynchronous(access.readBefore(position)),

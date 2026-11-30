@@ -54,6 +54,7 @@ export const REQUIRED_PUBLISH_DEPENDENCIES = [
   "just-bash",
   "@cloudflare/sandbox",
   "@cfworker/json-schema",
+  "@duckdb/node-api",
   "@effect/platform-bun",
   "@effect/platform-node-shared",
   "@effect/sql-sqlite-bun",

@@ -66,7 +66,10 @@
       {
         "name": "CHECKPOINT_MIXED_THREADS",
         "class_name": "MixedCheckpointThreadDO"
-      }
+      },
+      { "name": "EXPORT_ACTORS", "class_name": "ExportActorDO" },
+      { "name": "EXPORT_THREADS", "class_name": "ExportThreadDO" },
+      { "name": "EXPORT_SINKS", "class_name": "ExportSinkDO" }
     ]
   },
   "migrations": [
@@ -89,7 +92,10 @@
         "FamilyCheckpointActorDO",
         "FamilyCheckpointThreadDO",
         "MixedCheckpointActorDO",
-        "MixedCheckpointThreadDO"
+        "MixedCheckpointThreadDO",
+        "ExportActorDO",
+        "ExportThreadDO",
+        "ExportSinkDO"
       ]
     }
   ],
