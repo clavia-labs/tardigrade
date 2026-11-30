@@ -1,14 +1,15 @@
 import { bunLogQueryEngine } from "./log-sql"
-import { RuntimeError, Scheduler, type ActorMethods, createThreadHost, type ThreadStorage, type SchedulerPolicy, RemoteBackup } from "@clavia/tardigrade-core"
+import { RuntimeError, Scheduler, type ActorMethods, createThreadHost, type ThreadCoordinate, type ThreadStorage, type SchedulerPolicy, RemoteBackup } from "@clavia/tardigrade-core"
 import { bunAlarm } from "./alarm"
 import { bunSupervisorPath, bunThreadPath } from "./observe"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
-import { Effect, ManagedRuntime, Semaphore, Exit, Layer } from "effect"
+import { Effect, ManagedRuntime, Semaphore, Exit, Layer, Scope } from "effect"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import { DEFAULT_CHECKPOINT_CHUNK_BYTES, validateCheckpointChunkBytes } from "../shared/checkpoint/chunks"
 import { sqlJournal, type CheckpointChunkOptions, type JournalRecordOptions } from "../shared/sql-journal"
 import { captureHostCheckpoint, type CheckpointPolicy } from "./backup"
+import { startBunExporter, type BunExporterOptions } from "./exporter/host"
 
 // bunJournal opens a SQLite event journal; its caller closes it after closing the actor.
 export function bunJournal<Event extends object>(options: SqliteClient.SqliteClientConfig & CheckpointChunkOptions & JournalRecordOptions & { readonly actor: string; readonly scheduler?: Parameters<typeof sqlJournal<Event>>[0]["scheduler"] }) {
@@ -30,10 +31,12 @@ export function createBunHost<Event extends object, Services, State, Contracts e
   readonly sqlite?: Omit<SqliteClient.SqliteClientConfig, "filename">
   readonly backup?: Layer.Layer<RemoteBackup, Error>
   readonly checkpoint?: Partial<CheckpointPolicy>
+  readonly exporter?: BunExporterOptions
 }) {
   return Effect.gen(function* () {
     yield* Effect.try({ try: () => validateCheckpointChunkBytes(options.checkpointChunkBytes ?? DEFAULT_CHECKPOINT_CHUNK_BYTES), catch: RuntimeError.from })
     const schedulers = new Map<string, typeof Scheduler.Service>()
+    const threadJournals = new Map<string, ReturnType<typeof bunJournal<Event>>>()
     const connections = new Set<Effect.Effect<void, Error>>()
     const journal = <Entry extends object>(filename: string, actor: string, target?: { actor: string; instance: string; thread: string }) => {
       mkdirSync(dirname(filename), { recursive: true })
@@ -47,30 +50,68 @@ export function createBunHost<Event extends object, Services, State, Contracts e
       connections.add(opened.close)
       return opened
     }
+    const threadJournal = (coordinate: ThreadCoordinate) => {
+      const key = JSON.stringify([coordinate.actor, coordinate.instance, coordinate.thread])
+      let opened = threadJournals.get(key)
+      if (!opened) {
+        opened = journal<Event>(bunThreadPath(options.storage, coordinate), "events", coordinate)
+        threadJournals.set(key, opened)
+      }
+      return opened
+    }
     const storage: ThreadStorage<Event> = {
       supervisor: (actor, instance) => journal(bunSupervisorPath(options.storage, actor, instance), "supervisor"),
-      thread: coordinate => journal(bunThreadPath(options.storage, coordinate), "events", coordinate),
+      thread: threadJournal,
       close: Effect.gen(function* () {
+        threadJournals.clear()
         const results = yield* Effect.forEach(connections, close => Effect.exit(close))
         connections.clear()
         const failure = results.find(Exit.isFailure)
         if (failure && Exit.isFailure(failure)) return yield* Effect.failCause(failure.cause)
       }),
     }
-    const host = createThreadHost({ ...options, storage, services: (coordinate, runtime) => {
-      const scheduler = schedulers.get(JSON.stringify([coordinate.actor, coordinate.instance, coordinate.thread]))
-      const services = options.services(coordinate, runtime)
-      return scheduler ? services.pipe(Layer.provideMerge(Layer.succeed(Scheduler, scheduler))) : services
-    } })
-    const runtime = options.backup ? ManagedRuntime.make(options.backup) : undefined
     const lock = yield* Semaphore.make(1)
     let closed = false
+    let exporter: Effect.Success<ReturnType<typeof startBunExporter>> | undefined
+    const host = createThreadHost({ ...options, storage, services: (coordinate, runtime) => {
+      const scheduler = schedulers.get(JSON.stringify([coordinate.actor, coordinate.instance, coordinate.thread]))
+      const application = options.services(coordinate, runtime)
+      const services = scheduler ? application.pipe(Layer.provideMerge(Layer.succeed(Scheduler, scheduler))) : application
+      const active = exporter
+      return active
+        ? services.pipe(Layer.provideMerge(Layer.effectDiscard(runtime.onCommit(Effect.suspend(() =>
+          closed ? Effect.void : active.notify(coordinate),
+        )))))
+        : services
+    } })
+    const exportScope = options.exporter ? yield* Scope.make() : undefined
+    if (options.exporter && exportScope) {
+      exporter = yield* startBunExporter(options.exporter, {
+        directory: options.storage,
+        ...(options.sqlite ? { sqlite: options.sqlite } : {}),
+        journal: threadJournal,
+      }).pipe(
+        Scope.provide(exportScope),
+        Effect.onExit(exit => Exit.isFailure(exit)
+          ? Scope.close(exportScope, exit).pipe(Effect.onExit(() => host.close))
+          : Effect.void),
+      )
+    }
+    const runtime = options.backup ? ManagedRuntime.make(options.backup) : undefined
+    const closeExporter = exportScope ? Scope.close(exportScope, Exit.succeed(undefined)) : Effect.void
     const closing = yield* Effect.cached(Effect.gen(function* () {
       closed = true
-      yield* lock.withPermit(host.close).pipe(Effect.ensuring(runtime?.disposeEffect ?? Effect.void))
+      yield* lock.withPermit(closeExporter.pipe(Effect.onExit(() => host.close))).pipe(Effect.ensuring(runtime?.disposeEffect ?? Effect.void))
     }).pipe(Effect.uninterruptible))
+    const active = exporter
     return {
       ...host,
+      exporter: active && {
+        policy: active.policy,
+        flush: (target: Pick<ThreadCoordinate, "instance" | "thread">) => Effect.suspend(() =>
+          closed ? Effect.fail(new RuntimeError("Bun host is closed")) : active.flush({ ...target, actor: host.actor }),
+        ),
+      },
       backup: lock.withPermit(Effect.gen(function* () {
         if (closed) return yield* Effect.fail(new RuntimeError("Bun host is closed"))
         if (!runtime) return yield* Effect.fail(new RuntimeError("No backup layer was supplied"))

@@ -18,6 +18,7 @@
     "@clavia/tardigrade-libraries": "workspace:*",
     "@clavia/tardigrade-worker-loader": "workspace:*",
     "@cloudflare/sandbox": "1.0.3",
+    "@duckdb/node-api": "2.0.1-r.1",
     "@effect/platform-bun": "4.1.2",
     "@effect/sql-sqlite-bun": "4.1.2",
     "@effect/sql-sqlite-do": "4.1.2",
