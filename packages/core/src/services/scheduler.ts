@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Schema, Semaphore } from "effect"
+import { Clock, Context, Effect, HashSet, Ref, Schema } from "effect"
 import type { Alarm } from "./alarm"
 import { RuntimeError } from "../runtime/effects"
 
@@ -61,29 +61,40 @@ export function createScheduler(options: {
 }) {
   const policy = { ...DEFAULT_SCHEDULER_POLICY, ...options.policy }
   for (const [key, value] of Object.entries(policy)) if (!Number.isSafeInteger(value) || value < 1) throw new RuntimeError(`Scheduler ${key} must be a positive safe integer`)
-  const lock = Semaphore.makeUnsafe(1)
+  const inFlight = Ref.makeUnsafe(HashSet.empty<string>())
+  const dispatch = (entry: ScheduledWake) => Effect.acquireUseRelease(
+    Ref.modify(inFlight, ids => HashSet.has(ids, entry.id)
+      ? [false, ids]
+      : [true, HashSet.add(ids, entry.id)]),
+    acquired => Effect.gen(function* () {
+      const claimed = yield* options.storage.transaction(tx => Effect.gen(function* () {
+        const current = yield* tx.get(entry.id)
+        const now = yield* Clock.currentTimeMillis
+        if (!current || current.generation !== entry.generation || current.nextWakeAt > now) return undefined
+        yield* tx.put({ ...current, nextWakeAt: now + policy.deliveryRetryMs })
+        return acquired ? current : undefined
+      }))
+      if (!claimed) return
+      const result = yield* Effect.exit(options.deliver(claimed).pipe(Effect.timeout(policy.deliveryTimeoutMs)))
+      if (result._tag === "Success") {
+        yield* options.storage.transaction(tx => Effect.gen(function* () {
+          const current = yield* tx.get(claimed.id)
+          if (current?.generation === claimed.generation) yield* tx.delete(claimed.id)
+        }))
+      }
+    }),
+    acquired => acquired ? Ref.update(inFlight, HashSet.remove(entry.id)) : Effect.void,
+  )
   return {
     policy,
     schedule: (request: WakeRequest) => options.storage.transaction(tx => scheduleWake(tx, request)),
     cancel: (id: string) => options.storage.transaction(tx => cancelWake(tx, id)),
     restore: options.storage.transaction(() => Effect.void),
-    alarm: lock.withPermit(Effect.gen(function* () {
+    alarm: Effect.gen(function* () {
       const entries = yield* options.storage.transaction(tx => tx.list)
-      for (const entry of entries.values()) {
-        const claimed = yield* options.storage.transaction(tx => Effect.gen(function* () {
-          const current = yield* tx.get(entry.id)
-          const now = yield* Clock.currentTimeMillis
-          if (!current || current.generation !== entry.generation || current.nextWakeAt > now) return undefined
-          yield* tx.put({ ...current, nextWakeAt: now + policy.deliveryRetryMs })
-          return current
-        }))
-        if (!claimed) continue
-        const result = yield* Effect.exit(options.deliver(claimed).pipe(Effect.timeout(policy.deliveryTimeoutMs)))
-        yield* options.storage.transaction(tx => Effect.gen(function* () {
-          const current = yield* tx.get(claimed.id)
-          if (result._tag === "Success" && current?.generation === claimed.generation) yield* tx.delete(claimed.id)
-        }))
-      }
-    })),
+      const now = yield* Clock.currentTimeMillis
+      const due = [...entries.values()].filter(entry => entry.nextWakeAt <= now)
+      yield* Effect.forEach(due, dispatch, { concurrency: "unbounded", discard: true })
+    }),
   }
 }
