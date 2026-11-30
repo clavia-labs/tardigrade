@@ -1,7 +1,7 @@
 import type { ThreadCoordinate } from "@clavia/tardigrade-core"
 import { Clock, Duration, Effect, Queue } from "effect"
 import type { EventExportResult } from "../../shared/exporter"
-import { DEFAULT_EXPORT_WORKER_POLICY, exportRetryDelay, validateExportWorkerPolicy, type ExportWorkerPolicy } from "../../shared/exporter/policy"
+import { exportRetryDelay, type ExportWorkerPolicy } from "../../shared/exporter/policy"
 
 interface PendingThread {
   readonly thread: ThreadCoordinate
@@ -14,11 +14,9 @@ const threadKey = (thread: ThreadCoordinate) => JSON.stringify([thread.actor, th
 
 export function startExportWorker(
   flush: (thread: ThreadCoordinate) => Effect.Effect<EventExportResult, Error>,
-  options: Partial<ExportWorkerPolicy> = {},
+  policy: ExportWorkerPolicy,
 ) {
-  const policy = { ...DEFAULT_EXPORT_WORKER_POLICY, ...options }
   return Effect.gen(function* () {
-    yield* validateExportWorkerPolicy(policy)
     const wake = yield* Effect.acquireRelease(Queue.sliding<void>(1), Queue.shutdown)
     const pending = new Map<string, PendingThread>()
     const paused = new Set<string>()
@@ -83,6 +81,6 @@ export function startExportWorker(
       }
     }))
 
-    return { policy, notify }
+    return { notify }
   })
 }

@@ -294,7 +294,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
     })
     private address() { if (!this.coordinate) throw new RuntimeError("Thread DO is not provisioned"); return this.coordinate }
     private storage() {
-      if (!this.journal) this.journal = objectJournal({ storage: this.ctx.storage, key: "events", logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, target: this.address(), watchdog: this.watchdog, exportFrom: exportOptions?.from, ...(this.exporter ? { exportCommit: this.exporter.record } : {}), ...(options.alarms ? { alarms: options.alarms } : {}) })
+      if (!this.journal) this.journal = objectJournal({ storage: this.ctx.storage, key: "events", logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, target: this.address(), watchdog: this.watchdog, exportFrom: exportOptions?.policy.from, ...(this.exporter ? { exportCommit: this.exporter.record } : {}), ...(options.alarms ? { alarms: options.alarms } : {}) })
       return this.journal
     }
     async provision(input: ThreadCreated, initialState?: InitialState): Promise<void> {

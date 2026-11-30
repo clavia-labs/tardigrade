@@ -2,26 +2,21 @@ import type { DurableObjectStorage } from "@cloudflare/workers-types"
 import { journalCall, RuntimeError, scheduleWake, type ScheduledWake, type SchedulerTransaction, type ThreadCoordinate } from "@clavia/tardigrade-core"
 import type { CloudflareAlarmOptions } from "@clavia/tardigrade-cloudflare/retry"
 import { Cause, Clock, Effect, Exit, Layer } from "effect"
-import { DEFAULT_EXPORT_BATCH_SIZE, flushEventBatch, type EventExportSource } from "../../shared/exporter"
-import { DEFAULT_EXPORT_FROM, DEFAULT_EXPORT_WORKER_POLICY, exportRetryDelay, validateExportBatchSize, validateExportFrom, validateExportWorkerPolicy, type ExportFrom, type ExportWorkerPolicy } from "../../shared/exporter/policy"
+import { flushEventBatch, type EventExportSource } from "../../shared/exporter"
+import { exportRetryDelay, resolveExportOptions, type ExportOptions } from "../../shared/exporter/policy"
 import { EventExporter } from "../../shared/exporter/service"
 import { cloudflareSchedulerStorage } from "../scheduler"
 import { exportWakeId, readExportWake, recordExportWake } from "./wake"
 
-export interface CloudflareExporterOptions<Env> extends Partial<ExportWorkerPolicy> {
-  readonly batchSize?: number
-  readonly from?: ExportFrom
+export interface CloudflareExporterOptions<Env> {
+  readonly options?: ExportOptions
   readonly layer: (env: Env) => Layer.Layer<EventExporter, Error>
 }
 
-export const cloudflareExporterPolicy = <Env>(options: CloudflareExporterOptions<Env>) => {
-  const { layer, batchSize = DEFAULT_EXPORT_BATCH_SIZE, from = DEFAULT_EXPORT_FROM, ...settings } = options
-  const policy = { ...DEFAULT_EXPORT_WORKER_POLICY, ...settings }
-  Effect.runSync(validateExportWorkerPolicy(policy))
-  Effect.runSync(validateExportBatchSize(batchSize))
-  Effect.runSync(validateExportFrom(from))
-  return { policy, batchSize, from, layer }
-}
+export const cloudflareExporterPolicy = <Env>(options: CloudflareExporterOptions<Env>) => ({
+  layer: options.layer,
+  policy: Effect.runSync(resolveExportOptions(options.options)),
+})
 
 export function cloudflareExporter<Env>(
   options: ReturnType<typeof cloudflareExporterPolicy<Env>>,
@@ -31,7 +26,7 @@ export function cloudflareExporter<Env>(
   journal: () => EventExportSource,
   address: () => ThreadCoordinate,
 ) {
-  const { batchSize, policy } = options
+  const { policy } = options
   const scheduler = cloudflareSchedulerStorage(storage, alarms)
   let paused = false
   const record = (tx: SchedulerTransaction, head: number) =>
@@ -58,7 +53,7 @@ export function cloudflareExporter<Env>(
     const result = target.exhausted
       ? Exit.fail(new RuntimeError("Export attempt was interrupted"))
       : yield* Effect.exit(journalCall(journal).pipe(
-        Effect.flatMap(source => flushEventBatch(source, write, thread, batchSize)),
+        Effect.flatMap(source => flushEventBatch(source, write, thread, policy.batchSize)),
       ))
 
     const pause = Exit.isFailure(result) && target.attempts > policy.maxRetries

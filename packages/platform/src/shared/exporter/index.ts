@@ -2,8 +2,6 @@ import { journalCall, observeRecord, RuntimeError, type Journal, type ThreadCoor
 import { Effect } from "effect"
 import type { EventExporter } from "./service"
 
-export const DEFAULT_EXPORT_BATCH_SIZE = 100
-
 export interface EventExportSource extends Pick<Journal<object>, "readPosition" | "readRange"> {
   readonly exportCursor: {
     readonly read: Effect.Effect<number, Error>

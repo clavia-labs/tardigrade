@@ -21,11 +21,13 @@ export const exportMaxRetries = 1
 const worker = host(checkpointActor("regular"), {
   layer: Layer.empty,
   exporter: {
-    batchSize: 1,
-    idleMs: 50,
-    maxWaitMs: 100,
-    retryDelayMs: 25,
-    maxRetries: exportMaxRetries,
+    options: {
+      batchSize: 1,
+      idleMs: 50,
+      maxWaitMs: 100,
+      retryDelayMs: 25,
+      maxRetries: exportMaxRetries,
+    },
     layer: (env: ExportSinkBinding) => Layer.succeed(EventExporter, {
       write: batch => Effect.tryPromise({
         try: () => env.EXPORT_SINKS.getByName(cloudflareThreadName(batch.thread)).write(batch),

@@ -65,6 +65,5 @@ export { DEFAULT_WORKSPACE_NETWORK_POLICY, workspaceNetworkPolicy, type Workspac
 export { WorkspaceNetworkProxy } from "./workspace"
 
 export type { CloudflareExporterOptions } from "./exporter"
-export { DEFAULT_EXPORT_BATCH_SIZE } from "../shared/exporter"
 export type { EventExportBatch } from "../shared/exporter/service"
-export { DEFAULT_EXPORT_FROM, DEFAULT_EXPORT_WORKER_POLICY, type ExportFrom, type ExportWorkerPolicy } from "../shared/exporter/policy"
+export { DEFAULT_EXPORT_BATCH_SIZE, DEFAULT_EXPORT_FROM, DEFAULT_EXPORT_WORKER_POLICY, type ExportFrom, type ExportOptions, type ExportWorkerPolicy } from "../shared/exporter/policy"

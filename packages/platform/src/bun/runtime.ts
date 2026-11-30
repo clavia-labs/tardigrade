@@ -10,7 +10,7 @@ import { DEFAULT_CHECKPOINT_CHUNK_BYTES, validateCheckpointChunkBytes } from "..
 import { sqlJournal, type CheckpointChunkOptions, type JournalRecordOptions } from "../shared/sql-journal"
 import { captureHostCheckpoint, type CheckpointPolicy } from "./backup"
 import { startBunExporter, type BunExporterOptions } from "./exporter/host"
-import { DEFAULT_EXPORT_FROM, type ExportFrom } from "../shared/exporter/policy"
+import { resolveExportOptions, type ExportFrom } from "../shared/exporter/policy"
 
 // bunJournal opens a SQLite event journal; its caller closes it after closing the actor.
 export function bunJournal<Event extends object>(options: SqliteClient.SqliteClientConfig & CheckpointChunkOptions & JournalRecordOptions & { readonly actor: string; readonly exportFrom?: ExportFrom | undefined; readonly scheduler?: Parameters<typeof sqlJournal<Event>>[0]["scheduler"] }) {
@@ -36,14 +36,14 @@ export function createBunHost<Event extends object, Services, State, Contracts e
 }) {
   return Effect.gen(function* () {
     yield* Effect.try({ try: () => validateCheckpointChunkBytes(options.checkpointChunkBytes ?? DEFAULT_CHECKPOINT_CHUNK_BYTES), catch: RuntimeError.from })
-    const exportFrom = options.exporter && (options.exporter.from ?? DEFAULT_EXPORT_FROM)
+    const exportPolicy = options.exporter ? yield* resolveExportOptions(options.exporter.options) : undefined
     const schedulers = new Map<string, typeof Scheduler.Service>()
     const threadJournals = new Map<string, ReturnType<typeof bunJournal<Event>>>()
     const connections = new Set<Effect.Effect<void, Error>>()
     const journal = <Entry extends object>(filename: string, actor: string, target?: { actor: string; instance: string; thread: string }) => {
       mkdirSync(dirname(filename), { recursive: true })
       const alarm: ReturnType<typeof bunAlarm> | undefined = target ? bunAlarm(Effect.suspend(() => opened.scheduler!.alarm), { retryIntervalMs: options.scheduler?.deliveryRetryMs }) : undefined
-      const opened: ReturnType<typeof bunJournal<Entry>> = bunJournal<Entry>({ ...options.sqlite, filename, actor, logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, exportFrom: target ? exportFrom : undefined, ...(alarm ? { scheduler: {
+      const opened: ReturnType<typeof bunJournal<Entry>> = bunJournal<Entry>({ ...options.sqlite, filename, actor, logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, exportFrom: target ? exportPolicy?.from : undefined, ...(alarm ? { scheduler: {
         alarm: alarm.alarm, policy: options.scheduler,
         deliver: () => Effect.suspend(() => host.getThread(target!).pipe(Effect.flatMap(thread => thread ? thread.resume : Effect.fail(new RuntimeError("Scheduled thread was not found"))))),
       } } : {}) })
@@ -87,8 +87,8 @@ export function createBunHost<Event extends object, Services, State, Contracts e
         : services
     } })
     const exportScope = options.exporter ? yield* Scope.make() : undefined
-    if (options.exporter && exportScope) {
-      exporter = yield* startBunExporter(options.exporter, {
+    if (options.exporter && exportScope && exportPolicy) {
+      exporter = yield* startBunExporter(options.exporter.layer, exportPolicy, {
         directory: options.storage,
         journal: threadJournal,
       }).pipe(
