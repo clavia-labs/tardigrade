@@ -1,10 +1,13 @@
 import { RuntimeError } from "@clavia/tardigrade-core"
 import { createRequire } from "node:module"
-import { Effect } from "effect"
-import type { EventExportWriter } from "../../shared/exporter"
+import { Effect, Layer } from "effect"
+import { EventExporter } from "../../shared/exporter/service"
 
-export function duckdbExportWriter(filename: string) {
-  return Effect.gen(function* () {
+export function duckdbExporter(filename: string) {
+  return Layer.effect(EventExporter, Effect.gen(function* () {
+    if (!filename.trim() || filename === ":memory:") {
+      return yield* Effect.fail(new RuntimeError("The exporter requires a DuckDB file"))
+    }
     const load = createRequire(import.meta.url)
     const { DuckDBInstance, listValue } = yield* Effect.try({
       try: () => load("@duckdb/node-api") as typeof import("@duckdb/node-api"),
@@ -32,7 +35,7 @@ export function duckdbExportWriter(filename: string) {
       catch: RuntimeError.from,
     }))
 
-    const write: EventExportWriter = ({ thread, from, records }) => {
+    const write: typeof EventExporter.Service.write = ({ thread, from, records }) => {
       if (records.length === 0) return Effect.void
       return Effect.uninterruptible(Effect.tryPromise({
         try: async () => {
@@ -47,6 +50,6 @@ export function duckdbExportWriter(filename: string) {
         catch: RuntimeError.from,
       }))
     }
-    return write
-  })
+    return { write }
+  }))
 }

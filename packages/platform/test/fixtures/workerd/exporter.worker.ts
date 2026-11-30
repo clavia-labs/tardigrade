@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers"
 import { Deferred, Effect, Layer } from "effect"
 import { RuntimeError } from "@clavia/tardigrade-core"
 import { cloudflareThreadName, host, type CloudflareObjectBindings, type EventExportBatch } from "../../../src/cloudflare"
+import { EventExporter } from "@clavia/tardigrade-platform/exporter"
 import { checkpointActor } from "../atoms/checkpoint-actor"
 
 interface ExportSinkBinding {
@@ -25,9 +26,11 @@ const worker = host(checkpointActor("regular"), {
     maxWaitMs: 100,
     retryDelayMs: 25,
     maxRetries: exportMaxRetries,
-    write: (env: ExportSinkBinding, batch) => Effect.tryPromise({
-      try: () => env.EXPORT_SINKS.getByName(cloudflareThreadName(batch.thread)).write(batch),
-      catch: RuntimeError.from,
+    layer: (env: ExportSinkBinding) => Layer.succeed(EventExporter, {
+      write: batch => Effect.tryPromise({
+        try: () => env.EXPORT_SINKS.getByName(cloudflareThreadName(batch.thread)).write(batch),
+        catch: RuntimeError.from,
+      }),
     }),
   },
 })

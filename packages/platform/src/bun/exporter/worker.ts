@@ -1,6 +1,6 @@
 import type { ThreadCoordinate } from "@clavia/tardigrade-core"
 import { Clock, Duration, Effect, Queue } from "effect"
-import { exportPaused, type EventExportResult } from "../../shared/exporter"
+import type { EventExportResult } from "../../shared/exporter"
 import { DEFAULT_EXPORT_WORKER_POLICY, exportRetryDelay, validateExportWorkerPolicy, type ExportWorkerPolicy } from "../../shared/exporter/policy"
 
 interface PendingThread {
@@ -30,18 +30,17 @@ export function startExportWorker(
         pending.set(key, { thread, dueAt: now + delay, maxAt: null, retries })
       }))
 
-    const notify = (thread: ThreadCoordinate, immediate: boolean) => Effect.gen(function* () {
+    const notify = (thread: ThreadCoordinate) => Effect.gen(function* () {
       const now = yield* Clock.monotonicTimeNanos
       const key = threadKey(thread)
-      if (paused.has(key)) return false
+      if (paused.has(key)) return
       const current = pending.get(key)
-      if (current && (current.maxAt === null || current.dueAt <= now)) return true
-      const maxAt = immediate ? null : current?.maxAt ?? now + maxWait
+      if (current && (current.maxAt === null || current.dueAt <= now)) return
+      const maxAt = current?.maxAt ?? now + maxWait
       const idleAt = now + idle
-      const dueAt = maxAt === null ? now : idleAt < maxAt ? idleAt : maxAt
+      const dueAt = idleAt < maxAt ? idleAt : maxAt
       pending.set(key, { thread, dueAt, maxAt, retries: 0 })
       yield* Queue.offer(wake, undefined)
-      return true
     })
 
     yield* Effect.forkScoped(Effect.gen(function* () {
@@ -84,12 +83,6 @@ export function startExportWorker(
       }
     }))
 
-    return {
-      policy,
-      notify: (thread: ThreadCoordinate) => notify(thread, false).pipe(Effect.asVoid),
-      requestFlush: (thread: ThreadCoordinate) => notify(thread, true).pipe(
-        Effect.flatMap(accepted => accepted ? Effect.void : exportPaused),
-      ),
-    }
+    return { policy, notify }
   })
 }

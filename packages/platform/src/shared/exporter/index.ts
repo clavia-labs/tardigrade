@@ -1,4 +1,4 @@
-import { journalCall, observeRecord, RuntimeError, type Journal, type ObservedRecord, type ThreadCoordinate } from "@clavia/tardigrade-core"
+import { journalCall, observeRecord, RuntimeError, type Journal, type ThreadCoordinate } from "@clavia/tardigrade-core"
 import { Effect } from "effect"
 import type { EventExporter } from "./service"
 
@@ -11,12 +11,6 @@ export interface EventExportSource extends Pick<Journal<object>, "readPosition" 
   }
 }
 
-export interface EventExportBatch {
-  readonly thread: ThreadCoordinate
-  readonly from: number
-  readonly records: readonly ObservedRecord<object>[]
-}
-
 export interface EventExportResult {
   readonly exported: number
   readonly nextPosition: number
@@ -24,15 +18,7 @@ export interface EventExportResult {
   readonly batchSize: number
 }
 
-export type EventExportWriter = (batch: EventExportBatch) => Effect.Effect<void, Error>
-
-export const unavailableExporter: typeof EventExporter.Service = {
-  requestFlush: Effect.fail(new RuntimeError("Event export is unavailable in this runtime")),
-}
-
-export const exportPaused = Effect.fail(new RuntimeError("Event export is paused for this thread"))
-
-export const flushEventBatch = (source: EventExportSource, write: EventExportWriter, thread: ThreadCoordinate, batchSize: number) => Effect.gen(function* () {
+export const flushEventBatch = (source: EventExportSource, write: typeof EventExporter.Service.write, thread: ThreadCoordinate, batchSize: number) => Effect.gen(function* () {
   const from = yield* source.exportCursor.read
   const head = yield* journalCall(() => source.readPosition())
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(head) || from < 0 || from > head) {

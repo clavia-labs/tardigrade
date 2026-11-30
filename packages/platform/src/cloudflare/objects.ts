@@ -19,8 +19,6 @@ import { cloudflareWatchdogStorage, cloudflareWatchdogTransactionSync } from "./
 import { cloudflareExporter, cloudflareExporterPolicy, type CloudflareExporterOptions } from "./exporter"
 import { exportWakeId } from "./exporter/wake"
 import type { ExportFrom } from "../shared/exporter/policy"
-import { unavailableExporter } from "../shared/exporter"
-import { EventExporter } from "../shared/exporter/service"
 import { runSynchronous, sqlJournal } from "../shared/sql-journal"
 import { CLOUDFLARE_SQL_LIMITS, CLOUDFLARE_MAX_CHECKPOINT_CHUNK_BYTES } from "./limits"
 import { DEFAULT_CHECKPOINT_CHUNK_BYTES, validateCheckpointChunkBytes } from "../shared/checkpoint/chunks"
@@ -55,7 +53,7 @@ export type ActorObjectOptions<Env extends object, Event extends object, Service
    * services constructs implementations for a thread runtime.
    * @deprecated Supply the application layer through host(actor, { layer }).
    */
-  readonly services: (env: Env, ...args: [...Parameters<ExecutionOptions<Event, Services, State, Contracts>["services"]>, DurableObjectStorage]) => Layer.Layer<Layer.Success<ReturnType<ExecutionOptions<Event, Services, State, Contracts>["services"]>>, Error, Supervisor | Invocation | EventLog | EventExporter>
+  readonly services: (env: Env, ...args: [...Parameters<ExecutionOptions<Event, Services, State, Contracts>["services"]>, DurableObjectStorage]) => Layer.Layer<Layer.Success<ReturnType<ExecutionOptions<Event, Services, State, Contracts>["services"]>>, Error, Supervisor | Invocation | EventLog>
   readonly alarms?: CloudflareAlarmOptions
   readonly rpc?: CloudflareRetryOptions
   readonly scheduler?: Partial<SchedulerPolicy>
@@ -239,7 +237,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
       const host = {
         actor: options.actor.actorName,
         methodContracts: () => Effect.acquireUseRelease(createActorStore({ actor: options.actor, actorContext, inspect: true,
-          services: runtime => options.services(this.env, { actor: options.actor.actorName, instance, thread: "$methods" }, runtime, this.ctx.storage).pipe(Layer.provideMerge(Layer.mergeAll(Layer.succeed(Supervisor, directory), Layer.succeed(Invocation, { send: this.deliver }), Layer.succeed(EventExporter, unavailableExporter)))),
+          services: runtime => options.services(this.env, { actor: options.actor.actorName, instance, thread: "$methods" }, runtime, this.ctx.storage).pipe(Layer.provideMerge(Layer.merge(Layer.succeed(Supervisor, directory), Layer.succeed(Invocation, { send: this.deliver })))),
         }), store => Effect.succeed(store.contracts), store => store.close),
         allocateRootThread: (input: Omit<ThreadRequest, "parent">) => io(() => this.allocate(input)).pipe(Effect.map(coordinate => ({ coordinate }))),
         allocateChildThread: (input: Omit<ThreadRequest, "instance" | "parent"> & { readonly parent: ThreadCoordinate }) => io(() => this.allocate({ ...input, instance: input.parent.instance })).pipe(Effect.map(coordinate => ({ coordinate }))),
@@ -326,7 +324,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
       if (!this.execution) this.execution = createActorExecution({ actor: options.actor, actorContext, storage: { thread: coordinate => {
         if (!isDeepStrictEqual(coordinate, this.address())) throw new RuntimeError("Thread runtime cannot open another DO's journal")
         return this.storage()
-      } }, services: (coordinate, runtime) => options.services(this.env, coordinate, runtime, this.ctx.storage).pipe(Layer.provideMerge(Layer.mergeAll(Layer.succeed(Scheduler, this.scheduler), Layer.succeed(Supervisor, this.supervisor()), Layer.succeed(Invocation, { send: this.send }), Layer.succeed(EventExporter, this.exporter ?? unavailableExporter)))),
+      } }, services: (coordinate, runtime) => options.services(this.env, coordinate, runtime, this.ctx.storage).pipe(Layer.provideMerge(Layer.mergeAll(Layer.succeed(Scheduler, this.scheduler), Layer.succeed(Supervisor, this.supervisor()), Layer.succeed(Invocation, { send: this.send })))),
         delivery: () => ({ ...options.delivery, address: this.address(), send: this.send }), from: options.from ?? DEFAULT_EXTERNAL_SENDER, run: this.run,
         ...(options.journalReadBatchSize === undefined ? {} : { journalReadBatchSize: options.journalReadBatchSize }),
         ...(options.attemptTimeoutMs === undefined ? {} : { attemptTimeoutMs: options.attemptTimeoutMs }),

@@ -1,7 +1,6 @@
 import { Context, Layer, type Scope } from "effect"
 import type { DurableObjectStorage } from "@cloudflare/workers-types"
 import type { ActorDefinition, ActorMethods, EventLog, Invocation, Supervisor, ThreadCoordinate } from "@clavia/tardigrade-core"
-import type { EventExporter } from "../shared/exporter/service"
 import { createActorWorker } from "./worker"
 import type { ActorObjectOptions } from "./objects"
 
@@ -19,7 +18,7 @@ export class DurableStorage extends Context.Service<DurableStorage, DurableObjec
 // HostThread identifies the current thread or the temporary methods inspection runtime.
 export class HostThread extends Context.Service<HostThread, ThreadCoordinate>()("tardie/host/Thread") {}
 
-type Platform<Env extends object> = Supervisor | Invocation | EventLog | EventExporter | Bindings<Env> | DurableStorage | HostThread
+type Platform<Env extends object> = Supervisor | Invocation | EventLog | Bindings<Env> | DurableStorage | HostThread
 
 // host constructs an actor's services within each runtime's lifetime.
 export function host<Env extends object, Event extends object, Services, State, Contracts extends ActorMethods<Event>, Provided = never, Required = never, SetupProvided = never>(
@@ -39,6 +38,6 @@ export function host<Env extends object, Event extends object, Services, State, 
       Layer.succeed(Bindings<Env>(), env),
       Layer.succeed(DurableStorage, storage),
       Layer.succeed(HostThread, coordinate),
-    ))) as Layer.Layer<HostServices<Env, Event, Services, State, Contracts>, Error, Supervisor | Invocation | EventLog | EventExporter>,
+    ))) as Layer.Layer<HostServices<Env, Event, Services, State, Contracts>, Error, Supervisor | Invocation | EventLog>,
   })
 }

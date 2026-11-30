@@ -10,11 +10,7 @@ import { DEFAULT_CHECKPOINT_CHUNK_BYTES, validateCheckpointChunkBytes } from "..
 import { sqlJournal, type CheckpointChunkOptions, type JournalRecordOptions } from "../shared/sql-journal"
 import { captureHostCheckpoint, type CheckpointPolicy } from "./backup"
 import { startBunExporter, type BunExporterOptions } from "./exporter/host"
-import { unavailableExporter } from "../shared/exporter"
 import { DEFAULT_EXPORT_FROM, type ExportFrom } from "../shared/exporter/policy"
-import { EventExporter } from "../shared/exporter/service"
-
-type ThreadServices<Event extends object, Services, State, Contracts extends ActorMethods<Event>> = Parameters<typeof createThreadHost<Event, Services, State, Contracts>>[0]["services"]
 
 // bunJournal opens a SQLite event journal; its caller closes it after closing the actor.
 export function bunJournal<Event extends object>(options: SqliteClient.SqliteClientConfig & CheckpointChunkOptions & JournalRecordOptions & { readonly actor: string; readonly exportFrom?: ExportFrom | undefined; readonly scheduler?: Parameters<typeof sqlJournal<Event>>[0]["scheduler"] }) {
@@ -30,10 +26,7 @@ export function createBunHost<Event extends object, Services, State, Contracts e
    * services constructs implementations for a thread runtime.
    * @deprecated Supply the application layer through host(actor, { layer }).
    */
-  readonly services: (...args: Parameters<ThreadServices<Event, Services, State, Contracts>>) => Layer.Layer<
-    Layer.Success<ReturnType<ThreadServices<Event, Services, State, Contracts>>>,
-    Error, Layer.Services<ReturnType<ThreadServices<Event, Services, State, Contracts>>> | EventExporter
-  >
+  readonly services: Parameters<typeof createThreadHost<Event, Services, State, Contracts>>[0]["services"]
   readonly storage: string
   readonly scheduler?: Partial<SchedulerPolicy>
   readonly sqlite?: Omit<SqliteClient.SqliteClientConfig, "filename">
@@ -85,12 +78,7 @@ export function createBunHost<Event extends object, Services, State, Contracts e
     const host = createThreadHost({ ...options, storage, services: (coordinate, runtime) => {
       const scheduler = schedulers.get(JSON.stringify([coordinate.actor, coordinate.instance, coordinate.thread]))
       const active = exporter
-      const exportService = Layer.succeed(EventExporter, active && scheduler ? {
-        requestFlush: Effect.suspend(() => closed
-          ? Effect.fail(new RuntimeError("Bun host is closed"))
-          : active.requestFlush(coordinate)),
-      } : unavailableExporter)
-      const application = options.services(coordinate, runtime).pipe(Layer.provideMerge(exportService))
+      const application = options.services(coordinate, runtime)
       const services = scheduler ? application.pipe(Layer.provideMerge(Layer.succeed(Scheduler, scheduler))) : application
       return active
         ? services.pipe(Layer.provideMerge(Layer.effectDiscard(runtime.onCommit(Effect.suspend(() =>

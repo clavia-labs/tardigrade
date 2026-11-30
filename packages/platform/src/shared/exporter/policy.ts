@@ -3,7 +3,7 @@ import { Effect } from "effect"
 
 export type ExportFrom = "earliest" | "latest"
 
-export const DEFAULT_EXPORT_FROM: ExportFrom = "earliest"
+export const DEFAULT_EXPORT_FROM: ExportFrom = "latest"
 
 export const validateExportFrom = (from: ExportFrom) => from === "earliest" || from === "latest"
   ? Effect.void
