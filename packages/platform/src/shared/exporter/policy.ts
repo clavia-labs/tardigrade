@@ -11,8 +11,8 @@ const validateExportFrom = (from: ExportFrom) => from === "earliest" || from ===
   : Effect.fail(new RuntimeError('Export from must be "earliest" or "latest"'))
 
 export interface ExportWorkerPolicy {
-  readonly idleMs: number
-  readonly maxWaitMs: number
+  readonly batchWindowMs: number
+  readonly writeTimeoutMs: number
   readonly retryDelayMs: number
   readonly maxRetryDelayMs: number
   readonly maxRetries: number
@@ -24,8 +24,8 @@ export interface ExportOptions extends Partial<ExportWorkerPolicy> {
 }
 
 export const DEFAULT_EXPORT_WORKER_POLICY: ExportWorkerPolicy = {
-  idleMs: 1_000,
-  maxWaitMs: 5_000,
+  batchWindowMs: 1_000,
+  writeTimeoutMs: 30_000,
   retryDelayMs: 1_000,
   maxRetryDelayMs: 30_000,
   maxRetries: 3,
@@ -52,6 +52,8 @@ export const resolveExportOptions = (options: ExportOptions = {}) => Effect.gen(
   yield* validateExportWorkerPolicy(worker)
   return { ...worker, from, batchSize }
 })
+
+export type ResolvedExportPolicy = Effect.Success<ReturnType<typeof resolveExportOptions>>
 
 export const exportRetryDelay = (policy: ExportWorkerPolicy, retries: number) =>
   Math.min(policy.retryDelayMs * 2 ** retries, policy.maxRetryDelayMs)

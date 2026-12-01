@@ -17,8 +17,8 @@ import { recordRetryWakes } from "../shared/retry-wakes"
 import { cloudflareSchedulerStorage, cloudflareSchedulerTransaction, cloudflareSchedulerTransactionSync } from "./scheduler"
 import { cloudflareWatchdogStorage, cloudflareWatchdogTransactionSync } from "./watchdog"
 import { cloudflareExporter, cloudflareExporterPolicy, type CloudflareExporterOptions } from "./exporter"
-import { exportWakeId } from "./exporter/wake"
-import type { ExportFrom } from "../shared/exporter/policy"
+import { exportWakeId } from "../shared/exporter/wake"
+import type { ResolvedExportPolicy } from "../shared/exporter/policy"
 import { runSynchronous, sqlJournal } from "../shared/sql-journal"
 import { CLOUDFLARE_SQL_LIMITS, CLOUDFLARE_MAX_CHECKPOINT_CHUNK_BYTES } from "./limits"
 import { DEFAULT_CHECKPOINT_CHUNK_BYTES, validateCheckpointChunkBytes } from "../shared/checkpoint/chunks"
@@ -73,11 +73,11 @@ export function objectJournal<Event extends object>(options: CheckpointChunkOpti
   readonly target: WatchdogTarget
   readonly alarms?: CloudflareAlarmOptions | undefined
   readonly watchdog: ReturnType<typeof createWatchdog>
-  readonly exportFrom?: ExportFrom | undefined
+  readonly exportPolicy?: ResolvedExportPolicy | undefined
   readonly exportCommit?: ReturnType<typeof cloudflareExporter>["record"]
 }) {
   const alarms = makeRetryingAlarms(options.storage, options.alarms)
-  return sqlJournal<Event>({ actor: options.key, queryEngine: cloudflareLogQueryEngine, logQuery: options.logQuery, limits: CLOUDFLARE_SQL_LIMITS, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, layer: SqliteClient.layer({ storage: options.storage }), transaction: work => options.storage.transactionSync(work), exportFrom: options.exportFrom,
+  return sqlJournal<Event>({ actor: options.key, queryEngine: cloudflareLogQueryEngine, logQuery: options.logQuery, limits: CLOUDFLARE_SQL_LIMITS, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, layer: SqliteClient.layer({ storage: options.storage }), transaction: work => options.storage.transactionSync(work), exportPolicy: options.exportPolicy,
     flush: alarms.sync,
     acknowledge: write => Effect.gen(function* () {
       const context = yield* Effect.context<never>()
@@ -91,7 +91,7 @@ export function objectJournal<Event extends object>(options: CheckpointChunkOpti
       runSynchronous(Effect.gen(function* () {
         const scheduler = cloudflareSchedulerTransactionSync(options.storage, options.alarms)
         yield* recordRetryWakes(scheduler, records)
-        if (records.length && options.exportCommit) yield* options.exportCommit(scheduler, position)
+        if (records.length && options.exportCommit) yield* options.exportCommit(scheduler)
         let progressCursor = 0
         let admission = false
         let expired = false
@@ -273,8 +273,8 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
     private execution: ReturnType<typeof createActorExecution<Event, Services, State, Contracts>> | undefined
     private scope = Scope.makeUnsafe()
     private readonly recovering = new Set<Fiber.Fiber<void, Error>>()
-    private readonly exporter: ReturnType<typeof cloudflareExporter<Env>> | undefined = exportOptions && cloudflareExporter(exportOptions, this.env, this.ctx.storage, options.alarms, () => this.storage(), () => this.address())
-    private readonly scheduler = createScheduler({ storage: cloudflareSchedulerStorage(this.ctx.storage, options.alarms), policy: options.scheduler, deliver: wake => Effect.suspend(() => wake.id === exportWakeId ? this.exporter?.deliver(wake) ?? Effect.void : typeof wake.target === "object" && wake.target !== null && "owner" in wake.target && wake.target.owner === "effect" ? this.registered().pipe(Effect.andThen(this.actors().open(this.address())), Effect.flatMap(thread => thread.resume)) : this.watchdog.alarm) })
+    private readonly exporter: ReturnType<typeof cloudflareExporter<Env>> | undefined = exportOptions && cloudflareExporter(exportOptions, this.env, this.ctx.storage, () => this.storage(), () => this.address())
+    private readonly scheduler = createScheduler({ storage: cloudflareSchedulerStorage(this.ctx.storage, options.alarms), policy: options.scheduler, deliver: wake => Effect.suspend(() => wake.id === exportWakeId ? this.exporter?.deliver() ?? Effect.void : typeof wake.target === "object" && wake.target !== null && "owner" in wake.target && wake.target.owner === "effect" ? this.registered().pipe(Effect.andThen(this.actors().open(this.address())), Effect.flatMap(thread => thread.resume)) : this.watchdog.alarm) })
     private readonly watchdog = createWatchdog({ storage: cloudflareWatchdogStorage(this.ctx.storage, options.alarms), ...options.watchdog, ...(this.version === undefined ? {} : { version: this.version }),
       recover: () => Effect.suspend(() => this.recover()),
       // @effect-diagnostics-next-line effectSucceedWithVoid:off: Watchdog probes require an absent state with an undefined result type.
@@ -294,7 +294,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
     })
     private address() { if (!this.coordinate) throw new RuntimeError("Thread DO is not provisioned"); return this.coordinate }
     private storage() {
-      if (!this.journal) this.journal = objectJournal({ storage: this.ctx.storage, key: "events", logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, target: this.address(), watchdog: this.watchdog, exportFrom: exportOptions?.policy.from, ...(this.exporter ? { exportCommit: this.exporter.record } : {}), ...(options.alarms ? { alarms: options.alarms } : {}) })
+      if (!this.journal) this.journal = objectJournal({ storage: this.ctx.storage, key: "events", logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, target: this.address(), watchdog: this.watchdog, exportPolicy: exportOptions?.policy, ...(this.exporter ? { exportCommit: this.exporter.record } : {}), ...(options.alarms ? { alarms: options.alarms } : {}) })
       return this.journal
     }
     async provision(input: ThreadCreated, initialState?: InitialState): Promise<void> {

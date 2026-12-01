@@ -1,15 +1,17 @@
 import { sqlLogSearch, type LogSearchIndexPolicy } from "./log-search"
-import { advanceExportCursor, createExportCursorTable, readExportCursor, seedExportCursor } from "./exporter/cursor"
-import type { ExportFrom } from "./exporter/policy"
+import { advanceExportCursor, createExportCursorTable, readExportCursor, recordExportAttempt, seedExportCursor } from "./exporter/cursor"
+import type { ClaimedExportBatch } from "./exporter"
+import type { ResolvedExportPolicy } from "./exporter/policy"
+import { recordExportWake } from "./exporter/wake"
 export { DEFAULT_LOG_SEARCH_INDEX_POLICY, type LogSearchIndexPolicy } from "./log-search"
 import { bridgeQuery, logQueryPolicy } from "./log-sql/bridge"
 import type { LogQueryEngine, LogQueryPolicy } from "./log-sql/types"
 export { DEFAULT_LOG_QUERY_POLICY, type LogQueryPolicy } from "./log-sql/types"
 import type { JournalQuery } from "@clavia/tardigrade-core"
-import { ThreadCreated, ThreadUpdated, CoreEvent, EffectRequested, EffectRef, InvocationIdentity, createInvocationLookup, hasCoreEventType } from "@clavia/tardigrade-core"
+import { ThreadCreated, ThreadUpdated, CoreEvent, EffectRequested, EffectRef, InvocationIdentity, createInvocationLookup, hasCoreEventType, observeRecord } from "@clavia/tardigrade-core"
 import { Effect, ManagedRuntime, Schema, Semaphore, Exit, Cause, Fiber, type Layer } from "effect"
 import { SqlClient } from "effect/sql"
-import { createScheduler, schedulerAlarm, JournalConflict, MessageMetadata, InboxMessageReceived, RuntimeError, type Recorded, type StoredCheckpoint, type Alarm, type ScheduledWake, type SchedulerPolicy, type SchedulerStorage, PendingEffectInput, effectKey, type JournalChanges } from "@clavia/tardigrade-core"
+import { createScheduler, schedulerAlarm, JournalConflict, MessageMetadata, InboxMessageReceived, RuntimeError, type Recorded, type StoredCheckpoint, type Alarm, type ScheduledWake, type SchedulerPolicy, type SchedulerStorage, type WakeOutcome, PendingEffectInput, effectKey, type JournalChanges } from "@clavia/tardigrade-core"
 import { initializeCheckpointSchema } from "./checkpoint/schema"
 import { writeAtomCheckpoints, readAtomCheckpoint } from "./checkpoint/atoms"
 import { writeActorCheckpoint, readActorCheckpoint } from "./checkpoint/actor"
@@ -68,10 +70,10 @@ export interface SqlJournalLimits { readonly maxRowBytes: number }
 export function sqlJournal<Event extends object>(options: CheckpointChunkOptions & JournalRecordOptions & {
   readonly actor: string
   readonly queryEngine?: LogQueryEngine
-  readonly scheduler?: { readonly alarm: typeof Alarm.Service; readonly deliver: (wake: ScheduledWake) => Effect.Effect<void, Error>; readonly policy?: Partial<SchedulerPolicy> | undefined } | undefined
+  readonly scheduler?: { readonly alarm: typeof Alarm.Service; readonly deliver: (wake: ScheduledWake) => Effect.Effect<WakeOutcome | void, Error>; readonly policy?: Partial<SchedulerPolicy> | undefined } | undefined
   readonly limits?: SqlJournalLimits
   readonly layer: Layer.Layer<SqlClient.SqlClient, Error>
-  readonly exportFrom?: ExportFrom | undefined
+  readonly exportPolicy?: ResolvedExportPolicy | undefined
   readonly flush?: Effect.Effect<void, Error>
   readonly acknowledge?: (write: () => undefined) => Effect.Effect<void, Error>
   readonly transaction?: <Value>(work: () => Value) => Value
@@ -116,7 +118,7 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
     // TODO: drop these statements once no database holds tables written by 0.49.0 to 0.50.0 checkpoint trees.
     for (const table of ["grove_nodes", "grove_chunks", "grove_owners", "checkpoint_trees"]) yield* sql.unsafe(`DROP TABLE IF EXISTS ${table}`)
     if (options.scheduler) yield* initializeSqlScheduler(sql)
-    if (options.exportFrom) yield* createExportCursorTable(sql)
+    if (options.exportPolicy) yield* createExportCursorTable(sql)
     let complete = false
     while (!complete) complete = yield* transaction(sql, Effect.gen(function* () {
       const indexed = yield* sql<{ position: number }>`SELECT position FROM experimental_invocation_index WHERE actor = ${options.actor}`
@@ -185,7 +187,7 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
       const rows = yield* sql<{ seq: number }>`SELECT seq FROM experimental_events WHERE actor = ${options.actor} ORDER BY seq DESC LIMIT 1`
       const count = rows.length === 0 ? 0 : rows[0]!.seq + 1
       if (count !== expectedLength) return yield* Effect.fail(new JournalConflict(`Journal conflict for ${options.actor}: expected ${expectedLength}, found ${String(count)}`))
-      if (options.exportFrom === "latest" && events.length) yield* seedExportCursor(sql, expectedLength)
+      if (options.exportPolicy?.from === "latest" && events.length) yield* seedExportCursor(sql, expectedLength)
       for (const [index, event] of encoded.entries()) {
         yield* sql`INSERT INTO experimental_events (actor, seq, event) VALUES (${options.actor}, ${expectedLength + index}, ${event.text})`
         for (const chunk of event.chunks) yield* sql`INSERT INTO experimental_event_chunks (actor, seq, ordinal, payload) VALUES (${options.actor}, ${expectedLength + index}, ${chunk.ordinal}, ${chunk.payload})`
@@ -208,47 +210,76 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
         yield* sql`DELETE FROM effect_inputs WHERE actor = ${options.actor} AND ref = ${key}`
       }
       yield* writeAtomCheckpoints(sql, inputs.atomCheckpoints ?? [], expectedLength + events.length, chunkBytes)
-      if (scheduling) yield* recordRetryWakes(sqlSchedulerTransaction(sql, scheduling.alarm), events)
+      if (scheduling) {
+        const tx = sqlSchedulerTransaction(sql, scheduling.alarm)
+        yield* recordRetryWakes(tx, events)
+        if (options.exportPolicy && events.length) {
+          const cursor = yield* readExportCursor(sql)
+          if ((cursor?.attempts ?? 0) <= options.exportPolicy.maxRetries) yield* recordExportWake(tx, options.exportPolicy)
+        }
+      }
       if (checkpoint) yield* writeActorCheckpoint(sql, checkpoint, chunkBytes)
     })
     yield* options.commit ? journalCall(() => options.commit!(() => { runSynchronous(work); return undefined }, events, expectedLength + events.length)) : transaction(sql, work)
   })
-  const readPosition = Effect.gen(function* () {
-    const sql = yield* client
+  const readHead = (sql: SqlClient.SqlClient) => Effect.gen(function* () {
     const rows = yield* sql<{ seq: number }>`SELECT seq FROM experimental_events WHERE actor = ${options.actor} ORDER BY seq DESC LIMIT 1`
     const position = rows.length === 0 ? 0 : rows[0]!.seq + 1
     if (!Number.isSafeInteger(position) || position < 0) return yield* Effect.fail(new RuntimeError("Invalid journal position"))
     return position
   })
-  const exportCursor = {
-    read: Effect.gen(function* () {
-      if (!options.exportFrom) return yield* Effect.fail(new RuntimeError("Event export is unavailable for this journal"))
-      const sql = yield* client
-      const stored = yield* readExportCursor(sql)
-      if (stored !== undefined) return stored
-      return yield* transaction(sql, Effect.gen(function* () {
-        const initial = options.exportFrom === "latest" ? yield* readPosition : 0
-        yield* seedExportCursor(sql, initial)
-        const position = yield* readExportCursor(sql)
-        if (position === undefined) return yield* Effect.fail(new RuntimeError("Export cursor is missing"))
-        return position
-      }))
-    }),
-    advance: (expected: number, next: number) => client.pipe(
-      Effect.flatMap(sql => advanceExportCursor(sql, expected, next)),
-    ),
-  }
-  const readRange = (from: number, to: number) => Effect.gen(function* () {
-    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from) return yield* Effect.fail(new RuntimeError("Invalid journal range"))
-    const sql = yield* client
-    const position = yield* readPosition
-    if (to > position) return yield* Effect.fail(new RuntimeError("Journal range is unavailable"))
+  const readPosition = client.pipe(Effect.flatMap(readHead))
+  const readRecords = (sql: SqlClient.SqlClient, from: number, to: number) => Effect.gen(function* () {
     const rows = yield* sql<{ seq: number; event: string }>`SELECT seq, event FROM experimental_events WHERE actor = ${options.actor} AND seq >= ${from} AND seq < ${to} ORDER BY seq`
     if (rows.length !== to - from) return yield* Effect.fail(new RuntimeError("Journal range is unavailable"))
     return yield* Effect.forEach(rows, (row, index) => {
       if (row.seq !== from + index || typeof row.event !== "string") return Effect.fail(new RuntimeError("Invalid journal sequence"))
       return readSqlJournalRecord<Event>(sql, options.actor, row)
     })
+  })
+  const exportCursor = {
+    claimBatch: (batchSize: number, maxRetries: number): Effect.Effect<ClaimedExportBatch, Error> => Effect.gen(function* () {
+      if (!options.exportPolicy) return yield* Effect.fail(new RuntimeError("Event export is unavailable for this journal"))
+      const sql = yield* client
+      return yield* transaction(sql, Effect.gen(function* () {
+        const head = yield* readHead(sql)
+        let cursor = yield* readExportCursor(sql)
+        if (cursor === undefined) {
+          yield* seedExportCursor(sql, options.exportPolicy!.from === "latest" ? head : 0)
+          cursor = yield* readExportCursor(sql)
+          if (cursor === undefined) return yield* Effect.fail(new RuntimeError("Export cursor is missing"))
+        }
+        if (!Number.isSafeInteger(cursor.position) || cursor.position < 0 || cursor.position > head) {
+          return yield* Effect.fail(new RuntimeError("Export cursor is outside the journal"))
+        }
+        if (cursor.attempts > maxRetries) {
+          return { _tag: "Paused", position: cursor.position, attempts: cursor.attempts } as const
+        }
+        if (cursor.position >= head) {
+          return { _tag: "Empty", position: cursor.position } as const
+        }
+        const attempts = yield* recordExportAttempt(sql)
+        const nextPosition = cursor.position + Math.min(head - cursor.position, batchSize)
+        const records = (yield* readRecords(sql, cursor.position, nextPosition)).map(observeRecord)
+        return { _tag: "Batch", from: cursor.position, nextPosition, attempts, records } as const
+      }))
+    }),
+    commitBatch: (expected: number, next: number) => Effect.gen(function* () {
+      if (!options.exportPolicy) return yield* Effect.fail(new RuntimeError("Event export is unavailable for this journal"))
+      const sql = yield* client
+      return yield* transaction(sql, Effect.gen(function* () {
+        yield* advanceExportCursor(sql, expected, next)
+        const head = yield* readHead(sql)
+        return { nextPosition: next, hasMore: next < head }
+      }))
+    }),
+  }
+  const readRange = (from: number, to: number) => Effect.gen(function* () {
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from) return yield* Effect.fail(new RuntimeError("Invalid journal range"))
+    const sql = yield* client
+    const position = yield* readHead(sql)
+    if (to > position) return yield* Effect.fail(new RuntimeError("Journal range is unavailable"))
+    return yield* readRecords(sql, from, to)
   })
   const queryPolicy = logQueryPolicy(options.logQuery)
   const query = options.queryEngine ? (request: JournalQuery) => Effect.tryPromise({
