@@ -1,19 +1,21 @@
-import { Clock, Context, Effect, HashSet, Ref, Schema } from "effect"
+import { Clock, Context, Effect, Exit, HashSet, Ref, Schema } from "effect"
 import type { Alarm } from "./alarm"
 import { RuntimeError } from "../runtime/effects"
 
-export const DEFAULT_SCHEDULER_POLICY = { deliveryRetryMs: 1_000, deliveryTimeoutMs: 30_000 } as const
-export interface SchedulerPolicy { readonly deliveryRetryMs: number; readonly deliveryTimeoutMs: number }
+export const DEFAULT_SCHEDULER_POLICY = { deliveryRetryMs: 1_000 } as const
+export interface SchedulerPolicy { readonly deliveryRetryMs: number }
 
 export const ScheduledWake = Schema.Struct({
   id: Schema.NonEmptyString,
   target: Schema.Json,
   dueAt: Schema.Finite,
   generation: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)),
-  nextWakeAt: Schema.Finite,
 })
 export type ScheduledWake = typeof ScheduledWake.Type
 export type WakeRequest = Pick<ScheduledWake, "id" | "target" | "dueAt">
+export type WakeOutcome =
+  | { readonly _tag: "Done" }
+  | { readonly _tag: "Reschedule"; readonly dueAt: number; readonly target?: Schema.Json }
 
 export interface SchedulerTransaction {
   readonly alarm: typeof Alarm.Service
@@ -39,14 +41,14 @@ export class Scheduler extends Context.Service<Scheduler, {
 export const schedulerAlarm = (tx: SchedulerTransaction) => Effect.gen(function* () {
   const entries = yield* tx.list
   let earliest: number | undefined
-  for (const entry of entries.values()) earliest = earliest === undefined ? entry.nextWakeAt : Math.min(earliest, entry.nextWakeAt)
+  for (const entry of entries.values()) earliest = earliest === undefined ? entry.dueAt : Math.min(earliest, entry.dueAt)
   yield* earliest === undefined ? tx.alarm.clear : tx.alarm.set(earliest)
 })
 
 // scheduleWake replaces a wake; its transaction boundary synchronizes the physical alarm.
 export const scheduleWake = (tx: SchedulerTransaction, request: WakeRequest) => Effect.gen(function* () {
   const generation = yield* tx.allocateGeneration
-  const entry = yield* Schema.decodeEffect(ScheduledWake)({ ...request, generation, nextWakeAt: request.dueAt }).pipe(Effect.mapError(RuntimeError.from))
+  const entry = yield* Schema.decodeEffect(ScheduledWake)({ ...request, generation }).pipe(Effect.mapError(RuntimeError.from))
   yield* tx.put(entry)
 })
 
@@ -56,7 +58,7 @@ export const cancelWake = (tx: SchedulerTransaction, id: string) => tx.delete(id
 // createScheduler retains unacknowledged wakes and protects replacements from stale acknowledgments (packages/platform/test/properties/scheduler/wakes.ts).
 export function createScheduler(options: {
   readonly storage: SchedulerStorage
-  readonly deliver: (wake: ScheduledWake) => Effect.Effect<void, Error>
+  readonly deliver: (wake: ScheduledWake) => Effect.Effect<WakeOutcome | void, Error>
   readonly policy?: Partial<SchedulerPolicy> | undefined
 }) {
   const policy = { ...DEFAULT_SCHEDULER_POLICY, ...options.policy }
@@ -70,18 +72,28 @@ export function createScheduler(options: {
       const claimed = yield* options.storage.transaction(tx => Effect.gen(function* () {
         const current = yield* tx.get(entry.id)
         const now = yield* Clock.currentTimeMillis
-        if (!current || current.generation !== entry.generation || current.nextWakeAt > now) return undefined
-        yield* tx.put({ ...current, nextWakeAt: now + policy.deliveryRetryMs })
+        if (!current || current.generation !== entry.generation || current.dueAt > now) return undefined
+        yield* tx.put({ ...current, dueAt: now + policy.deliveryRetryMs })
         return acquired ? current : undefined
       }))
       if (!claimed) return
-      const result = yield* Effect.exit(options.deliver(claimed).pipe(Effect.timeout(policy.deliveryTimeoutMs)))
-      if (result._tag === "Success") {
-        yield* options.storage.transaction(tx => Effect.gen(function* () {
-          const current = yield* tx.get(claimed.id)
-          if (current?.generation === claimed.generation) yield* tx.delete(claimed.id)
-        }))
-      }
+      const result = yield* Effect.exit(options.deliver(claimed))
+      yield* options.storage.transaction(tx => Effect.gen(function* () {
+        const current = yield* tx.get(claimed.id)
+        if (current?.generation !== claimed.generation) return
+        if (Exit.isFailure(result)) {
+          const now = yield* Clock.currentTimeMillis
+          yield* tx.put({ ...current, dueAt: now + policy.deliveryRetryMs })
+        } else if (result.value?._tag === "Reschedule") {
+          yield* scheduleWake(tx, {
+            id: claimed.id,
+            dueAt: result.value.dueAt,
+            target: result.value.target ?? claimed.target,
+          })
+        } else {
+          yield* tx.delete(claimed.id)
+        }
+      }))
     }),
     acquired => acquired ? Ref.update(inFlight, HashSet.remove(entry.id)) : Effect.void,
   )
@@ -93,7 +105,7 @@ export function createScheduler(options: {
     alarm: Effect.gen(function* () {
       const entries = yield* options.storage.transaction(tx => tx.list)
       const now = yield* Clock.currentTimeMillis
-      const due = [...entries.values()].filter(entry => entry.nextWakeAt <= now)
+      const due = [...entries.values()].filter(entry => entry.dueAt <= now)
       yield* Effect.forEach(due, dispatch, { concurrency: "unbounded", discard: true })
     }),
   }

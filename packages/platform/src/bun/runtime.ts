@@ -10,11 +10,12 @@ import { DEFAULT_CHECKPOINT_CHUNK_BYTES, validateCheckpointChunkBytes } from "..
 import { sqlJournal, type CheckpointChunkOptions, type JournalRecordOptions } from "../shared/sql-journal"
 import { captureHostCheckpoint, type CheckpointPolicy } from "./backup"
 import { startBunExporter, type BunExporterOptions } from "./exporter/host"
-import { resolveExportOptions, type ExportFrom } from "../shared/exporter/policy"
+import { resolveExportOptions, type ResolvedExportPolicy } from "../shared/exporter/policy"
+import { exportWakeId } from "../shared/exporter/wake"
 
 // bunJournal opens a SQLite event journal; its caller closes it after closing the actor.
-export function bunJournal<Event extends object>(options: SqliteClient.SqliteClientConfig & CheckpointChunkOptions & JournalRecordOptions & { readonly actor: string; readonly exportFrom?: ExportFrom | undefined; readonly scheduler?: Parameters<typeof sqlJournal<Event>>[0]["scheduler"] }) {
-  return sqlJournal<Event>({ actor: options.actor, queryEngine: bunLogQueryEngine, logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, layer: SqliteClient.layer(options), scheduler: options.scheduler, exportFrom: options.exportFrom })
+export function bunJournal<Event extends object>(options: SqliteClient.SqliteClientConfig & CheckpointChunkOptions & JournalRecordOptions & { readonly actor: string; readonly exportPolicy?: ResolvedExportPolicy | undefined; readonly scheduler?: Parameters<typeof sqlJournal<Event>>[0]["scheduler"] }) {
+  return sqlJournal<Event>({ actor: options.actor, queryEngine: bunLogQueryEngine, logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, layer: SqliteClient.layer(options), scheduler: options.scheduler, exportPolicy: options.exportPolicy })
 }
 
 /**
@@ -43,9 +44,11 @@ export function createBunHost<Event extends object, Services, State, Contracts e
     const journal = <Entry extends object>(filename: string, actor: string, target?: { actor: string; instance: string; thread: string }) => {
       mkdirSync(dirname(filename), { recursive: true })
       const alarm: ReturnType<typeof bunAlarm> | undefined = target ? bunAlarm(Effect.suspend(() => opened.scheduler!.alarm), { retryIntervalMs: options.scheduler?.deliveryRetryMs }) : undefined
-      const opened: ReturnType<typeof bunJournal<Entry>> = bunJournal<Entry>({ ...options.sqlite, filename, actor, logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, exportFrom: target ? exportPolicy?.from : undefined, ...(alarm ? { scheduler: {
+      const opened: ReturnType<typeof bunJournal<Entry>> = bunJournal<Entry>({ ...options.sqlite, filename, actor, logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, exportPolicy: target ? exportPolicy : undefined, ...(alarm ? { scheduler: {
         alarm: alarm.alarm, policy: options.scheduler,
-        deliver: () => Effect.suspend(() => host.getThread(target!).pipe(Effect.flatMap(thread => thread ? thread.resume : Effect.fail(new RuntimeError("Scheduled thread was not found"))))),
+        deliver: wake => Effect.suspend(() => wake.id === exportWakeId
+          ? (closed || !exporter ? Effect.void : exporter.deliver(target!))
+          : host.getThread(target!).pipe(Effect.flatMap(thread => thread ? thread.resume : Effect.fail(new RuntimeError("Scheduled thread was not found"))))),
       } } : {}) })
       if (target && opened.scheduler) schedulers.set(JSON.stringify([target.actor, target.instance, target.thread]), opened.scheduler)
       if (alarm) connections.add(alarm.close)
@@ -77,14 +80,8 @@ export function createBunHost<Event extends object, Services, State, Contracts e
     let exporter: Effect.Success<ReturnType<typeof startBunExporter>> | undefined
     const host = createThreadHost({ ...options, storage, services: (coordinate, runtime) => {
       const scheduler = schedulers.get(JSON.stringify([coordinate.actor, coordinate.instance, coordinate.thread]))
-      const active = exporter
-      const application = options.services(coordinate, runtime)
-      const services = scheduler ? application.pipe(Layer.provideMerge(Layer.succeed(Scheduler, scheduler))) : application
-      return active
-        ? services.pipe(Layer.provideMerge(Layer.effectDiscard(runtime.onCommit(Effect.suspend(() =>
-          closed ? Effect.void : active.notify(coordinate),
-        )))))
-        : services
+      const services = options.services(coordinate, runtime)
+      return scheduler ? services.pipe(Layer.provideMerge(Layer.succeed(Scheduler, scheduler))) : services
     } })
     const exportScope = options.exporter ? yield* Scope.make() : undefined
     if (options.exporter && exportScope && exportPolicy) {

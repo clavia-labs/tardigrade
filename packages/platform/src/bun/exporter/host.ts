@@ -2,9 +2,8 @@ import { EventExporter, journalCall, RuntimeError, type ThreadCoordinate } from 
 import { Effect, Fiber, Layer, Scope, Semaphore } from "effect"
 import { existsSync } from "node:fs"
 import { bunThreadPath } from "../observe"
-import { flushEventBatch, type EventExportSource } from "../../shared/exporter"
-import { startExportWorker } from "./worker"
-import type { ExportOptions, resolveExportOptions } from "../../shared/exporter/policy"
+import { deliverExportWake, flushEventBatch, type EventExportSource } from "../../shared/exporter"
+import type { ExportOptions, ResolvedExportPolicy } from "../../shared/exporter/policy"
 
 export interface BunExporterOptions {
   readonly layer: Layer.Layer<EventExporter, Error>
@@ -13,7 +12,7 @@ export interface BunExporterOptions {
 
 export function startBunExporter(
   layer: BunExporterOptions["layer"],
-  policy: Effect.Success<ReturnType<typeof resolveExportOptions>>,
+  policy: ResolvedExportPolicy,
   storage: {
     readonly directory: string
     readonly journal: (thread: ThreadCoordinate) => EventExportSource
@@ -29,20 +28,22 @@ export function startBunExporter(
     const context = yield* Layer.buildWithScope(layer, scope)
     const sink = yield* EventExporter.pipe(Effect.provideContext(context))
     const writer = yield* Semaphore.make(1)
-    const flush = (thread: ThreadCoordinate) => writer.withPermit(source(thread).pipe(
-      Effect.flatMap(opened => flushEventBatch(opened, batch => sink.write(batch), thread, policy.batchSize)),
-    ))
     const activity = yield* Scope.fork(scope)
-    const worker = yield* startExportWorker(flush, policy).pipe(Scope.provide(activity))
+    const run = <Value>(work: Effect.Effect<Value, Error>) =>
+      Effect.acquireUseRelease(
+        writer.withPermit(work).pipe(Effect.forkIn(activity)),
+        Fiber.join,
+        Fiber.interrupt,
+      )
+
     return {
       policy,
-      notify: worker.notify,
-      flush: (thread: ThreadCoordinate) =>
-        Effect.acquireUseRelease(
-          flush(thread).pipe(Effect.forkIn(activity)),
-          Fiber.join,
-          Fiber.interrupt,
-        ),
+      deliver: (thread: ThreadCoordinate) => run(source(thread).pipe(
+        Effect.flatMap(opened => deliverExportWake(opened, sink.write, thread, policy)),
+      )),
+      flush: (thread: ThreadCoordinate) => run(source(thread).pipe(
+        Effect.flatMap(opened => flushEventBatch(opened, sink.write, thread, policy)),
+      )),
     }
   })
 }

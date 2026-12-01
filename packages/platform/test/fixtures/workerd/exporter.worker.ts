@@ -22,8 +22,7 @@ const worker = host(checkpointActor("regular"), {
   exporter: {
     options: {
       batchSize: 1,
-      idleMs: 50,
-      maxWaitMs: 100,
+      batchWindowMs: 50,
       retryDelayMs: 25,
       maxRetries: exportMaxRetries,
     },
