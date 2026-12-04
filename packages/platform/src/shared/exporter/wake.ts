@@ -9,6 +9,6 @@ const exportWakeTarget = { owner: "export" } as const
 export const recordExportWake = (tx: SchedulerTransaction, policy: ExportWorkerPolicy) => Effect.gen(function* () {
   const now = yield* Clock.currentTimeMillis
   const current = yield* tx.get(exportWakeId)
-  const dueAt = current && current.dueAt > now ? current.dueAt : now + policy.batchWindowMs
+  const dueAt = current && current.dueAt > now ? current.dueAt : now + policy.flushDelayMs
   yield* scheduleWake(tx, { id: exportWakeId, target: exportWakeTarget, dueAt })
 })
