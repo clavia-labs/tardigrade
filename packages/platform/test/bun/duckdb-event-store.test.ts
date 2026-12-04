@@ -66,7 +66,7 @@ test("Bun host exports thread events to duckdbStore for direct queries, OpenIVM 
         host(counterActor, {
           storage,
           layer: store.query,
-          exporter: { layer: store.exporter, options: { from: "earliest", batchWindowMs: 25 } },
+          exporter: { layer: store.exporter, options: { from: "earliest", flushDelayMs: 25 } },
         }),
         runtime => Effect.orDie(runtime.close),
       )
@@ -106,7 +106,7 @@ test("Bun host exports thread events to duckdbStore for direct queries, OpenIVM 
         host(counterActor, {
           storage,
           layer: store.query,
-          exporter: { layer: store.exporter, options: { from: "earliest", batchWindowMs: 25 } },
+          exporter: { layer: store.exporter, options: { from: "earliest", flushDelayMs: 25 } },
         }),
         runtime => Effect.orDie(runtime.close),
       )
