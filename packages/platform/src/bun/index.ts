@@ -1,7 +1,7 @@
 export { bunJournal, createBunHost } from "./runtime"
 export { host } from "./host"
 export { type EventExportResult } from "../shared/exporter"
-export { duckdbExporter } from "./exporter/duckdb"
+export { DEFAULT_DUCKDB_VIEW_REFRESH, openDuckdbEventStore, type DuckdbEventStore, type DuckdbEventStoreOptions, type DuckdbViewRefresh } from "./exporter/duckdb"
 export { type BunExporterOptions } from "./exporter/host"
 export { DEFAULT_EXPORT_BATCH_SIZE, DEFAULT_EXPORT_FROM, DEFAULT_EXPORT_WORKER_POLICY, type ExportFrom, type ExportOptions, type ExportWorkerPolicy } from "../shared/exporter/policy"
 export { journal } from "../shared/log"
