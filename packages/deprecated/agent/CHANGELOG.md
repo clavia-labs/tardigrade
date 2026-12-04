@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.60.0](https://github.com/clavia-labs/tardigrade/compare/v0.59.0...v0.60.0) (2026-12-04)
+
+
+### Features
+
+* **exporter:** add duckdb event store ([#885](https://github.com/clavia-labs/tardigrade/issues/885)) ([95a9b90](https://github.com/clavia-labs/tardigrade/commit/95a9b902f47ca5f10c2d896919c3d85d2027c420))
+* **platform:** export thread events ([#878](https://github.com/clavia-labs/tardigrade/issues/878)) ([30cd736](https://github.com/clavia-labs/tardigrade/commit/30cd7364420e9fc556b198b0593e413e9295639f))
+
+
+### Bug Fixes
+
+* **agent:** retry stream gaps ([#875](https://github.com/clavia-labs/tardigrade/issues/875)) ([8bd5862](https://github.com/clavia-labs/tardigrade/commit/8bd5862f2a44b27b098a0dcbc560651fdc8bffaa))
+* **scheduler:** isolate wake deliveries ([#877](https://github.com/clavia-labs/tardigrade/issues/877)) ([5c7c9c0](https://github.com/clavia-labs/tardigrade/commit/5c7c9c0a3800ebe0e66eead153afcc3dc96c714a))
+
 ## [0.59.0](https://github.com/clavia-labs/tardigrade/compare/v0.58.0...v0.59.0) (2026-11-15)
 
 
