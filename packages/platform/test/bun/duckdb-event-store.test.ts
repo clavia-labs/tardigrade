@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect } from "effect"
 import { EventExporter, EventQuery, type EventView, type ObservedRecord, type ThreadCoordinate } from "@clavia/tardigrade-core"
-import { openDuckdbEventStore } from "../../src/bun"
+import { duckdbStore } from "../../src/bun"
 
 const thread = (name: string): ThreadCoordinate => ({
   actor: "agent",
@@ -16,12 +16,12 @@ const record = (type: string, value: number): ObservedRecord<object> => ({
   event: { type, value },
 })
 
-test("openDuckdbEventStore serves EventExporter writes and EventQuery reads from one instance", async () => {
+test("duckdbStore serves EventExporter writes and EventQuery reads from one instance", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tardie-duckdb-store-"))
   const filename = join(directory, "events.duckdb")
   try {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      const store = yield* openDuckdbEventStore(filename)
+      const store = yield* duckdbStore(filename)
       const writeAndQuery = Effect.gen(function* () {
         const exporter = yield* EventExporter
         const query = yield* EventQuery
@@ -45,12 +45,12 @@ test("openDuckdbEventStore serves EventExporter writes and EventQuery reads from
   }
 })
 
-test("openDuckdbEventStore rejects invalid filenames, view definitions, and refresh policies", async () => {
+test("duckdbStore rejects invalid filenames, view definitions, and refresh policies", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tardie-duckdb-validate-"))
   const filename = join(directory, "events.duckdb")
   try {
-    const run = (file: string, options?: Parameters<typeof openDuckdbEventStore>[1]) =>
-      Effect.runPromise(Effect.scoped(openDuckdbEventStore(file, options)))
+    const run = (file: string, options?: Parameters<typeof duckdbStore>[1]) =>
+      Effect.runPromise(Effect.scoped(duckdbStore(file, options)))
 
     await expect(run("")).rejects.toThrow("The event store requires a DuckDB file")
     await expect(run(":memory:")).rejects.toThrow("The event store requires a DuckDB file")
@@ -69,7 +69,7 @@ test("openDuckdbEventStore rejects invalid filenames, view definitions, and refr
   }
 })
 
-test("openDuckdbEventStore maintains OpenIVM views across writes, restarts, and SQL changes", async () => {
+test("duckdbStore maintains OpenIVM views across writes, restarts, and SQL changes", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tardie-duckdb-ivm-"))
   const filename = join(directory, "events.duckdb")
   const v1Views: readonly EventView[] = [
@@ -96,7 +96,7 @@ test("openDuckdbEventStore maintains OpenIVM views across writes, restarts, and 
   try {
     // Session 1: write with default onWrite refresh and duplicate replay
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      const store = yield* openDuckdbEventStore(filename, { views: v1Views })
+      const store = yield* duckdbStore(filename, { views: v1Views })
       yield* store.write({ thread: thread("t1"), from: 0, records: [record("A", 1), record("B", 2)] })
       yield* store.write({ thread: thread("t1"), from: 0, records: [record("A", 1), record("B", 2)] })
       const rows = yield* store.runQuery<{ actor: string; event_type: string; cnt: bigint }>(
@@ -110,7 +110,7 @@ test("openDuckdbEventStore maintains OpenIVM views across writes, restarts, and 
 
     // Session 2: reopen with same SQL in manual mode, insert, then refresh explicitly
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      const store = yield* openDuckdbEventStore(filename, { views: v1Views, refresh: "manual" })
+      const store = yield* duckdbStore(filename, { views: v1Views, refresh: "manual" })
       yield* store.write({ thread: thread("t1"), from: 2, records: [record("A", 3), record("C", 4)] })
       const before = yield* store.runQuery<{ event_type: string; cnt: bigint }>(
         "SELECT event_type, cnt FROM event_type_counts ORDER BY event_type",
@@ -134,7 +134,7 @@ test("openDuckdbEventStore maintains OpenIVM views across writes, restarts, and 
 
     // Session 3: reopen with changed SQL; view drops, recreates, and backfills from actor_events
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      const store = yield* openDuckdbEventStore(filename, { views: v2Views })
+      const store = yield* duckdbStore(filename, { views: v2Views })
       const rows = yield* store.runQuery<{ event_type: string; cnt: bigint }>(
         "SELECT * FROM event_type_counts ORDER BY event_type",
       )

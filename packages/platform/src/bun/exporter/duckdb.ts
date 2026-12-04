@@ -7,12 +7,12 @@ export type DuckdbViewRefresh = "onWrite" | "manual" | { readonly everyMs: numbe
 
 export const DEFAULT_DUCKDB_VIEW_REFRESH: DuckdbViewRefresh = "onWrite"
 
-export interface DuckdbEventStoreOptions {
+export interface DuckdbStoreOptions {
   readonly views?: readonly EventView[]
   readonly refresh?: DuckdbViewRefresh
 }
 
-export interface DuckdbEventStore {
+export interface DuckdbStore {
   readonly exporter: Layer.Layer<EventExporter>
   readonly query: Layer.Layer<EventQuery>
   readonly layer: Layer.Layer<EventExporter | EventQuery>
@@ -105,11 +105,11 @@ const syncViews = (connection: DuckDBConnection, views: readonly EventView[]) =>
   }
 })
 
-// openDuckdbEventStore opens one scoped DuckDBInstance that backs both EventExporter writes and EventQuery reads.
-export function openDuckdbEventStore(
+// duckdbStore opens one scoped DuckDBInstance that backs both EventExporter writes and EventQuery reads.
+export function duckdbStore(
   filename: string,
-  options: DuckdbEventStoreOptions = {},
-): Effect.Effect<DuckdbEventStore, Error, Scope.Scope> {
+  options: DuckdbStoreOptions = {},
+): Effect.Effect<DuckdbStore, Error, Scope.Scope> {
   return Effect.gen(function* () {
     if (!filename.trim() || filename === ":memory:") {
       return yield* Effect.fail(new RuntimeError("The event store requires a DuckDB file"))
