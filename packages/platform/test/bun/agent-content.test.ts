@@ -8,7 +8,7 @@ import { Rpc } from "effect/rpc"
 import { contextProvider, type ContextRequest, type WireBlock } from "../fixtures/context-provider"
 import { Agent } from "@clavia/tardigrade-agent"
 import { Actor } from "@clavia/tardigrade-core"
-import { DEFAULT_WORKSPACE_SYSTEM, Library, log, workspace } from "@clavia/tardigrade-libraries"
+import { DEFAULT_WORKSPACE_SYSTEM, Library, log, MethodExecution, workspace } from "@clavia/tardigrade-libraries"
 import { host, journal, localWorkspace } from "../../src/bun"
 import { contentModelServices } from "../fixtures/agent"
 import { contentScenarios } from "../properties/content/hydration"
@@ -283,4 +283,131 @@ test("disabling workspace user context skips file listings and preserves system 
     await Effect.runPromise(runtime.close)
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test("Library.make recover settles an interrupted foreground tool call end-to-end without re-running it", async () => {
+  const storage = await mkdtemp(join(tmpdir(), "tardie-lib-recover-fg-"))
+  const billing = Library.make(
+    "billing",
+    Rpc.make("charge", { payload: Schema.Struct({ orderId: Schema.String }), success: Schema.String, error: Schema.String }),
+  )
+  const calls: string[] = []
+  const toolResults: Prompt.ToolResultPart[] = []
+  let modelCalls = 0
+  const started = Deferred.makeUnsafe<void>()
+  const gate = Deferred.makeUnsafe<void>()
+  const billingLayer = Layer.succeed(billing, {
+    charge: billing.recover("charge", {
+      run: ({ orderId }) => Effect.gen(function* () {
+        calls.push(`run:${orderId}`)
+        yield* Deferred.succeed(started, undefined)
+        yield* Deferred.await(gate)
+        return `charged:${orderId}`
+      }),
+      recover: ({ orderId }) => Effect.gen(function* () {
+        calls.push(`recover:${orderId}`)
+        return yield* Effect.fail(`Charge for ${orderId} was interrupted; verify status before retrying.`)
+      }),
+    }),
+  })
+  const model = contentModelServices(() => {}, {
+    toolCalls: prompt => {
+      modelCalls++
+      const results = prompt.content.flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-result") : [])
+      if (!results.length) return [{ id: "call-1", name: "billing__charge", params: { orderId: "order-1" } }]
+      toolResults.push(results.at(-1)!)
+      return []
+    },
+  })
+  const assistant = Actor.make("billing-agent-fg", Effect.gen(function* () {
+    const tools = yield* Agent.tools([billing])
+    const context = yield* Agent.compact(Agent.messages)
+    return yield* Agent.make({ system: "Charge orders.", tools, context })
+  }))
+  try {
+    const first = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+    const pendingInvoke = Effect.runPromise(thread.invoke("message", { text: "Charge order-1" }, { id: "req-1" })).catch(() => undefined)
+    await Effect.runPromise(Deferred.await(started))
+    await Effect.runPromise(first.close)
+    await pendingInvoke
+
+    const second = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    try {
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      expect(await Effect.runPromise(reopened!.result("message", "req-1"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(calls).toEqual(["run:order-1", "recover:order-1"])
+      expect(modelCalls).toBe(2)
+      expect(toolResults).toHaveLength(1)
+      expect(toolResults[0]!.isFailure).toBe(true)
+      expect(String(toolResults[0]!.result)).toContain("Charge for order-1 was interrupted")
+    } finally { await Effect.runPromise(second.close) }
+  } finally { await rm(storage, { recursive: true, force: true }) }
+})
+
+test("Library.make recover can verify external state and complete a background tool call end-to-end", async () => {
+  const storage = await mkdtemp(join(tmpdir(), "tardie-lib-recover-bg-"))
+  const billing = Library.make(
+    "billing",
+    Rpc.make("charge", { payload: Schema.Struct({ orderId: Schema.String }), success: Schema.String, error: Schema.String })
+      .annotate(MethodExecution, "background"),
+  )
+  const calls: string[] = []
+  const toolResults: Prompt.ToolResultPart[] = []
+  const started = Deferred.makeUnsafe<void>()
+  const gate = Deferred.makeUnsafe<void>()
+  const billingLayer = Layer.succeed(billing, {
+    charge: billing.recover("charge", {
+      run: ({ orderId }) => Effect.gen(function* () {
+        calls.push(`run:${orderId}`)
+        yield* Deferred.succeed(started, undefined)
+        yield* Deferred.await(gate)
+        return `charged:${orderId}`
+      }),
+      recover: ({ orderId }) => Effect.sync(() => {
+        calls.push(`recover:${orderId}`)
+        return `verified:${orderId}`
+      }),
+    }),
+  })
+  const model = contentModelServices(() => {}, {
+    toolCalls: prompt => {
+      const results = prompt.content.flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-result") : [])
+      if (!results.length) return [{ id: "call-1", name: "billing__charge", params: { orderId: "order-2" } }]
+      toolResults.push(results.at(-1)!)
+      return []
+    },
+  })
+  const assistant = Actor.make("billing-agent-bg", Effect.gen(function* () {
+    const tools = yield* Agent.tools([billing])
+    const context = yield* Agent.compact(Agent.messages)
+    return yield* Agent.make({ system: "Charge orders.", tools, context })
+  }))
+  try {
+    const first = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+    const pendingInvoke = Effect.runPromise(thread.invoke("message", { text: "Charge order-2" }, { id: "req-1" })).catch(() => undefined)
+    await Effect.runPromise(Deferred.await(started))
+    await Effect.runPromise(first.close)
+    await pendingInvoke
+
+    const second = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    try {
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      expect(await Effect.runPromise(reopened!.result("message", "req-1"))).toEqual({ status: "completed", output: { text: "ok" } })
+      const deadline = Date.now() + 5_000
+      let records = await Effect.runPromise(reopened!.records())
+      const isToolSettled = (record: (typeof records)[number]) => record.event.type === "PromiseSettled" && record.event.ref.act === "agent.tool.execute"
+      while (!records.some(isToolSettled) && Date.now() < deadline) {
+        await Bun.sleep(10)
+        records = await Effect.runPromise(reopened!.records())
+      }
+      expect(calls).toEqual(["run:order-2", "recover:order-2"])
+      expect(toolResults).toHaveLength(1)
+      const settled = records.find(isToolSettled)
+      expect(JSON.stringify(settled)).toContain("verified:order-2")
+    } finally { await Effect.runPromise(second.close) }
+  } finally { await rm(storage, { recursive: true, force: true }) }
 })
