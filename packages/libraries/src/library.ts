@@ -197,8 +197,15 @@ function attachRecover<Fn extends (...args: never[]) => unknown>(run: Fn, onReco
   return Object.assign(fn, { [MethodRecover]: onRecover }) as unknown as Fn
 }
 
+interface LibraryRecoveryService<Rpcs extends LibraryRpc> {
+  readonly handlers: Readonly<Record<string, (
+    payload: Rpc.Payload<Rpcs>,
+    options: Parameters<Rpc.ToHandlerFn<Rpcs>>[1],
+  ) => Effect.Effect<Rpc.Success<Rpcs>, Rpc.Error<Rpcs>>>>
+}
+
 // libraryRecoveryService keys optional crash-recovery handlers bound by a Library service.
-const libraryRecoveryService = (name: string) => Context.Service<unknown, Readonly<Record<string, (payload: unknown, options: unknown) => unknown>>>()(`tardie/library/${name}/recover`)
+const libraryRecoveryService = <Rpcs extends LibraryRpc>(name: string) => Context.Service<LibraryRecoveryService<Rpcs>, LibraryRecoveryService<Rpcs>>()(`tardie/library/${name}/recover`)
 
 export interface Library<Name extends string = string, Rpcs extends Rpc.Any = Rpc.Any>
   extends Context.Service<LibraryIdentity<Name, Rpcs>, LibraryService<Rpcs>> {
@@ -241,15 +248,19 @@ function makeLibrary<const Name extends string, const Rpcs extends readonly Libr
       return [method._tag, handler.bind(implementation)]
     }),
   ) as unknown as BoundHandlers<Qualified, Scope.Scope>)
-  const recoverService = libraryRecoveryService(name)
-  const recoverLayer = Layer.effect(recoverService, Effect.map(service, implementation => Object.fromEntries(
-    Array.from(rpc.requests.values()).flatMap(method => {
-      const identity = Context.getUnsafe(method.annotations, MethodIdentity)
-      const entry = implementation[identity.method as keyof typeof implementation] as unknown as { readonly [MethodRecover]?: (payload: unknown, options: unknown) => unknown }
-      const onRecover = entry?.[MethodRecover]
-      return onRecover ? [[method._tag, onRecover.bind(implementation)]] : []
-    }),
-  )))
+  const recoverService = libraryRecoveryService<Rpcs[number]>(name)
+  const recoverLayer = Layer.effect(recoverService, Effect.map(service, implementation => ({
+    handlers: Object.fromEntries(
+      Array.from(rpc.requests.values()).flatMap(method => {
+        const identity = Context.getUnsafe(method.annotations, MethodIdentity)
+        const entry = implementation[identity.method as keyof typeof implementation] as unknown as {
+          readonly [MethodRecover]?: (payload: Rpc.Payload<Rpcs[number]>, options: Parameters<Rpc.ToHandlerFn<Rpcs[number]>>[1]) => Effect.Effect<Rpc.Success<Rpcs[number]>, Rpc.Error<Rpcs[number]>, Scope.Scope>
+        }
+        const onRecover = entry?.[MethodRecover]
+        return onRecover ? [[method._tag, (payload: Rpc.Payload<Rpcs[number]>, options: Parameters<Rpc.ToHandlerFn<Rpcs[number]>>[1]) => Effect.scoped(onRecover.call(implementation, payload, options))]] : []
+      }),
+    ),
+  })))
   const named = Object.defineProperty(service, "name", { value: name, configurable: true }) as typeof service & { readonly name: Name }
   const recover: Library<Name, Rpcs[number]>["recover"] = (_method, handlers) => attachRecover(handlers.run, handlers.recover)
   return Object.assign(named, { rpc, rpcLayer: Layer.merge(rpc.toLayer(handlers), recoverLayer) as Library<Name, Rpcs[number]>["rpcLayer"], recover })
@@ -263,22 +274,21 @@ function rpcLibraryTools<Rpcs extends LibraryRpc, Requirements>(binding: RpcLibr
   const methods = Array.from(binding.rpc.requests.values())
   const rpc = RpcGroup.make(...methods).annotateMerge(binding.rpc.annotations)
   const compiled = compileLibrary({ name: binding.name, description: binding.name, methods })
-  const recoverService = libraryRecoveryService(binding.name)
-  const invokeHandler = (handler: (payload: unknown, options: unknown) => unknown, payload: Rpc.Payload<Rpcs>, options: Parameters<Rpc.ToHandlerFn<Rpcs>>[1]) => {
-    const result = handler(payload, options)
-    if (!Effect.isEffect(result)) return Effect.die(new ToolError("Library adapters require unary RPC handlers"))
-    return (result as Effect.Effect<Rpc.Success<Rpcs>, Rpc.Error<Rpcs>>).pipe(Effect.mapError(error => error as Rpc.Error<Rpcs>))
-  }
+  const recoverService = libraryRecoveryService<Rpcs>(binding.name)
+  const invokeRpc = (method: Rpcs, payload: Rpc.Payload<Rpcs>, options: Parameters<Rpc.ToHandlerFn<Rpcs>>[1]) =>
+    Effect.flatMap(rpc.accessHandler(method._tag), handler => {
+      const result = handler(payload, options)
+      if (!Effect.isEffect(result)) return Effect.die(new ToolError("Library adapters require unary RPC handlers"))
+      return result.pipe(Effect.mapError(error => error as Rpc.Error<Rpcs>))
+    })
   const handlers = Object.fromEntries(methods.map(method => [method._tag, (
     payload: Rpc.Payload<Rpcs>, options: Parameters<Rpc.ToHandlerFn<Rpcs>>[1],
-  ) => Effect.flatMap(rpc.accessHandler(method._tag), handler => invokeHandler(handler as unknown as (payload: unknown, options: unknown) => unknown, payload, options))])) as unknown as BoundHandlers<Rpcs, Rpc.ToHandler<Rpcs>>
+  ) => invokeRpc(method, payload, options)])) as unknown as BoundHandlers<Rpcs, Rpc.ToHandler<Rpcs>>
   const recoverHandlers = Object.fromEntries(methods.map(method => [method._tag, (
     payload: Rpc.Payload<Rpcs>, options: Parameters<Rpc.ToHandlerFn<Rpcs>>[1],
   ) => Effect.flatMap(Effect.serviceOption(recoverService), recovered => {
-    const custom = recovered._tag === "Some" ? recovered.value[method._tag] : undefined
-    return custom
-      ? invokeHandler(custom, payload, options)
-      : Effect.flatMap(rpc.accessHandler(method._tag), handler => invokeHandler(handler as unknown as (payload: unknown, options: unknown) => unknown, payload, options))
+    const custom = recovered._tag === "Some" ? recovered.value.handlers[method._tag] : undefined
+    return custom ? custom(payload, options) : invokeRpc(method, payload, options)
   })])) as unknown as Partial<RpcGroup.HandlersFrom<Rpcs>>
   return compiled.bind(handlers, { recover: recoverHandlers })
 }
