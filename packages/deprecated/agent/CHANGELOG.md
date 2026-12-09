@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.61.0](https://github.com/clavia-labs/tardigrade/compare/v0.60.0...v0.61.0) (2026-12-09)
+
+
+### Features
+
+* **agent:** add model & permission methods ([#897](https://github.com/clavia-labs/tardigrade/issues/897)) ([cc2738e](https://github.com/clavia-labs/tardigrade/commit/cc2738edd1f6b46275793f43c3b99470e65bb103))
+* **agent:** journal compaction policy ([#896](https://github.com/clavia-labs/tardigrade/issues/896)) ([8eba738](https://github.com/clavia-labs/tardigrade/commit/8eba738db76d0d29642617d3c6aa85a31c48b583))
+* **cloudflare:** add bindings resolver ([#894](https://github.com/clavia-labs/tardigrade/issues/894)) ([41a3063](https://github.com/clavia-labs/tardigrade/commit/41a3063daffb9c7ff3ebba065fef3e152107011e))
+* **core:** add act recovery hooks ([#895](https://github.com/clavia-labs/tardigrade/issues/895)) ([df30dcb](https://github.com/clavia-labs/tardigrade/commit/df30dcbd65a8eb476f144e9f95dbbe5ed0657f67))
+* **platform:** add bounded thread read ([#898](https://github.com/clavia-labs/tardigrade/issues/898)) ([683e943](https://github.com/clavia-labs/tardigrade/commit/683e9432537433a5fd6dcb395f583032817fd3e7))
+* **platform:** add node local host ([#892](https://github.com/clavia-labs/tardigrade/issues/892)) ([38c68d6](https://github.com/clavia-labs/tardigrade/commit/38c68d6e9ac5bee5452f81ff0444a41241707e14))
+
+
+### Bug Fixes
+
+* **core:** close empty tool inputs ([#888](https://github.com/clavia-labs/tardigrade/issues/888)) ([1a82ce8](https://github.com/clavia-labs/tardigrade/commit/1a82ce82ab9e7a4e5501c51707b822fe8f0a1cfc))
+
 ## [0.60.0](https://github.com/clavia-labs/tardigrade/compare/v0.59.0...v0.60.0) (2026-12-04)
 
 
