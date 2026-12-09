@@ -19,7 +19,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 import { bunJournal, observeBunThread } from "../../src/bun"
-import { bunThreadPath } from "../../src/bun/observe"
+import { localThreadPath } from "../../src/shared/local/observe"
 import { pendingInputRecovery, cancellationInputRecovery, stoppedInputRecovery, cancellationStall, cancellationRetryRecovery } from "../properties/runtime/pending-input-recovery"
 import { checkpointStorage } from "../properties/checkpoint/storage"
 import { atomCheckpointLiveness } from "../properties/checkpoint/liveness"
@@ -31,7 +31,7 @@ test("checkpoint payload formats", checkpointFormats)
 test("checkpointStorage", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tardie-checkpoint-"))
   const coordinate = { actor: "fixture", instance: "default", thread: "storage" }
-  const filename = bunThreadPath(directory, coordinate)
+  const filename = localThreadPath(directory, coordinate)
   mkdirSync(dirname(filename), { recursive: true })
   const db = new Database(filename, { create: true })
   try {

@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./bun": "./src/bun/index.ts",
+    "./node": "./src/node/index.ts",
     "./boxd": "./src/boxd/index.ts",
     "./cloudflare": "./src/cloudflare/index.ts",
     "./journal": "./src/shared/sql-journal.ts",
@@ -20,8 +21,10 @@
     "@cloudflare/sandbox": "1.0.3",
     "@duckdb/node-api": "2.0.1-r.1",
     "@effect/platform-bun": "4.1.2",
+    "@effect/platform-node": "4.1.2",
     "@effect/sql-sqlite-bun": "4.1.2",
     "@effect/sql-sqlite-do": "4.1.2",
+    "@effect/sql-sqlite-node": "4.1.2",
     "effect": "4.1.2",
     "just-bash": "3.6.0",
     "@clavia/tardigrade-store": "workspace:*"
@@ -33,6 +36,7 @@
     "@cloudflare/vitest-plugin": "^1.4.1",
     "@cloudflare/workers-types": "5.20261102.1",
     "fast-check": "^4.9.0",
+    "tsx": "^4.23.15",
     "vitest": "^5.0.4",
     "workerd": "1.20261006.1",
     "wrangler": "4.150.0",
@@ -42,6 +46,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test test/bun",
+    "test:node": "bun test test/node",
     "test:workers": "vitest run --config vitest.config.ts && vitest run --config vitest.agent.config.ts",
     "test:workers:long": "TARDIGRADE_TEST_LONG=1 vitest run --config vitest.config.ts",
     "test:deployed": "bun run test/deployed.ts",

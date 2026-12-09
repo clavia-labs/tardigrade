@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url"
 import { Effect, Layer } from "effect"
 import type {
   Ambient,
@@ -104,7 +105,34 @@ const outboundMessage = (value: unknown): SandboxProcessOutbound | undefined => 
   return undefined
 }
 
-export const bunSandboxServiceFor = (
+// SandboxProcessHandle is a running sandbox process that exchanges structured-clone IPC messages with its host.
+export interface SandboxProcessHandle {
+  readonly send: (message: SandboxProcessInbound) => void
+  readonly kill: () => void
+  readonly exited: Promise<number | null>
+}
+
+// SandboxProcessSpawner starts entry in a child process with an empty environment and passes each IPC message it sends to receive.
+export type SandboxProcessSpawner = (entry: string, receive: (value: unknown) => void) => SandboxProcessHandle
+
+// SANDBOX_PROCESS_ENTRY is the guest script a spawner runs; it speaks sandbox-protocol.ts over IPC.
+export const SANDBOX_PROCESS_ENTRY = fileURLToPath(new URL("./sandbox-process.ts", import.meta.url))
+
+const bunSpawner: SandboxProcessSpawner = (entry, receive) => {
+  const child = Bun.spawn({
+    cmd: [process.execPath, entry],
+    env: {},
+    ipc: receive,
+    serialization: "advanced",
+    stderr: "ignore",
+    stdout: "ignore"
+  })
+  return { send: (message) => { child.send(message) }, kill: () => { child.kill() }, exited: child.exited }
+}
+
+// sandboxServiceFor runs each code body in a process from spawn and routes package calls through bindings.
+export const sandboxServiceFor = (
+  spawn: SandboxProcessSpawner,
   policy: Partial<BunSandboxPolicy> = {}
 ): SandboxService => {
   const resolved: BunSandboxPolicy = {
@@ -116,17 +144,10 @@ export const bunSandboxServiceFor = (
       let finished = false
       let inFlight = 0
       let timer: ReturnType<typeof setTimeout> | undefined
-      const child = Bun.spawn({
-        cmd: [process.execPath, new URL("./sandbox-process.ts", import.meta.url).pathname],
-        env: {},
-        ipc: (value) => {
-          const message = outboundMessage(value)
-          if (message === undefined) finish({ error: "sandbox process sent an invalid message" })
-          else receive(message)
-        },
-        serialization: "advanced",
-        stderr: "ignore",
-        stdout: "ignore"
+      const child = spawn(SANDBOX_PROCESS_ENTRY, (value) => {
+        const message = outboundMessage(value)
+        if (message === undefined) finish({ error: "sandbox process sent an invalid message" })
+        else receive(message)
       })
       const stopTimer = () => {
         if (timer === undefined) return
@@ -183,6 +204,10 @@ export const bunSandboxServiceFor = (
     }))
   }
 }
+
+export const bunSandboxServiceFor = (
+  policy: Partial<BunSandboxPolicy> = {}
+): SandboxService => sandboxServiceFor(bunSpawner, policy)
 
 export const bunSandbox: Layer.Layer<never> = Layer.succeed(Sandbox)(bunSandboxServiceFor())
 

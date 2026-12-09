@@ -43,7 +43,7 @@ export const PermissionRequest = Schema.Struct({
 export const BudgetMetric = Schema.NonEmptyString
 export const BudgetPolicy = Schema.Struct({ limit: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)), requestTool: Schema.optionalKey(Schema.NonEmptyString), onExhausted: Schema.optionalKey(Schema.Literals(["wait", "deny"])) })
 export const PermissionConfigured = Schema.Struct({ type: Schema.Literal("PermissionConfigured"), policy: PermissionPolicy })
-export const PermissionUpdated = Schema.Struct({ type: Schema.Literal("PermissionUpdated"), policy: PermissionPolicy })
+export const PermissionUpdated = event({ type: "PermissionUpdated", policy: PermissionPolicy })
 export const BudgetConfigured = Schema.Struct({ type: Schema.Literal("BudgetConfigured"), metric: BudgetMetric, policy: BudgetPolicy })
 export const BudgetUpdated = Schema.Struct({ type: Schema.Literal("BudgetUpdated"), metric: BudgetMetric, policy: BudgetPolicy })
 
@@ -86,7 +86,7 @@ export const ModelConfiguration = Schema.Struct({
 })
 export type ModelConfiguration = typeof ModelConfiguration.Type
 export const ModelConfigured = Schema.Struct({ type: Schema.Literal("ModelConfigured"), ...ModelConfiguration.fields })
-export const ModelUpdated = Schema.Struct({ type: Schema.Literal("ModelUpdated"), ...ModelConfiguration.fields })
+export const ModelUpdated = event({ type: "ModelUpdated", ...ModelConfiguration.fields })
 
 export const ModelCalled = Schema.Union([
   Schema.Struct({ type: Schema.Literal("ModelCalled"), purpose: Schema.Literal("inference"), ...ModelConfiguration.fields, turnId: Schema.String, callId: Schema.String }),
@@ -100,6 +100,21 @@ export const ModelReturned = Schema.Union([
 ])
 export type ModelReturned = typeof ModelReturned.Type
 
+export const CompactionRatios = Schema.Struct({
+  triggerRatio: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThan(1)),
+  retainRatio: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThan(1)),
+}).pipe(Schema.refine((value): value is typeof value => value.retainRatio < value.triggerRatio, { message: "retainRatio must be less than triggerRatio" }))
+export type CompactionRatios = typeof CompactionRatios.Type
+export const CompactionConfigured = event({
+  type: "CompactionConfigured",
+  triggerRatio: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThan(1)),
+  retainRatio: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThan(1)),
+})
+export const CompactionUpdated = event({
+  type: "CompactionUpdated",
+  triggerRatio: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThan(1)),
+  retainRatio: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThan(1)),
+})
 export const CompactionFailed = Schema.Struct({ type: Schema.Literal("CompactionFailed"), callId: Schema.String, reason: Schema.String })
 export const ModelFailed = Schema.Struct({ type: Schema.Literal("ModelFailed"), callId: Schema.String, reason: Schema.String })
 export const OutputRejected = Schema.Struct({
@@ -146,6 +161,8 @@ export const Event = Schema.Union([
   ModelFailed,
   OutputRejected,
   AbortRequested,
+  CompactionConfigured,
+  CompactionUpdated,
   CompactionFailed,
   PromiseSettled,
   ModelReturned,
@@ -166,11 +183,20 @@ export const resolvePermission = (action: string, requestId: string, decision: t
   ({ type: "PermissionResolved", action, requestId, decision })
 
 export const updatePermission = (policy: typeof PermissionPolicy.Type): typeof PermissionUpdated.Type =>
-  ({ type: "PermissionUpdated", policy })
+  PermissionUpdated.make({ policy })
+
+export const updateModel = (configuration: ModelConfiguration): typeof ModelUpdated.Type =>
+  ModelUpdated.make(configuration)
 
 // updateBudget replaces the base allowance while retaining usage and grants from resolved requests.
 export const updateBudget = (metric: string, policy: typeof BudgetPolicy.Type): typeof BudgetUpdated.Type =>
   ({ type: "BudgetUpdated", metric, policy })
+
+// updateCompaction changes compaction trigger and retain ratios for future turns of a thread.
+export const updateCompaction = (policy: CompactionRatios): typeof CompactionUpdated.Type => {
+  const decoded = Schema.decodeSync(CompactionRatios)(policy)
+  return CompactionUpdated.make(decoded)
+}
 
 // turnSource identifies the origin of inference input.
 export function turnSource(event: TurnRequested): "user" | "agent" | "tool" {

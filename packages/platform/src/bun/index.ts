@@ -1,8 +1,8 @@
 export { bunJournal, createBunHost } from "./runtime"
 export { host } from "./host"
 export { type EventExportResult } from "../shared/exporter"
-export { DEFAULT_DUCKDB_VIEW_REFRESH, duckdbStore, type DuckdbStore, type DuckdbStoreOptions, type DuckdbViewRefresh } from "./exporter/duckdb"
-export { type BunExporterOptions } from "./exporter/host"
+export { DEFAULT_DUCKDB_VIEW_REFRESH, duckdbStore, type DuckdbStore, type DuckdbStoreOptions, type DuckdbViewRefresh } from "../shared/exporter/duckdb"
+export { type LocalExporterOptions as BunExporterOptions } from "../shared/local/exporter"
 export { DEFAULT_EXPORT_BATCH_SIZE, DEFAULT_EXPORT_FROM, DEFAULT_EXPORT_WORKER_POLICY, type ExportFrom, type ExportOptions, type ExportWorkerPolicy } from "../shared/exporter/policy"
 export { journal } from "../shared/log"
 export { methodHttp, DEFAULT_METHOD_HTTP_INSTANCE, type MethodHttpOptions } from "../shared/method-http"
@@ -13,7 +13,7 @@ export { hostRoutes, errorLogFields, DEFAULT_ERROR_LOG_POLICY, type ErrorLogPoli
 export { serve, DEFAULT_SERVE_OPTIONS, type ServeOptions } from "./serve"
 export { bunBackup, restoreHostCheckpoint, DEFAULT_CHECKPOINT_POLICY, type CheckpointPolicy } from "./backup"
 export { bunPromises } from "./promises"
-export { MAX_BUN_TIMER_DELAY_MS } from "./alarm"
+export { MAX_LOCAL_TIMER_DELAY_MS as MAX_BUN_TIMER_DELAY_MS } from "../shared/local/alarm"
 
 export { bunIsolate, DEFAULT_ISOLATE_POLICY, type IsolatePolicy } from "./isolate"
 

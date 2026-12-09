@@ -21,7 +21,8 @@
     "!src/**/*.test.ts"
   ],
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.4.0",
+    "node": ">=22.19.0"
   },
   "type": "module",
   "exports": {
@@ -32,6 +33,7 @@
     "./libraries": "./src/generated/libraries.ts",
     "./code": "./src/generated/code.ts",
     "./platform/bun": "./src/generated/platform/bun.ts",
+    "./platform/node": "./src/generated/platform/node.ts",
     "./client": "./src/generated/client.ts",
     "./platform/boxd": "./src/generated/platform/boxd.ts",
     "./platform/cloudflare": "./src/generated/platform/cloudflare.ts",
