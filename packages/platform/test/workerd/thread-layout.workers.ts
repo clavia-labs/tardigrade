@@ -6,7 +6,7 @@ import { createWatchdog, watchdogKey, DEFAULT_PROVISION_RETRY_LIMIT, journalComm
 import { cloudflareWatchdogStorage } from "../../src/cloudflare/watchdog"
 import { RUNTIME_PROPERTY_TEST_TIMEOUT_MS } from "../properties/runtime/config"
 import { threadFlow } from "../fixtures/thread-flow"
-import { cloudflareThreadName, cloudflareJournal } from "../../src/cloudflare"
+import { cloudflareThreadName, cloudflareJournal, readThread } from "../../src/cloudflare"
 import type { LayoutActorDO, LayoutThreadDO } from "../fixtures/workerd/layout-fixture"
 
 const bindings = env as unknown as { ACTORS: DurableObjectNamespace<InstanceType<typeof LayoutActorDO>>; THREADS: DurableObjectNamespace<LayoutThreadDO> }
@@ -23,6 +23,14 @@ test("a fresh instance creates, queries, and messages flat independent threads w
     event: { type: "MessageReceived", body: { status: "completed", output: 73 } },
   })
   expect((await threadStub(instance, "child").records()).find(record => record.message?.id === "child:child")).toMatchObject({ message: { from: coordinate(instance, "parent") } })
+  const parentFirst = await Effect.runPromise(readThread({ storage: bindings.THREADS, coordinate: coordinate(instance, "parent"), from: 0, to: 1, maxRecords: 1, maxBytes: 4096 }))
+  expect(parentFirst.position).toBeGreaterThan(0)
+  expect(parentFirst.records).toHaveLength(1)
+  expect(parentFirst.records[0]?.position).toBe(0)
+  expect(parentFirst.records[0]?.record.event).toMatchObject({ type: "ThreadCreated", address: coordinate(instance, "parent") })
+  await runInDurableObject(threadStub(instance, "parent"), async object => {
+    await expect(object.readRange({ from: 0, to: 1, maxBytes: 1 })).rejects.toThrow("maxBytes")
+  })
   await runInDurableObject(actor, async (_object, state) => {
     const types = state.storage.sql.exec<{ event: string }>("SELECT event FROM experimental_events").toArray().map(row => JSON.parse(row.event).event.type)
     expect(types).toContain("ThreadRequested")
