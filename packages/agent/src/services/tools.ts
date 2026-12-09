@@ -1,7 +1,7 @@
 import { Effect, Layer, Schema } from "effect"
 import { RuntimeError } from "@clavia/tardigrade-core"
 import { libraryBindings, libraryImplementations, toolkitFromRpc, toolsFromLibraries, type LibraryBinding } from "@clavia/tardigrade-libraries"
-import { DEFAULT_METHOD_RECOVERY, ToolSpec } from "@clavia/tardigrade-libraries/types"
+import { ToolSpec } from "@clavia/tardigrade-libraries/types"
 import { ExecuteTool } from "../contracts/acts"
 import { ToolCatalog } from "../actor/context"
 
@@ -41,9 +41,6 @@ export function libraryServices<const L extends readonly LibraryBinding[]>(libra
         return method.recover(input.call.input, input.call).pipe(
           Effect.map(result => result.type === "promise" ? ExecuteTool.defer(result.handle) : result.value), Effect.mapError(String),
         )
-      }
-      if (method && (method.spec.recovery ?? DEFAULT_METHOD_RECOVERY) === "interrupt") {
-        return Effect.fail(`Tool call "${input.call.name}" was interrupted before completion; outcome is unknown. Verify state before retrying.`)
       }
       return run(input)
     },
