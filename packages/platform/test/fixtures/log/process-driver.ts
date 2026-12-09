@@ -5,13 +5,20 @@ import { createInterface } from "node:readline"
 import { Readable } from "node:stream"
 import { join } from "node:path"
 import { testStage } from "../wait"
+import { bunCommand, nodeCommand, type SubprocessCommand } from "../runtime"
 import type { LogLifecycleDriver, LogRequest, LogResponse } from "./shared"
 
-// bunLogLifecycle hosts a durable recall actor in a killable subprocess.
-export async function bunLogLifecycle(): Promise<LogLifecycleDriver> {
+// bunLogLifecycle hosts a durable recall actor in a killable Bun subprocess.
+export const bunLogLifecycle = () => processLogLifecycle(bunCommand(new URL("./bun-process.ts", import.meta.url)))
+
+// nodeLogLifecycle hosts a durable recall actor in a killable Node subprocess.
+export const nodeLogLifecycle = () => processLogLifecycle(nodeCommand(new URL("./node-process.ts", import.meta.url)))
+
+// processLogLifecycle hosts a durable recall actor in a killable subprocess that command starts; the process receives the storage directory.
+async function processLogLifecycle(command: ReturnType<SubprocessCommand>): Promise<LogLifecycleDriver> {
   const directory = await mkdtemp(join(tmpdir(), "tardie-log-lifecycle-"))
   const start = () => {
-    const child = Bun.spawn([process.execPath, new URL("./bun-process.ts", import.meta.url).pathname, directory], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+    const child = Bun.spawn([...command, directory], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
     return { child, reader: createInterface({ input: Readable.fromWeb(child.stdout) })[Symbol.asyncIterator](), errors: new Response(child.stderr).text() }
   }
   let current: ReturnType<typeof start> | undefined

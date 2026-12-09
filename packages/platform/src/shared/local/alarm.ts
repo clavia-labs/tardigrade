@@ -1,10 +1,11 @@
 import { Effect, Fiber } from "effect"
 import { DEFAULT_SCHEDULER_POLICY, RuntimeError, type Alarm } from "@clavia/tardigrade-core"
 
-export const MAX_BUN_TIMER_DELAY_MS = 2_147_483_647
+// MAX_LOCAL_TIMER_DELAY_MS is the longest delay setTimeout accepts on Bun and Node; a later alarm rearms when this timer fires.
+export const MAX_LOCAL_TIMER_DELAY_MS = 2_147_483_647
 
-// bunAlarm maintains a physical timer; its scheduler owns persistence and restart restoration.
-export function bunAlarm(wake: Effect.Effect<void, Error>, options: { readonly retryIntervalMs?: number | undefined } = {}) {
+// localAlarm maintains a physical timer; its scheduler owns persistence and restart restoration.
+export function localAlarm(wake: Effect.Effect<void, Error>, options: { readonly retryIntervalMs?: number | undefined } = {}) {
   const retryIntervalMs = options.retryIntervalMs ?? DEFAULT_SCHEDULER_POLICY.deliveryRetryMs
   if (!Number.isSafeInteger(retryIntervalMs) || retryIntervalMs < 1) throw new RuntimeError("Alarm retryIntervalMs must be a positive safe integer")
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -20,7 +21,7 @@ export function bunAlarm(wake: Effect.Effect<void, Error>, options: { readonly r
       const fiber = Effect.runFork(wake)
       running.add(fiber)
       fiber.addObserver(exit => { running.delete(fiber); if (exit._tag === "Failure" && timer === undefined) set(Date.now() + retryIntervalMs) })
-    }, Math.max(0, Math.min(MAX_BUN_TIMER_DELAY_MS, at - Date.now())))
+    }, Math.max(0, Math.min(MAX_LOCAL_TIMER_DELAY_MS, at - Date.now())))
   }
   const alarm: typeof Alarm.Service = { set: at => Effect.sync(() => set(at)), clear: Effect.sync(clear) }
   return {

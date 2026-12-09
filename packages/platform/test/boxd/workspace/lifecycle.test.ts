@@ -1,5 +1,5 @@
 import { afterAll, test } from "bun:test"
-import { bunWorkspaceLifecycle } from "../../fixtures/workspace/bun"
+import { bunWorkspaceLifecycle } from "../../fixtures/workspace/process-driver"
 import { BOXD_LIVE_STAGE_MS, BOXD_LIVE_TIMEOUT_MS, liveBoxd, liveName, removeComputer } from "../../fixtures/workspace/boxd-live"
 import { workspaceScenarios } from "../../scenarios/workspace/lifecycle"
 

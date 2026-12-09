@@ -1,5 +1,5 @@
 import { test } from "bun:test"
-import { bunLogQueryEngine } from "../../src/bun/log-sql"
+import { localLogQueryEngine as bunLogQueryEngine } from "../../src/shared/local/log-sql"
 import { DEFAULT_LOG_QUERY_POLICY } from "../../src/shared/log-sql/types"
 import { readOnlyLogSql } from "../scenarios/log-sql"
 

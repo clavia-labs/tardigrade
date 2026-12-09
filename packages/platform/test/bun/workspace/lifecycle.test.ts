@@ -4,7 +4,7 @@ import { SqlClient, SqlError } from "effect/sql"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { WorkspaceBackend, WorkspaceError } from "@clavia/tardigrade-libraries/workspace/index"
 import { virtualWorkspace } from "../../../src/shared/workspace/virtual/index"
-import { bunWorkspaceLifecycle } from "../../fixtures/workspace/bun"
+import { bunWorkspaceLifecycle } from "../../fixtures/workspace/process-driver"
 import { workspaceScenarios } from "../../scenarios/workspace/lifecycle"
 import { WORKSPACE_SCENARIO_TIMEOUT_MS } from "../../fixtures/workspace/shared"
 

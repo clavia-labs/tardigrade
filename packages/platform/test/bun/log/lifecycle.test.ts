@@ -1,5 +1,5 @@
 import { test } from "bun:test"
-import { bunLogLifecycle } from "../../fixtures/log/bun"
+import { bunLogLifecycle } from "../../fixtures/log/process-driver"
 import { LOG_SCENARIO_TIMEOUT_MS } from "../../fixtures/log/shared"
 import { logLifecycle } from "../../scenarios/log/lifecycle"
 
