@@ -6,6 +6,7 @@
   "./libraries": "./src/libraries/index.ts",
   "./code": "./src/code/index.ts",
   "./platform/bun": "./src/platform/bun/index.ts",
+  "./platform/node": "./src/platform/node/index.ts",
   "./client": "./src/client/index.ts",
   "./platform/boxd": "./src/platform/boxd/index.ts",
   "./platform/cloudflare": "./src/platform/cloudflare/index.ts",
