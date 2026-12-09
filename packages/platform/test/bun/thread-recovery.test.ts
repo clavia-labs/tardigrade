@@ -5,9 +5,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import { Context, Deferred, Effect, Fiber, Layer, Logger, Schema } from "effect"
-import { actorMethod, Actor, durableAtom, effectAtom, event } from "@clavia/tardigrade-core"
+import { act, actorMethod, Actor, durableAtom, effectAtom, effectKey, event } from "@clavia/tardigrade-core"
 import { initializeThread, updateThreadVersion } from "@clavia/tardigrade-core/services/journal/thread"
-import { bunJournal, createBunHost } from "../../src/bun"
+import { bunJournal, createBunHost, host } from "../../src/bun"
+import { completionState } from "../fixtures/completion-state"
 
 const Changed = event({ type: "Changed", done: Schema.Boolean })
 const done = durableAtom({ name: "recovery.done", input: Changed, schema: Schema.Boolean, initial: false, reduce: (_, event) => event.done })
@@ -134,4 +135,84 @@ test("version adoption reads lifecycle metadata without hydrating unrelated chun
     expect(journal.readVersion()).toEqual({ version: "v2", position: 3, pendingEffects: 0 })
     expect(messages).toEqual([])
   } finally { await Effect.runPromise(journal.close); await rm(storage, { recursive: true, force: true }) }
+})
+
+test("act.layer recover hook runs with the original EffectRef on Bun host crash recovery", async () => {
+  const storage = await mkdtemp(join(tmpdir(), "tardie-act-recovery-"))
+  const Charge = act({ name: "billing.charge", input: Schema.String, success: Schema.String, failure: Schema.String })
+  const completion = completionState("billing.charge", Schema.String)
+  const ChargeRequested = event({ type: "ChargeRequested", orderId: Schema.String })
+  const Event = Schema.Union([ChargeRequested, completion.event])
+  const billingActor = Actor.make("billing-act", Effect.sync(() => {
+    const orderState = durableAtom({
+      name: "billing.order",
+      input: ChargeRequested,
+      schema: Schema.NullOr(Schema.String),
+      initial: null,
+      reduce: (_, item) => item.orderId,
+    })
+    return {
+      schema: Event,
+      methods: {
+        charge: actorMethod({
+          inputSchema: Schema.Struct({ orderId: Schema.String }),
+          outputSchema: Schema.String,
+          onReceive: ChargeRequested.from((input: { readonly orderId: string }) => input),
+          result: (input, get) => {
+            const outcome = get(completion.state)
+            return outcome.status === "fulfilled" && get(orderState) === input.orderId
+              ? { status: "completed", output: outcome.value }
+              : undefined
+          },
+        }),
+      },
+      atom: effectAtom(get => {
+        const orderId = get(orderState)
+        const outcome = get(completion.state)
+        return {
+          view: outcome,
+          events: {},
+          acts: orderId && outcome.status === "pending"
+            ? { charge: Charge.request({ input: orderId, onSettled: completion.onSettled }) }
+            : {},
+        }
+      }),
+    }
+  }))
+  const calls: string[] = []
+  const started = Deferred.makeUnsafe<void>()
+  const gate = Deferred.makeUnsafe<void>()
+  const makeLayer = () => Charge.layer(
+    (input, { ref }) => Effect.gen(function* () {
+      calls.push(`implement:${input}:${effectKey(ref)}`)
+      yield* Deferred.succeed(started, undefined)
+      yield* Deferred.await(gate)
+      return `charged:${input}`
+    }),
+    {
+      recover: (input, { ref }) => Effect.sync(() => {
+        calls.push(`recover:${input}:${effectKey(ref)}`)
+        return `verified:${input}`
+      }),
+    },
+  )
+  try {
+    const first = await Effect.runPromise(host(billingActor, { storage, layer: makeLayer() }))
+    const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+    const pendingInvoke = Effect.runPromise(thread.invoke("charge", { orderId: "order-3" }, { id: "req-1" })).catch(() => undefined)
+    await Effect.runPromise(Deferred.await(started))
+    await Effect.runPromise(first.close)
+    await pendingInvoke
+
+    const second = await Effect.runPromise(host(billingActor, { storage, layer: makeLayer() }))
+    try {
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      expect(await Effect.runPromise(reopened!.result("charge", "req-1"))).toEqual({ status: "completed", output: "verified:order-3" })
+      expect(calls).toHaveLength(2)
+      expect(calls[0]!.startsWith("implement:order-3:")).toBe(true)
+      expect(calls[1]!.startsWith("recover:order-3:")).toBe(true)
+      expect(calls[0]!.slice("implement:order-3:".length)).toBe(calls[1]!.slice("recover:order-3:".length))
+    } finally { await Effect.runPromise(second.close) }
+  } finally { await rm(storage, { recursive: true, force: true }) }
 })
