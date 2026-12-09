@@ -43,7 +43,7 @@ export const PermissionRequest = Schema.Struct({
 export const BudgetMetric = Schema.NonEmptyString
 export const BudgetPolicy = Schema.Struct({ limit: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)), requestTool: Schema.optionalKey(Schema.NonEmptyString), onExhausted: Schema.optionalKey(Schema.Literals(["wait", "deny"])) })
 export const PermissionConfigured = Schema.Struct({ type: Schema.Literal("PermissionConfigured"), policy: PermissionPolicy })
-export const PermissionUpdated = Schema.Struct({ type: Schema.Literal("PermissionUpdated"), policy: PermissionPolicy })
+export const PermissionUpdated = event({ type: "PermissionUpdated", policy: PermissionPolicy })
 export const BudgetConfigured = Schema.Struct({ type: Schema.Literal("BudgetConfigured"), metric: BudgetMetric, policy: BudgetPolicy })
 export const BudgetUpdated = Schema.Struct({ type: Schema.Literal("BudgetUpdated"), metric: BudgetMetric, policy: BudgetPolicy })
 
@@ -86,7 +86,7 @@ export const ModelConfiguration = Schema.Struct({
 })
 export type ModelConfiguration = typeof ModelConfiguration.Type
 export const ModelConfigured = Schema.Struct({ type: Schema.Literal("ModelConfigured"), ...ModelConfiguration.fields })
-export const ModelUpdated = Schema.Struct({ type: Schema.Literal("ModelUpdated"), ...ModelConfiguration.fields })
+export const ModelUpdated = event({ type: "ModelUpdated", ...ModelConfiguration.fields })
 
 export const ModelCalled = Schema.Union([
   Schema.Struct({ type: Schema.Literal("ModelCalled"), purpose: Schema.Literal("inference"), ...ModelConfiguration.fields, turnId: Schema.String, callId: Schema.String }),
@@ -183,7 +183,10 @@ export const resolvePermission = (action: string, requestId: string, decision: t
   ({ type: "PermissionResolved", action, requestId, decision })
 
 export const updatePermission = (policy: typeof PermissionPolicy.Type): typeof PermissionUpdated.Type =>
-  ({ type: "PermissionUpdated", policy })
+  PermissionUpdated.make({ policy })
+
+export const updateModel = (configuration: ModelConfiguration): typeof ModelUpdated.Type =>
+  ModelUpdated.make(configuration)
 
 // updateBudget replaces the base allowance while retaining usage and grants from resolved requests.
 export const updateBudget = (metric: string, policy: typeof BudgetPolicy.Type): typeof BudgetUpdated.Type =>
