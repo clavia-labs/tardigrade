@@ -13,6 +13,10 @@ export const INIT_TEMPLATES = ["quickstart", "agent", "rlm"] as const
 export type InitTemplate = typeof INIT_TEMPLATES[number]
 export const DEFAULT_INIT_TEMPLATE: InitTemplate = "quickstart"
 
+export const INIT_RUNTIMES = ["bun", "node"] as const
+export type InitRuntime = typeof INIT_RUNTIMES[number]
+export const DEFAULT_INIT_RUNTIME: InitRuntime = "bun"
+
 export const actorTemplateCandidates = (template: InitTemplate): ReadonlyArray<string> => [
   `../../examples/${template}/actor.ts`,
   `../../../examples/${template}/actor.ts`

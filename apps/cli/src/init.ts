@@ -5,7 +5,7 @@ import { CLOUDFLARE_MODEL_CATALOG_MIGRATION } from "@clavia/tardigrade-cloudflar
 import { modelProviderModuleOf, type ModelProtocol } from "@clavia/tardigrade-model/providers/directory"
 
 import { CELLD_PROJECT_CONFIG_PATH, celldConfigOf } from "./celld"
-import { actorTemplate, DEFAULT_INIT_TEMPLATE, type InitTemplate } from "./template"
+import { actorTemplate, DEFAULT_INIT_RUNTIME, DEFAULT_INIT_TEMPLATE, type InitRuntime, type InitTemplate } from "./template"
 import type { SetupAnswers, SetupFiles } from "./setup"
 import { dependencyVersionIn, versionIn } from "./version"
 import { callCommand, RLM_ONBOARDING_BRIEF, shellWord } from "./workflow"
@@ -20,6 +20,8 @@ export const DEFAULT_PACKAGE_MANIFEST = "package.json"
 export const DEFAULT_MODEL_LOCK = MODEL_LOCK_FILE
 export const DEFAULT_CATALOG_MIGRATION = "migrations/0001_catalog.sql"
 export const DISCORD_INVITE_URL = "https://discord.gg/Z74jwRxz4k"
+// NODE_TYPESCRIPT_LOADER is the loader a Node project runs server.ts with; Node strips types only outside node_modules, and tardie ships TypeScript source (init.test.ts pins it to the platform package's tsx).
+export const NODE_TYPESCRIPT_LOADER = { name: "tsx", version: "^4.23.15" } as const
 
 export interface InitActorOptions {
   readonly cwd?: string
@@ -30,10 +32,12 @@ export interface InitActorOptions {
   readonly modelProvider?: string
   readonly modelLock?: ModelLock
   readonly template?: InitTemplate
+  readonly runtime?: InitRuntime
 }
 
 export interface InitializedActor {
   readonly template: InitTemplate
+  readonly runtime: InitRuntime
   readonly name: string
   readonly directory: string
   readonly entry: string
@@ -137,21 +141,23 @@ const packageTemplate = (
   version: string,
   effectVersion: string,
   platformBunVersion: string,
-  template: InitTemplate
+  template: InitTemplate,
+  runtime: InitRuntime
 ): string => `${JSON.stringify({
   private: true,
   type: "module",
   scripts: {
-    dev: template === "quickstart" ? `bun --watch ${DEFAULT_SERVER_ENTRY}` : `bun --env-file=.dev.vars --watch ${DEFAULT_SERVER_ENTRY}`,
+    dev: runtime === "node" ? `node --import ${NODE_TYPESCRIPT_LOADER.name} --watch ${DEFAULT_SERVER_ENTRY}` : template === "quickstart" ? `bun --watch ${DEFAULT_SERVER_ENTRY}` : `bun --env-file=.dev.vars --watch ${DEFAULT_SERVER_ENTRY}`,
     "dev:cloudflare": "bunx wrangler dev",
     "deploy:cloudflare": "bunx wrangler deploy",
     "deploy:celld": `celld deploy --config ${CELLD_PROJECT_CONFIG_PATH}`
   },
   dependencies: {
-    "@effect/platform-bun": platformBunVersion,
+    ...(runtime === "bun" ? { "@effect/platform-bun": platformBunVersion } : {}),
     effect: effectVersion,
     tardie: version
   },
+  ...(runtime === "node" ? { devDependencies: { [NODE_TYPESCRIPT_LOADER.name]: NODE_TYPESCRIPT_LOADER.version } } : {}),
   overrides: {
     "@effect/platform-node-shared": platformBunVersion,
     effect: effectVersion
@@ -174,6 +180,8 @@ export const initActor = async (name: string, options: InitActorOptions): Promis
     ...(options.template === undefined ? {} : { template: options.template })
   })
   const template = options.template ?? DEFAULT_INIT_TEMPLATE
+  const runtime = options.runtime ?? DEFAULT_INIT_RUNTIME
+  if (runtime === "node" && template !== "quickstart") throw new Error(`The ${template} template runs on Bun. Use --template quickstart for a Node project.`)
   const modern = template !== "rlm"
   const manifestValue = JSON.parse(manifestTemplate(name, options.now ?? new Date()))
   if (modern) {
@@ -200,7 +208,7 @@ export const initActor = async (name: string, options: InitActorOptions): Promis
 
   try {
     await writeFile(entry, source, "utf8")
-    await writeFile(server, modern ? await templateFile("server.ts") : serverTemplate(modelProviderModuleOf(options.modelProvider, options.modelProtocol ?? "openai-chat-completions")), "utf8")
+    await writeFile(server, modern ? await templateFile(runtime === "node" ? "server.node.ts" : "server.ts") : serverTemplate(modelProviderModuleOf(options.modelProvider, options.modelProtocol ?? "openai-chat-completions")), "utf8")
     await writeFile(worker, modern ? await templateFile("worker.ts") : workerTemplate(modelProviderModuleOf(options.modelProvider, options.modelProtocol ?? "openai-chat-completions")), "utf8")
     if (template === "quickstart") await writeFile(resolve(directory, "SKILL.md"), await templateFile("SKILL.md"), "utf8")
     if (template === "agent") {
@@ -212,7 +220,7 @@ export const initActor = async (name: string, options: InitActorOptions): Promis
     }
     await writeFile(manifest, manifestSource, "utf8")
     await writeFile(celldManifest, celldConfigOf(manifestSource, manifest).source, "utf8")
-    await writeFile(packageManifest, packageTemplate(packageVersion, effectVersion, platformBunVersion, template), "utf8")
+    await writeFile(packageManifest, packageTemplate(packageVersion, effectVersion, platformBunVersion, template, runtime), "utf8")
     await writeFile(modelLock, `${JSON.stringify(options.modelLock ?? emptyModelLock(), null, 2)}\n`, "utf8")
     if (!modern) {
       await mkdir(resolve(directory, "migrations"))
@@ -223,7 +231,7 @@ export const initActor = async (name: string, options: InitActorOptions): Promis
     throw error
   }
 
-  return { name, directory, entry, server, worker, manifest, celldManifest, packageManifest, modelLock, ...(!modern ? { catalogMigration } : {}), template: options.template ?? DEFAULT_INIT_TEMPLATE }
+  return { name, directory, entry, server, worker, manifest, celldManifest, packageManifest, modelLock, ...(!modern ? { catalogMigration } : {}), template, runtime }
 }
 
 const shownPath = (cwd: string, path: string): string => {
