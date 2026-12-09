@@ -7,8 +7,8 @@ export { DEFAULT_LOG_SEARCH_INDEX_POLICY, type LogSearchIndexPolicy } from "./lo
 import { bridgeQuery, logQueryPolicy } from "./log-sql/bridge"
 import type { LogQueryEngine, LogQueryPolicy } from "./log-sql/types"
 export { DEFAULT_LOG_QUERY_POLICY, type LogQueryPolicy } from "./log-sql/types"
-import type { JournalQuery } from "@clavia/tardigrade-core"
-import { ThreadCreated, ThreadUpdated, CoreEvent, EffectRequested, EffectRef, InvocationIdentity, createInvocationLookup, hasCoreEventType, observeRecord } from "@clavia/tardigrade-core"
+import type { JournalQuery, ThreadReadOptions, ThreadReadResult } from "@clavia/tardigrade-core"
+import { ThreadCreated, ThreadUpdated, CoreEvent, EffectRequested, EffectRef, InvocationIdentity, createInvocationLookup, hasCoreEventType, observeRecord, threadReadPolicy, validateThreadReadRange } from "@clavia/tardigrade-core"
 import { Effect, ManagedRuntime, Schema, Semaphore, Exit, Cause, Fiber, type Layer } from "effect"
 import { SqlClient } from "effect/sql"
 import { createScheduler, schedulerAlarm, JournalConflict, MessageMetadata, InboxMessageReceived, RuntimeError, type Recorded, type StoredCheckpoint, type Alarm, type ScheduledWake, type SchedulerPolicy, type SchedulerStorage, type WakeOutcome, PendingEffectInput, effectKey, type JournalChanges } from "@clavia/tardigrade-core"
@@ -25,6 +25,20 @@ export { DEFAULT_FAMILY_INDEX_BATCH_SIZE, type FamilyIndexOptions } from "./sql-
 import { checkpointDigestSync, journalCall } from "@clavia/tardigrade-core"
 import { CHECKPOINT_CHUNK_ROW_OVERHEAD_BYTES, DEFAULT_CHECKPOINT_CHUNK_BYTES, validateCheckpointChunkBytes, encodeCheckpointChunks, decodeCheckpointChunks, type CheckpointChunk, type CheckpointChunkOptions } from "./checkpoint/chunks"
 export { DEFAULT_CHECKPOINT_CHUNK_BYTES, type CheckpointChunkOptions } from "./checkpoint/chunks"
+
+// sumBoundedRecordBytes validates contiguous sequence metadata and enforces maxBytes before loading payloads.
+export function sumBoundedRecordBytes(sizes: readonly { readonly seq: number; readonly byte_length: number }[], from: number, count: number, maxBytes: number): number {
+  if (sizes.length !== count) throw new RuntimeError("Thread read range is unavailable")
+  let readBytes = 0
+  for (let index = 0; index < sizes.length; index++) {
+    const row = sizes[index]!
+    if (row.seq !== from + index) throw new RuntimeError("Invalid journal sequence")
+    if (typeof row.byte_length !== "number" || !Number.isSafeInteger(row.byte_length) || row.byte_length < 0) throw new RuntimeError("Invalid journal record size")
+    readBytes += row.byte_length
+    if (readBytes > maxBytes) throw new RuntimeError(`Thread read exceeds maxBytes ${maxBytes}`)
+  }
+  return readBytes
+}
 
 // decodeSqlJournalRecord reconstructs a logical record for journal readers and storage exporters (journalEventChunks).
 export function decodeSqlJournalRecord<Event extends object>(text: string, chunks: readonly CheckpointChunk[] | (() => readonly CheckpointChunk[]) = []): Recorded<Event> {
@@ -354,6 +368,22 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
       }))
     }),
     read: readPosition.pipe(Effect.flatMap(position => readRange(0, position))),
+    readBoundedRange: (readOptions: ThreadReadOptions = {}): Effect.Effect<ThreadReadResult<Event>, Error> => Effect.gen(function* () {
+      const policy = yield* Effect.try({ try: () => threadReadPolicy(readOptions), catch: RuntimeError.from })
+      const sql = yield* client
+      return yield* transaction(sql, Effect.gen(function* () {
+        const position = yield* readHead(sql)
+        const from = readOptions.from ?? 0, to = readOptions.to ?? position
+        yield* Effect.try({ try: () => validateThreadReadRange(from, to, position), catch: RuntimeError.from })
+        const count = to - from
+        if (count > policy.maxRecords) return yield* Effect.fail(new RuntimeError(`Thread read exceeds maxRecords ${policy.maxRecords}`))
+        if (count === 0) return { position, from, to, records: [], readRecords: 0, readBytes: 0, policy }
+        const sizes = yield* sql<{ seq: number; byte_length: number }>`SELECT seq, CASE WHEN json_extract(event, '$.chunkCount') IS NOT NULL THEN json_extract(event, '$.byteLength') ELSE length(CAST(event AS BLOB)) END AS byte_length FROM experimental_events WHERE actor = ${options.actor} AND seq >= ${from} AND seq < ${to} ORDER BY seq`
+        const readBytes = yield* Effect.try({ try: () => sumBoundedRecordBytes(sizes, from, count, policy.maxBytes), catch: RuntimeError.from })
+        const stored = yield* readRecords(sql, from, to)
+        return { position, from, to, records: stored.map((entry, index) => ({ position: from + index, record: observeRecord(entry) })), readRecords: count, readBytes, policy }
+      }))
+    }),
     readBefore: (position: number) => readRange(0, position),
     readAfter: (position: number) => readPosition.pipe(Effect.flatMap(head => readRange(position, head))),
     readInputs: Effect.gen(function* () {
@@ -383,6 +413,7 @@ export function sqlJournal<Event extends object>(options: CheckpointChunkOptions
     lookupInvocation: createInvocationLookup(identity => runSynchronous(access.lookupInvocation(identity))),
     readPosition: () => runSynchronous(access.readPosition),
     readRange: (from: number, to: number) => runSynchronous(access.readRange(from, to)),
+    readBoundedRange: (readOptions?: ThreadReadOptions) => runSynchronous(access.readBoundedRange(readOptions)),
     readOperation: (ref: EffectRef, position: number) => runSynchronous(access.readOperation(ref, position)),
     readAtomCheckpoint: (identity: AtomCheckpointIdentity, position: number) => {
       const sql = runSynchronous(client)

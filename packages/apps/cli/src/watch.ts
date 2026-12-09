@@ -1,8 +1,8 @@
 import { styleText, stripVTControlCharacters } from "node:util"
 import { Console, Effect, Schema } from "effect"
-import { RuntimeError, type Recorded } from "@clavia/tardigrade-core"
+import { RuntimeError, type ObservedRecord } from "@clavia/tardigrade-core"
 import type { ThreadCoordinate } from "@clavia/tardigrade-core"
-import { observeBunThread } from "@clavia/tardigrade-platform/bun"
+import { readThread } from "@clavia/tardigrade-platform/bun"
 const Event = Schema.Record(Schema.String, Schema.Unknown)
 type Event = typeof Event.Type
 
@@ -16,7 +16,7 @@ const line = (value: unknown) => value == null ? "" : Array.from(stripVTControlC
 }).join("").replace(/\s+/g, " ").trim()
 
 
-function formatEntry(record: Recorded<Event>, seq: number, width = DEFAULT_WATCH_WIDTH, color = false): string {
+function formatEntry(record: ObservedRecord<Event>, seq: number, width = DEFAULT_WATCH_WIDTH, color = false): string {
   if (!Number.isSafeInteger(width) || width < 1) throw new RuntimeError("Event log width must be a positive integer")
   const { event, recordedAt } = record
   const { type, ...payload } = event
@@ -54,9 +54,7 @@ export const watchLog = (options: {
   if (!Number.isSafeInteger(options.after) || options.after < -1) return yield* Effect.fail(new RuntimeError("--after must be an integer of at least -1"))
   if (options.width !== undefined && (!Number.isSafeInteger(options.width) || options.width < 1)) return yield* Effect.fail(new RuntimeError("--width must be a positive integer"))
   if (!options.json) yield* Console.log("All events; … marks clipped text. Use --json for full events.")
-  let store: ReturnType<typeof observeBunThread<Event>> | undefined
   let identity: string | undefined
-  yield* Effect.addFinalizer(() => Effect.suspend(() => store?.close ?? Effect.void))
   let after = options.after
   while (true) {
     const coordinate = options.coordinate ?? (yield* options.resolveThread.pipe(Effect.mapError(RuntimeError.from)))
@@ -67,17 +65,17 @@ export const watchLog = (options: {
     }
     const key = JSON.stringify(coordinate)
     if (key !== identity) {
-      yield* Effect.suspend(() => store?.close ?? Effect.void)
-      store = observeBunThread({ storage: options.storage, coordinate, schema: Event })
       identity = key
       after = options.after
       if (!options.json) yield* Console.log(`Thread: ${coordinate.thread}`)
     }
-    const current = store!
-    yield* current.refresh.pipe(Effect.mapError(RuntimeError.from))
-    const entries = yield* Effect.try({ try: () => current.records.get().slice(after + 1, after + 1 + options.batchSize), catch: RuntimeError.from })
-    for (const record of entries) {
-      const seq = after + 1
+    const head = yield* readThread<Event>({ storage: options.storage, coordinate, from: 0, to: 0 }).pipe(Effect.mapError(RuntimeError.from))
+    const from = after + 1
+    const to = Math.min(head.position, from + options.batchSize)
+    const entries = to > from
+      ? (yield* readThread<Event>({ storage: options.storage, coordinate, from, to, maxRecords: options.batchSize }).pipe(Effect.mapError(RuntimeError.from))).records
+      : []
+    for (const { position: seq, record } of entries) {
       const width = options.width ?? (process.stdout.columns ? process.stdout.columns - 1 : DEFAULT_WATCH_WIDTH)
       yield* Console.log(options.json ? JSON.stringify({ seq, ...record }) : formatEntry(record, seq, Math.max(1, width), !!process.stdout.isTTY))
       after = seq
