@@ -6,7 +6,8 @@ import { checkpointSchema, checkpointFormats } from "../properties/checkpoint/sc
 import { familyCheckpointIndexing } from "../properties/checkpoint/family"
 import { logStorage } from "../properties/log"
 import { modelContextRecovery } from "../properties/turn-facts"
-import type { Journal } from "@clavia/tardigrade-core"
+import { Actor, actorMethod, DEFAULT_EXTERNAL_SENDER, durableAtom, effectAtom, event, type Journal } from "@clavia/tardigrade-core"
+import { Layer } from "effect"
 import type { EffectServiceClient } from "../fixtures/effect-service"
 import { bunEffectService } from "../fixtures/bun/effect-service"
 import { Effect, Schema } from "effect"
@@ -18,7 +19,7 @@ import { Database } from "bun:sqlite"
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
-import { bunJournal, observeBunThread } from "../../src/bun"
+import { bunJournal, host, observeBunThread, readThread } from "../../src/bun"
 import { localThreadPath } from "../../src/shared/local/observe"
 import { pendingInputRecovery, cancellationInputRecovery, stoppedInputRecovery, cancellationStall, cancellationRetryRecovery } from "../properties/runtime/pending-input-recovery"
 import { checkpointStorage } from "../properties/checkpoint/storage"
@@ -145,4 +146,59 @@ test("combined checkpoint write limit", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tardie-checkpoint-limits-"))
   try { await checkpointLimits({ open: () => bunJournal({ filename: join(directory, "limits.sqlite"), actor: "limits" }) }) }
   finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
+test("readThread enforces range and byte budgets before loading chunks without activating actors", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tardie-read-thread-"))
+  const coordinate = { actor: "fixture", instance: "default", thread: "bounded" }
+  const filename = localThreadPath(directory, coordinate)
+  mkdirSync(dirname(filename), { recursive: true })
+  const journal = bunJournal({ filename, actor: "events", eventInlineBytes: 512, checkpointChunkBytes: 4096 })
+  try {
+    journal.append(0, [
+      { recordedAt: 100, message: { id: "m0", from: DEFAULT_EXTERNAL_SENDER, invocation: { method: "record", input: "fact-0" } }, event: { type: "MessageReceived", body: { fact: "short 27-byte fact payload!" } } },
+      { recordedAt: 200, message: { id: "m1", from: DEFAULT_EXTERNAL_SENDER, invocation: { method: "record", input: "fact-1" } }, event: { type: "MessageReceived", body: { fact: "x".repeat(160_000) } } },
+      { recordedAt: 300, message: { id: "m2", from: DEFAULT_EXTERNAL_SENDER, invocation: { method: "record", input: "fact-2" } }, event: { type: "MessageReceived", body: { fact: "tail fact" } } },
+    ])
+    await Effect.runPromise(journal.close)
+    const db = new Database(filename)
+    try { db.run("DELETE FROM experimental_event_chunks WHERE actor = 'events' AND seq = 1") } finally { db.close() }
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const first = yield* readThread({ storage: directory, coordinate, from: 0, to: 1, maxRecords: 2, maxBytes: 4096 })
+      expect(first).toMatchObject({ position: 3, from: 0, to: 1, readRecords: 1 })
+      expect(first.records[0]?.position).toBe(0)
+      expect(first.records[0]?.record.recordedAt).toBe(100)
+      expect(first.records[0]?.record.message?.invocation).toEqual({ method: "record", input: "fact-0" })
+      expect((yield* Effect.flip(readThread({ storage: directory, coordinate, from: 1, to: 2, maxBytes: 4096 }))).message).toContain("maxBytes")
+      expect((yield* readThread({ storage: directory, coordinate, from: 2, to: 3, maxBytes: 4096 })).records[0]?.position).toBe(2)
+      expect((yield* Effect.flip(readThread({ storage: directory, coordinate, from: 0, to: 3, maxRecords: 2 }))).message).toContain("maxRecords")
+    }))
+
+    const hostDir = mkdtempSync(join(tmpdir(), "tardie-host-read-"))
+    try {
+      const Noted = event({ type: "Noted", text: Schema.String })
+      const noted = durableAtom({ name: "cold.noted", input: Noted, schema: Schema.String, initial: "", reduce: (_, item) => item.text })
+      const ColdActor = Actor.make("cold", Effect.succeed({
+        atom: effectAtom(get => ({ view: get(noted), events: {}, acts: {} })),
+        methods: { note: actorMethod({ inputSchema: Schema.String, outputSchema: Schema.String, onReceive: Noted.from(text => ({ text })), result: (text, get) => get(noted) === text ? { status: "completed", output: text } : undefined }) },
+      }))
+      let boots = 0
+      const trackingLayer = Layer.effectDiscard(Effect.sync(() => { boots++ }))
+      const firstHost = await Effect.runPromise(host(ColdActor, { storage: hostDir, layer: trackingLayer }))
+      try {
+        const thread = await Effect.runPromise(firstHost.allocateRootThread({ instance: "default", name: "t1" }))
+        expect(await Effect.runPromise(thread.methods.note("hello", { id: "call-1" }))).toBe("hello")
+      } finally { await Effect.runPromise(firstHost.close) }
+
+      boots = 0
+      const coldHost = await Effect.runPromise(host(ColdActor, { storage: hostDir, layer: trackingLayer }))
+      try {
+        const slice = await Effect.runPromise(readThread({ storage: hostDir, coordinate: { actor: "cold", instance: "default", thread: "t1" }, maxBytes: 8192 }))
+        expect(slice.records[0]?.record.event).toMatchObject({ type: "ThreadCreated" })
+        expect(slice.records.some(entry => entry.record.message?.invocation?.method === "note" && entry.record.message.invocation.input === "hello")).toBe(true)
+        expect(boots).toBe(0)
+      } finally { await Effect.runPromise(coldHost.close) }
+    } finally { rmSync(hostDir, { recursive: true, force: true }) }
+  } finally { rmSync(directory, { recursive: true, force: true }) }
 })

@@ -5,7 +5,7 @@ import { journalCall } from "@clavia/tardigrade-core"
 import { DurableObject } from "cloudflare:workers"
 import { Cause, Context, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
 import { isDeepStrictEqual } from "node:util"
-import { createActorExecution, createActorStore, createSupervisor, createScheduler, createWatchdog, DEFAULT_EXTERNAL_SENDER, Invocation, PromiseSettled, PromiseTimedOut, RuntimeError, Scheduler, schedulerAlarm, Supervisor, ThreadCoordinate, ThreadCreated, ThreadUpdated, type ActorMethods, type IncomingMessage, type InitialState, type MessageReceipt, type MessageDelivery, type ThreadRequest, type RecoveryState, type WatchdogTarget, type WatchdogPolicy, type SchedulerPolicy, type Recorded, type StoredCheckpoint, type ActorExecutionOptions } from "@clavia/tardigrade-core"
+import { createActorExecution, createActorStore, createSupervisor, createScheduler, createWatchdog, DEFAULT_EXTERNAL_SENDER, Invocation, PromiseSettled, PromiseTimedOut, RuntimeError, Scheduler, schedulerAlarm, Supervisor, ThreadCoordinate, ThreadCreated, ThreadUpdated, threadReadPolicy, type ActorMethods, type IncomingMessage, type InitialState, type MessageReceipt, type MessageDelivery, type ThreadRequest, type RecoveryState, type WatchdogTarget, type WatchdogPolicy, type SchedulerPolicy, type Recorded, type StoredCheckpoint, type ActorExecutionOptions, type ThreadReadOptions, type ThreadReadResult } from "@clavia/tardigrade-core"
 import { createInvocation } from "@clavia/tardigrade-core/services/invocation"
 import type { createThreadHost } from "@clavia/tardigrade-core/runtime/layers"
 import { initializeThread, updateThreadVersion } from "@clavia/tardigrade-core/services/journal/thread"
@@ -39,6 +39,19 @@ export interface ThreadRuntimeStub {
   readonly receive: (packet: IncomingMessage) => Promise<MessageReceipt>
   readonly fetch: (request: Request) => Promise<Response>
 }
+export interface CloudflareThreadStorage<Event extends object = object> {
+  readonly getByName: (name: string) => { readonly readRange: (options?: ThreadReadOptions) => Promise<ThreadReadResult<Event>> }
+}
+
+// readThread reads a bounded observed range from a Cloudflare THREADS DO namespace without activating the actor.
+export function readThread<Event extends object = object>(options: { readonly storage: CloudflareThreadStorage<Event>; readonly coordinate: ThreadCoordinate } & ThreadReadOptions): Effect.Effect<ThreadReadResult<Event>, Error> {
+  return Effect.gen(function* () {
+    const policy = yield* Effect.try({ try: () => threadReadPolicy(options), catch: RuntimeError.from })
+    const stub = options.storage.getByName(cloudflareThreadName(options.coordinate))
+    return yield* Effect.tryPromise({ try: () => stub.readRange({ ...(options.from === undefined ? {} : { from: options.from }), ...(options.to === undefined ? {} : { to: options.to }), ...policy }), catch: RuntimeError.from })
+  })
+}
+
 export interface CloudflareObjectBindings {
   readonly ACTORS: { readonly getByName: (name: string) => ActorDirectoryStub }
   readonly THREADS: { readonly getByName: (name: string) => ThreadRuntimeStub }
@@ -385,6 +398,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
       return methodHttp(host, http, context)(request)
     }
     async alarm() { await this.identityReady; if (this.coordinate) { this.storage(); await Effect.runPromise(this.watchdog.restore.pipe(Effect.andThen(this.scheduler.alarm))) } }
+    async readRange(options?: ThreadReadOptions): Promise<ThreadReadResult<Event>> { await this.identityReady; return Effect.runPromise(journalCall(() => this.storage().readBoundedRange(options))) }
     async records(): Promise<readonly Recorded<Event>[]> { await this.identityReady; return Effect.runPromise(journalCall(() => this.storage().read())) }
     async checkpoint(): Promise<StoredCheckpoint | undefined> { await this.identityReady; return Effect.runPromise(journalCall(() => this.storage().readCheckpoint())) }
     async dispose() { return this.ctx.blockConcurrencyWhile(async () => {

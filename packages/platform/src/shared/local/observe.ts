@@ -1,10 +1,10 @@
 import { existsSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { Effect, type Schema } from "effect"
-import { RuntimeError, type Recorded } from "@clavia/tardigrade-core"
+import { observeRecord, RuntimeError, threadReadPolicy, validateThreadReadRange, type Recorded, type ThreadReadOptions, type ThreadReadResult } from "@clavia/tardigrade-core"
 import { createJournalStore, createSupervisorStore, createThreadStore, SupervisorEvent, type ThreadCoordinate } from "@clavia/tardigrade-core"
 
-import { decodeSqlJournalRecord } from "../sql-journal"
+import { decodeSqlJournalRecord, sumBoundedRecordBytes } from "../sql-journal"
 import type { CheckpointChunk } from "../checkpoint/chunks"
 import type { LocalDriver } from "./driver"
 
@@ -27,6 +27,43 @@ function reader<Event extends object>(driver: LocalOpener, filename: string, act
       })
     } finally { database.close() }
   }, catch: RuntimeError.from })
+}
+
+// readLocalThread reads a bounded observed range from a thread's SQLite journal read-only without starting the actor.
+export function readLocalThread<Event extends object>(driver: LocalOpener, options: { readonly storage: string; readonly coordinate: ThreadCoordinate } & ThreadReadOptions): Effect.Effect<ThreadReadResult<Event>, Error> {
+  return Effect.try({
+    try: () => {
+      const policy = threadReadPolicy(options), filename = localThreadPath(options.storage, options.coordinate)
+      if (!existsSync(filename)) {
+        const from = options.from ?? 0, to = options.to ?? 0
+        validateThreadReadRange(from, to, 0)
+        return { position: 0, from, to, records: [], readRecords: 0, readBytes: 0, policy }
+      }
+      const database = driver.open(filename, "readonly")
+      try {
+        const hasEvents = database.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'experimental_events'")
+        const head = hasEvents ? database.get<{ seq: number }>("SELECT seq FROM experimental_events WHERE actor = 'events' ORDER BY seq DESC LIMIT 1") : undefined
+        const position = head === undefined ? 0 : head.seq + 1
+        if (!Number.isSafeInteger(position) || position < 0) throw new RuntimeError("Invalid journal position")
+        const from = options.from ?? 0, to = options.to ?? position
+        validateThreadReadRange(from, to, position)
+        const count = to - from
+        if (count > policy.maxRecords) throw new RuntimeError(`Thread read exceeds maxRecords ${policy.maxRecords}`)
+        if (count === 0) return { position, from, to, records: [], readRecords: 0, readBytes: 0, policy }
+        const sizes = database.all<{ seq: number; byte_length: number }>("SELECT seq, CASE WHEN json_extract(event, '$.chunkCount') IS NOT NULL THEN json_extract(event, '$.byteLength') ELSE length(CAST(event AS BLOB)) END AS byte_length FROM experimental_events WHERE actor = 'events' AND seq >= ? AND seq < ? ORDER BY seq", from, to)
+        const readBytes = sumBoundedRecordBytes(sizes, from, count, policy.maxBytes)
+        const rows = database.all<{ seq: number; event: string }>("SELECT seq, event FROM experimental_events WHERE actor = 'events' AND seq >= ? AND seq < ? ORDER BY seq", from, to)
+        if (rows.length !== count) throw new RuntimeError("Thread read range is unavailable")
+        const records = rows.map((row, index) => {
+          if (row.seq !== from + index || typeof row.event !== "string") throw new RuntimeError("Invalid journal sequence")
+          const stored = decodeSqlJournalRecord<Event>(row.event, () => database.all<CheckpointChunk>("SELECT ordinal, payload FROM experimental_event_chunks WHERE actor = 'events' AND seq = ? ORDER BY ordinal", row.seq))
+          return { position: row.seq, record: observeRecord(stored) }
+        })
+        return { position, from, to, records, readRecords: count, readBytes, policy }
+      } finally { database.close() }
+    },
+    catch: RuntimeError.from,
+  })
 }
 
 // observeLocalThread reads committed events and projections without starting the actor.
