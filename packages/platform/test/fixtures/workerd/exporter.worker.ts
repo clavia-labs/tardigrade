@@ -13,12 +13,11 @@ interface ExportBindings extends ExportSinkBinding {
   readonly EXPORT_THREADS: CloudflareObjectBindings["THREADS"]
 }
 
-const bindingsFor = (env: ExportBindings) => ({ ...env, ACTORS: env.EXPORT_ACTORS, THREADS: env.EXPORT_THREADS })
-
 export const exportMaxRetries = 1
 
 const worker = host(checkpointActor("regular"), {
   layer: Layer.empty,
+  bindings: (env: ExportBindings) => ({ ACTORS: env.EXPORT_ACTORS, THREADS: env.EXPORT_THREADS }),
   exporter: {
     options: {
       batchSize: 1,
@@ -35,20 +34,11 @@ const worker = host(checkpointActor("regular"), {
   },
 })
 
-export class ExportActorDO extends worker.ActorObject {
-  constructor(ctx: ConstructorParameters<typeof worker.ActorObject>[0], env: ExportBindings) {
-    super(ctx, bindingsFor(env))
-  }
-}
-
-export class ExportThreadDO extends worker.ThreadObject {
-  constructor(ctx: ConstructorParameters<typeof worker.ThreadObject>[0], env: ExportBindings) {
-    super(ctx, bindingsFor(env))
-  }
-}
+export class ExportActorDO extends worker.ActorObject {}
+export class ExportThreadDO extends worker.ThreadObject {}
 
 export function exporterFetch(request: Request, env: ExportBindings) {
-  return worker.fetch(request, bindingsFor(env))
+  return worker.fetch(request, env)
 }
 
 export class ExportSinkDO extends DurableObject {
