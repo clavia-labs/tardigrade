@@ -1,7 +1,7 @@
 import { RuntimeError, type ActorMethods, type Getter, type MethodResult, actorMethod, AbortRequested } from "@clavia/tardigrade-core"
 import { Schema } from "effect"
 import { inferenceState } from "../atoms/durable/inference"
-import { MessageContent, TurnRequested } from "../contracts/events"
+import { CompactionRatios, CompactionUpdated, MessageContent, TurnRequested } from "../contracts/events"
 
 export const AgentMessageOutput = Schema.Struct({ text: Schema.String })
 export type AgentMessageOutput = typeof AgentMessageOutput.Type
@@ -36,6 +36,11 @@ export const agentMethods = {
     })),
     result: (_, get, context) => agentReply(context.id, get),
     onCancel: AbortRequested.from((_, context) => ({ ref: context.ref, reason: context.reason })),
+  }),
+  setCompaction: actorMethod({
+    inputSchema: CompactionRatios, outputSchema: CompactionRatios,
+    onReceive: CompactionUpdated.from(ratios => ratios),
+    result: input => ({ status: "completed", output: input }),
   }),
 }
 

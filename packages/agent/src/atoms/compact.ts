@@ -1,12 +1,12 @@
 import { createCompactionState, DEFAULT_COMPACTION_MAX_CONTEXT_MESSAGES } from "./durable/compaction"
-import { RuntimeError, effectAtom, type Atom } from "@clavia/tardigrade-core"
+import { RuntimeError, effectAtom, eventValue, type Atom } from "@clavia/tardigrade-core"
 import { immutableMessage, immutableConversation } from "../experimental/trajectory-log"
 import { modelMessageRendererV1, type LogModelContext } from "../contracts/model-context"
 import { isUserContextSuffix } from "../contracts/context"
 import { type TrajectorySource } from "./durable/trajectory"
 import { Effect } from "effect"
 import { Atom as NativeAtom } from "effect/reactivity"
-import { type Conversation, ModelCalled, ModelReturned, CompactionFailed } from "../contracts/events"
+import { type Conversation, CompactionConfigured, ModelCalled, ModelReturned, CompactionFailed } from "../contracts/events"
 import { modelSelection } from "../compat/model"
 import { Summarize, requests, failureMessage } from "../contracts/acts"
 
@@ -71,10 +71,12 @@ export function compact(trajectory: Atom<typeof Conversation.Type> | TrajectoryS
     }
     // compact declares log input during setup through a bounded read (PR #761).
     if (paged) get(trajectory.range({ from: 0, to: 0, limit: 1 }))
+    const activePolicy = state.policy ? { ...policy, triggerRatio: state.policy.triggerRatio, retainRatio: state.policy.retainRatio } : policy
+    const configureEvents = state.policy ? {} : { compaction: eventValue(CompactionConfigured.make({ triggerRatio: policy.triggerRatio, retainRatio: policy.retainRatio })) }
     const selection = get(model)
-    if (!selection) return { view: { position: "configuring" as const, policy }, events: {}, acts: {} }
-    const triggerTokens = Math.floor(selection.contextWindowTokens * policy.triggerRatio)
-    const retainTokens = Math.floor(selection.contextWindowTokens * policy.retainRatio)
+    if (!selection) return { view: { position: "configuring" as const, policy: activePolicy }, events: configureEvents, acts: {} }
+    const triggerTokens = Math.floor(selection.contextWindowTokens * activePolicy.triggerRatio)
+    const retainTokens = Math.floor(selection.contextWindowTokens * activePolicy.retainRatio)
     if (retainTokens < 1 || triggerTokens <= retainTokens) throw new RuntimeError("Compaction thresholds require triggerTokens > retainTokens >= 1")
     if (!state.summary) summaryCache = undefined
     else if (summaryCache?.text !== state.summary) {
@@ -84,8 +86,8 @@ export function compact(trajectory: Atom<typeof Conversation.Type> | TrajectoryS
     const summary = summaryCache ? [summaryCache.message] : []
     const summarySize = summaryCache?.size ?? 0
     const usage = (size: number) => ({ estimatedTokens: Math.ceil(size / policy.charsPerToken), contextWindowTokens: selection.contextWindowTokens, triggerTokens, retainTokens })
-    if (state.failure !== null) return { view: { position: "failed" as const, reason: state.failure, policy, ...usage(summarySize) }, events: {}, acts: {} }
-    if (state.pending) return { view: { position: "compacting" as const, policy, ...usage(summarySize) }, events: {}, acts: {} }
+    if (state.failure !== null) return { view: { position: "failed" as const, reason: state.failure, policy: activePolicy, ...usage(summarySize) }, events: configureEvents, acts: {} }
+    if (state.pending) return { view: { position: "compacting" as const, policy: activePolicy, ...usage(summarySize) }, events: configureEvents, acts: {} }
     const messages: Array<typeof Conversation.Type[number]> = []
     const positions: number[] = []
     const totals = [0]
@@ -142,8 +144,8 @@ export function compact(trajectory: Atom<typeof Conversation.Type> | TrajectoryS
     const anchored = anchor && anchor.through === state.through && anchor.model.provider === selection.model.provider
       && anchor.model.model_id === selection.model.model_id && anchorIndex >= 0 && messages[anchorIndex]?.role === "assistant"
     const contextSize = anchored ? Math.max(size, anchor.tokens * policy.charsPerToken + totals[messages.length]! - totals[anchorIndex + 1]!) : size
-    const ready = { position: "ready" as const, messages: immutableConversation([...summary, ...messages]), ...(logContext ? { logContext } : {}), policy, ...usage(contextSize) }
-    if (!more && ready.estimatedTokens < triggerTokens) return { view: ready, events: {}, acts: {} }
+    const ready = { position: "ready" as const, messages: immutableConversation([...summary, ...messages]), ...(logContext ? { logContext } : {}), policy: activePolicy, ...usage(contextSize) }
+    if (!more && ready.estimatedTokens < triggerTokens) return { view: ready, events: configureEvents, acts: {} }
     const boundaries: number[] = []
     const pending = new Set<string>()
     for (let index = 0; index < messages.length; index++) {
@@ -155,8 +157,8 @@ export function compact(trajectory: Atom<typeof Conversation.Type> | TrajectoryS
     }
     if (more && pending.size === 0 && messages.length > 0) boundaries.push(messages.length)
     if (!boundaries.length) {
-      if (more) return { view: { position: "failed" as const, reason: "Compaction window cannot fit a complete message or tool exchange; increase maxContextMessages or the model context window", policy, ...usage(contextSize) }, events: {}, acts: {} }
-      return { view: ready, events: {}, acts: {} }
+      if (more) return { view: { position: "failed" as const, reason: "Compaction window cannot fit a complete message or tool exchange; increase maxContextMessages or the model context window", policy: activePolicy, ...usage(contextSize) }, events: configureEvents, acts: {} }
+      return { view: ready, events: configureEvents, acts: {} }
     }
     // measuredPrefixes bounds retained spans at recorded replies; incomplete spans remain charged to the tail (platform/test/bun/agent-compaction.test.ts, measured tails prevent repeated image compaction).
     const measuredPrefixes = new Map<number, number>()
@@ -179,8 +181,8 @@ export function compact(trajectory: Atom<typeof Conversation.Type> | TrajectoryS
     const nextCursor = positions[boundary - 1]! + 1
     const callId = `compact:${through}:${state.attempts}`
     return {
-      view: { position: "compacting" as const, policy, ...usage(contextSize) },
-      events: {}, acts: { compact: request(callId, {
+      view: { position: "compacting" as const, policy: activePolicy, ...usage(contextSize) },
+      events: configureEvents, acts: { compact: request(callId, {
         ...(state.origin === null ? {} : { origin: state.origin }),
         input: {
           model: selection.model,
