@@ -115,6 +115,22 @@ describe("RPC libraries", () => {
     expect(output.validate(invalid).valid).toBe(false)
   })
 
+  test("methods without parameters export closed object schemas", () => {
+    const library = defineLibrary({ name: "clock", description: "", methods: [
+      Rpc.make("now", { success: Schema.String }),
+      Rpc.make("status", { payload: Schema.Struct({}), success: Schema.String }),
+    ] })
+    const direct = tool({ name: "ping", description: "", input: Schema.Struct({}), run: () => Effect.succeed({ content: [] }) })
+    for (const spec of [...library.specs, direct.spec]) {
+      const exported = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(spec.inputSchema)
+      expect(exported).toEqual({ type: "object", properties: {}, additionalProperties: false })
+      const imported = SchemaRepresentation.fromJsonSchemaDocument(JsonSchema.fromSchemaDraft07(exported), DEFAULT_TOOL_SCHEMA_IMPORT_OPTIONS)
+      const providerValidator = new Validator(AiTool.getJsonSchema(AiTool.dynamic(spec.name, { description: spec.description, parameters: Schema.toEncoded(imported) })), "2020-12")
+      expect(providerValidator.validate({}).valid).toBe(true)
+      expect(providerValidator.validate({ extra: true }).valid).toBe(false)
+    }
+  })
+
   test("shares a typed declaration with a native Effect RPC client", async () => {
     const read = ({ key }: { key: string }) => Effect.succeed(`Note: ${key}`)
     const implementation = notes.implement({ read })
