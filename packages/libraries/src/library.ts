@@ -207,8 +207,10 @@ export interface Library<Name extends string = string, Rpcs extends Rpc.Any = Rp
   readonly rpcLayer: Layer.Layer<Rpc.ToHandler<Rpc.Prefixed<Rpcs, `${Name}__`>>, never, LibraryIdentity<Name, Rpcs> | RpcGroup.HandlersServices<Rpc.Prefixed<Rpcs, `${Name}__`>, BoundHandlers<Rpc.Prefixed<Rpcs, `${Name}__`>, Scope.Scope>>>
   readonly recover: <Method extends Rpcs["_tag"]>(
     method: Method,
-    run: LibraryMethodHandler<Extract<Rpcs, { readonly _tag: Method }>>,
-    onRecover: LibraryMethodHandler<Extract<Rpcs, { readonly _tag: Method }>>,
+    handlers: {
+      readonly run: LibraryMethodHandler<Extract<Rpcs, { readonly _tag: Method }>>
+      readonly recover: LibraryMethodHandler<Extract<Rpcs, { readonly _tag: Method }>>
+    },
   ) => LibraryMethodHandler<Extract<Rpcs, { readonly _tag: Method }>>
 }
 
@@ -249,7 +251,7 @@ function makeLibrary<const Name extends string, const Rpcs extends readonly Libr
     }),
   )))
   const named = Object.defineProperty(service, "name", { value: name, configurable: true }) as typeof service & { readonly name: Name }
-  const recover: Library<Name, Rpcs[number]>["recover"] = (_method, run, onRecover) => attachRecover(run, onRecover)
+  const recover: Library<Name, Rpcs[number]>["recover"] = (_method, handlers) => attachRecover(handlers.run, handlers.recover)
   return Object.assign(named, { rpc, rpcLayer: Layer.merge(rpc.toLayer(handlers), recoverLayer) as Library<Name, Rpcs[number]>["rpcLayer"], recover })
 }
 

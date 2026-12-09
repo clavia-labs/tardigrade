@@ -134,16 +134,15 @@ for (const execution of ["foreground", "background"] as const) {
       const started = Deferred.makeUnsafe<void>()
       const gate = Deferred.makeUnsafe<void>()
       const markersLayer = Layer.succeed(markers, {
-        write_marker: markers.recover(
-          "write_marker",
-          () => Effect.gen(function* () {
+        write_marker: markers.recover("write_marker", {
+          run: () => Effect.gen(function* () {
             executions++
             yield* Deferred.succeed(started, undefined)
             yield* Deferred.await(gate)
             return "written"
           }),
-          ({ line }) => Effect.fail(`Interrupted while writing ${line}; verify state before retrying.`),
-        ),
+          recover: ({ line }) => Effect.fail(`Interrupted while writing ${line}; verify state before retrying.`),
+        }),
       })
       const actor = Actor.make(`markers-${execution}`, Effect.map(tools(), atom => ({ atom })))
       const open = () => createTestStore({
