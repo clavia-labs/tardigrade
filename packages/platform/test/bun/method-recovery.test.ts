@@ -1,227 +1,247 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { expect, test } from "bun:test"
-import { Context, Deferred, Effect, Layer, Schema } from "effect"
+import { Deferred, Effect, Layer, Schema } from "effect"
+import { Prompt } from "effect/ai"
 import { Rpc } from "effect/rpc"
-import { act, Actor, effectAtom, effectKey } from "@clavia/tardigrade-core"
-import { defineLibrary, Library, MethodExecution, tool } from "@clavia/tardigrade-libraries"
-import { ToolReturned } from "@clavia/tardigrade-agent/contracts/events"
-import { tools } from "@clavia/tardigrade-agent/atoms/tools"
-import { ToolCatalog } from "@clavia/tardigrade-agent/actor/context"
-import { toolActs } from "@clavia/tardigrade-agent/services/tools"
-import { bunJournal } from "../../src/bun/index"
-import { bunPromises } from "../../src/bun/promises"
+import { Agent } from "@clavia/tardigrade-agent"
+import { act, Actor, actorMethod, durableAtom, effectAtom, effectKey, event } from "@clavia/tardigrade-core"
+import { Library, MethodExecution } from "@clavia/tardigrade-libraries"
+import { host } from "../../src/bun"
+import { contentModelServices } from "../fixtures/agent"
 import { completionState } from "../fixtures/completion-state"
-import { createTestStore } from "../properties/runtime/store"
 
-const withTempDb = async (work: (path: string) => Promise<void>) => {
-  const dir = mkdtempSync(join(tmpdir(), "tardie-recovery-"))
-  try { await work(join(dir, "journal.sqlite")) } finally { rmSync(dir, { recursive: true, force: true }) }
+const withTempStorage = async (work: (storage: string) => Promise<void>) => {
+  const storage = await mkdtemp(join(tmpdir(), "tardie-recovery-e2e-"))
+  try { await work(storage) } finally { await rm(storage, { recursive: true, force: true }) }
 }
 
-test("act.layer runs custom recover hook instead of implement on crash recovery", async () => {
-  await withTempDb(async db => {
+const waitForResult = async <Result extends { readonly status: string }>(read: () => Promise<Result>): Promise<Result> => {
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const result = await read()
+    if (result.status !== "pending") return result
+    await Bun.sleep(10)
+  }
+  return read()
+}
+
+test("Library.make recover settles an interrupted foreground tool call end-to-end without re-running it", async () => {
+  await withTempStorage(async storage => {
+    const billing = Library.make(
+      "billing",
+      Rpc.make("charge", { payload: Schema.Struct({ orderId: Schema.String }), success: Schema.String, error: Schema.String }),
+    )
+    const calls: string[] = []
+    const toolResults: Prompt.ToolResultPart[] = []
+    let modelCalls = 0
+    const started = Deferred.makeUnsafe<void>()
+    const gate = Deferred.makeUnsafe<void>()
+
+    const billingLayer = Layer.succeed(billing, {
+      charge: billing.recover("charge", {
+        run: ({ orderId }) => Effect.gen(function* () {
+          calls.push(`run:${orderId}`)
+          yield* Deferred.succeed(started, undefined)
+          yield* Deferred.await(gate)
+          return `charged:${orderId}`
+        }),
+        recover: ({ orderId }) => Effect.gen(function* () {
+          calls.push(`recover:${orderId}`)
+          return yield* Effect.fail(`Charge for ${orderId} was interrupted; verify status before retrying.`)
+        }),
+      }),
+    })
+
+    const model = contentModelServices(() => {}, {
+      toolCalls: prompt => {
+        modelCalls++
+        const results = prompt.content.flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-result") : [])
+        if (!results.length) return [{ id: "call-1", name: "billing__charge", params: { orderId: "order-1" } }]
+        toolResults.push(results.at(-1)!)
+        return []
+      },
+    })
+
+    const assistant = Actor.make("billing-agent-fg", Effect.gen(function* () {
+      const tools = yield* Agent.tools([billing])
+      const context = yield* Agent.compact(Agent.messages)
+      return yield* Agent.make({ system: "Charge orders.", tools, context })
+    }))
+
+    const first = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+    const pendingInvoke = Effect.runPromise(thread.invoke("message", { text: "Charge order-1" }, { id: "req-1" })).catch(() => undefined)
+    await Effect.runPromise(Deferred.await(started))
+    await Effect.runPromise(first.close)
+    await pendingInvoke
+
+    const second = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    try {
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      const reply = await waitForResult(() => Effect.runPromise(reopened!.result("message", "req-1")))
+      expect(reply).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(calls).toEqual(["run:order-1", "recover:order-1"])
+      expect(modelCalls).toBe(2)
+      expect(toolResults).toHaveLength(1)
+      expect(toolResults[0]!.isFailure).toBe(true)
+      expect(String(toolResults[0]!.result)).toContain("Charge for order-1 was interrupted")
+    } finally { await Effect.runPromise(second.close) }
+  })
+})
+
+test("Library.make recover can verify external state and complete a background tool call end-to-end", async () => {
+  await withTempStorage(async storage => {
+    const billing = Library.make(
+      "billing",
+      Rpc.make("charge", { payload: Schema.Struct({ orderId: Schema.String }), success: Schema.String, error: Schema.String })
+        .annotate(MethodExecution, "background"),
+    )
+    const calls: string[] = []
+    const toolResults: Prompt.ToolResultPart[] = []
+    const started = Deferred.makeUnsafe<void>()
+    const gate = Deferred.makeUnsafe<void>()
+
+    const billingLayer = Layer.succeed(billing, {
+      charge: billing.recover("charge", {
+        run: ({ orderId }) => Effect.gen(function* () {
+          calls.push(`run:${orderId}`)
+          yield* Deferred.succeed(started, undefined)
+          yield* Deferred.await(gate)
+          return `charged:${orderId}`
+        }),
+        recover: ({ orderId }) => Effect.sync(() => {
+          calls.push(`recover:${orderId}`)
+          return `verified:${orderId}`
+        }),
+      }),
+    })
+
+    const model = contentModelServices(() => {}, {
+      toolCalls: prompt => {
+        const results = prompt.content.flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-result") : [])
+        if (!results.length) return [{ id: "call-1", name: "billing__charge", params: { orderId: "order-2" } }]
+        toolResults.push(results.at(-1)!)
+        return []
+      },
+    })
+
+    const assistant = Actor.make("billing-agent-bg", Effect.gen(function* () {
+      const tools = yield* Agent.tools([billing])
+      const context = yield* Agent.compact(Agent.messages)
+      return yield* Agent.make({ system: "Charge orders.", tools, context })
+    }))
+
+    const first = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+    const pendingInvoke = Effect.runPromise(thread.invoke("message", { text: "Charge order-2" }, { id: "req-1" })).catch(() => undefined)
+    await Effect.runPromise(Deferred.await(started))
+    await Effect.runPromise(first.close)
+    await pendingInvoke
+
+    const second = await Effect.runPromise(host(assistant, { storage, layer: Layer.merge(model, billingLayer) }))
+    try {
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      const reply = await waitForResult(() => Effect.runPromise(reopened!.result("message", "req-1")))
+      expect(reply).toEqual({ status: "completed", output: { text: "ok" } })
+      const deadline = Date.now() + 5_000
+      let records = await Effect.runPromise(reopened!.records())
+      const isToolSettled = (record: (typeof records)[number]) => record.event.type === "PromiseSettled" && record.event.ref.act === "agent.tool.execute"
+      while (!records.some(isToolSettled) && Date.now() < deadline) {
+        await Bun.sleep(10)
+        records = await Effect.runPromise(reopened!.records())
+      }
+      expect(calls).toEqual(["run:order-2", "recover:order-2"])
+      expect(toolResults).toHaveLength(1)
+      const settled = records.find(isToolSettled)
+      expect(JSON.stringify(settled)).toContain("verified:order-2")
+    } finally { await Effect.runPromise(second.close) }
+  })
+})
+
+test("act.layer recover hook runs with the original EffectRef on Bun host crash recovery", async () => {
+  await withTempStorage(async storage => {
     const Charge = act({ name: "billing.charge", input: Schema.String, success: Schema.String, failure: Schema.String })
     const completion = completionState("billing.charge", Schema.String)
-    const actor = Actor.make("billing", Effect.sync(() => {
-      const request = Charge.request({ input: "order-1", onSettled: completion.onSettled })
-      return { schema: completion.event, atom: effectAtom(get => {
-        const view = get(completion.state)
-        return { view, events: {}, acts: view.status === "pending" ? { charge: request } : {} }
-      }) }
-    }))
+    const ChargeRequested = event({ type: "ChargeRequested", orderId: Schema.String })
+    const Event = Schema.Union([ChargeRequested, completion.event])
 
-    const calls: string[] = []
-    const started = Deferred.makeUnsafe<void>()
-    const gate = Deferred.makeUnsafe<void>()
-
-    const first = await Effect.runPromise(createTestStore({
-      actor,
-      journal: bunJournal({ filename: db, actor: "billing" }),
-      actorContext: Context.pick(),
-      services: () => Charge.layer(
-        (input, { ref }) => Effect.gen(function* () {
-          calls.push(`implement:${input}:${effectKey(ref)}`)
-          yield* Deferred.succeed(started, undefined)
-          yield* Deferred.await(gate)
-          return "charged"
+    const actor = Actor.make("billing-act", Effect.sync(() => {
+      const orderState = durableAtom({
+        name: "billing.order",
+        input: ChargeRequested,
+        schema: Schema.NullOr(Schema.String),
+        initial: null,
+        reduce: (_, item) => item.orderId,
+      })
+      return {
+        schema: Event,
+        methods: {
+          charge: actorMethod({
+            inputSchema: Schema.Struct({ orderId: Schema.String }),
+            outputSchema: Schema.String,
+            onReceive: ChargeRequested.from((input: { readonly orderId: string }) => input),
+            result: (input, get) => {
+              const outcome = get(completion.state)
+              return outcome.status === "fulfilled" && get(orderState) === input.orderId
+                ? { status: "completed", output: outcome.value }
+                : undefined
+            },
+          }),
+        },
+        atom: effectAtom(get => {
+          const orderId = get(orderState)
+          const outcome = get(completion.state)
+          return {
+            view: outcome,
+            events: {},
+            acts: orderId && outcome.status === "pending"
+              ? { charge: Charge.request({ input: orderId, onSettled: completion.onSettled }) }
+              : {},
+          }
         }),
-        { recover: (input, { ref }) => Effect.sync(() => { calls.push(`recover:${input}:${effectKey(ref)}`); return `verified:${input}` }) },
-      ),
+      }
     }))
-    await Effect.runPromise(Deferred.await(started))
-    await Effect.runPromise(first.close)
 
-    const second = await Effect.runPromise(createTestStore({
-      actor,
-      journal: bunJournal({ filename: db, actor: "billing" }),
-      actorContext: Context.pick(),
-      services: () => Charge.layer(
-        (input, { ref }) => Effect.sync(() => { calls.push(`implement2:${input}:${effectKey(ref)}`); return "charged-again" }),
-        { recover: (input, { ref }) => Effect.sync(() => { calls.push(`recover:${input}:${effectKey(ref)}`); return `verified:${input}` }) },
-      ),
-    }))
-    try {
-      await Effect.runPromise(second.wait)
-      expect(second.getState().view).toEqual({ status: "fulfilled", value: "verified:order-1" })
-      expect(calls).toHaveLength(2)
-      expect(calls[0]!.startsWith("implement:order-1:")).toBe(true)
-      expect(calls[1]!.startsWith("recover:order-1:")).toBe(true)
-      expect(calls[0]!.slice("implement:order-1:".length)).toBe(calls[1]!.slice("recover:order-1:".length))
-    } finally { await Effect.runPromise(second.close) }
-  })
-})
-
-test("tool runs custom recover handler on crash recovery", async () => {
-  await withTempDb(async db => {
     const calls: string[] = []
     const started = Deferred.makeUnsafe<void>()
     const gate = Deferred.makeUnsafe<void>()
-    const charge = tool({
-      name: "billing__charge",
-      description: "Charge card",
-      input: Schema.Struct({ orderId: Schema.String }),
-      run: ({ orderId }) => Effect.gen(function* () {
-        calls.push(`run:${orderId}`)
+
+    const makeLayer = () => Charge.layer(
+      (input, { ref }) => Effect.gen(function* () {
+        calls.push(`implement:${input}:${effectKey(ref)}`)
         yield* Deferred.succeed(started, undefined)
         yield* Deferred.await(gate)
-        return { content: [{ type: "text", text: "charged" }] }
+        return `charged:${input}`
       }),
-      recover: ({ orderId }) => Effect.sync(() => {
-        calls.push(`recover:${orderId}`)
-        return { content: [{ type: "text", text: `verified:${orderId}` }] }
-      }),
-    })
-    const method = { ...charge, contentResult: true, invoke: (input: unknown, call: Parameters<typeof charge.execute>[1]) => charge.execute(input, call).pipe(Effect.map(result => result.type === "value" ? result.value : null)) }
-    const implementation = { library: { name: "billing", description: "", specs: [{ ...charge.spec, method: "charge" }] }, methods: [method] }
-    const actor = Actor.make("tool-recover", Effect.map(tools(), atom => ({ atom })))
-    const open = () => createTestStore({
-      actor,
-      journal: bunJournal({ filename: db, actor: "tool-recover" }),
-      actorContext: Context.pick(ToolCatalog),
-      services: () => toolActs([implementation]),
-    })
-
-    const first = await Effect.runPromise(open())
-    await Effect.runPromise(first.send([{ type: "ModelReturned", purpose: "inference", callId: "m1", text: "", toolCalls: [{ callId: "c1", providerId: "p1", name: "billing__charge", input: { orderId: "ord-9" } }] }]))
-    await Effect.runPromise(Deferred.await(started))
-    await Effect.runPromise(first.close)
-
-    const second = await Effect.runPromise(open())
-    try {
-      await Effect.runPromise(Effect.gen(function* () {
-        while (!second.snapshot().events.some(Schema.is(ToolReturned))) yield* Effect.sleep(5)
-        yield* second.wait
-      }).pipe(Effect.timeout(2_000)))
-      expect(calls).toEqual(["run:ord-9", "recover:ord-9"])
-      const returned = second.snapshot().events.find(Schema.is(ToolReturned))
-      expect(returned?.error).toBeNull()
-      expect(JSON.stringify(returned)).toContain("verified:ord-9")
-    } finally { await Effect.runPromise(second.close) }
-  })
-})
-
-for (const execution of ["foreground", "background"] as const) {
-  test(`Library.make recover handler prevents re-execution on ${execution} crash recovery`, async () => {
-    await withTempDb(async db => {
-      const markers = Library.make(
-        "markers",
-        Rpc.make("write_marker", { payload: Schema.Struct({ line: Schema.String }), success: Schema.String, error: Schema.String })
-          .annotate(MethodExecution, execution),
-      )
-      let executions = 0
-      const started = Deferred.makeUnsafe<void>()
-      const gate = Deferred.makeUnsafe<void>()
-      const markersLayer = Layer.succeed(markers, {
-        write_marker: markers.recover("write_marker", {
-          run: () => Effect.gen(function* () {
-            executions++
-            yield* Deferred.succeed(started, undefined)
-            yield* Deferred.await(gate)
-            return "written"
-          }),
-          recover: ({ line }) => Effect.fail(`Interrupted while writing ${line}; verify state before retrying.`),
-        }),
-      })
-      const actor = Actor.make(`markers-${execution}`, Effect.map(tools(), atom => ({ atom })))
-      const open = () => createTestStore({
-        actor,
-        journal: bunJournal({ filename: db, actor: `markers-${execution}` }),
-        actorContext: Context.pick(ToolCatalog),
-        services: runtime => Layer.merge(toolActs([markers]).pipe(Layer.provide(markersLayer)), bunPromises(runtime, {
-          poll: () => Effect.succeed({ status: "pending" as const }),
-          deliver: settlement => runtime.send([settlement]),
-        })),
-      })
-
-      const first = await Effect.runPromise(open())
-      await Effect.runPromise(first.send([{ type: "ModelReturned", purpose: "inference", callId: "m1", text: "", toolCalls: [{ callId: "c1", providerId: "p1", name: "markers__write_marker", input: { line: "x" } }] }]))
-      await Effect.runPromise(Deferred.await(started))
-      await Effect.runPromise(first.close)
-
-      const second = await Effect.runPromise(open())
-      try {
-        await Effect.runPromise(Effect.gen(function* () {
-          while (execution === "background"
-            ? !second.snapshot().events.some(event => "type" in event && event.type === "PromiseSettled")
-            : !second.snapshot().events.some(Schema.is(ToolReturned))) {
-            yield* Effect.sleep(5)
-          }
-          yield* second.wait
-        }).pipe(Effect.timeout(2_000)))
-        expect(executions).toBe(1)
-        if (execution === "background") {
-          const settled = second.snapshot().events.find(event => "type" in event && event.type === "PromiseSettled")
-          expect(JSON.stringify(settled)).toContain("Interrupted while writing x")
-        } else {
-          const returned = second.snapshot().events.find(Schema.is(ToolReturned))
-          expect(returned?.error).toContain("Interrupted while writing x")
-        }
-      } finally { await Effect.runPromise(second.close) }
-    })
-  })
-}
-
-test("defineLibrary.implement runs custom recover handler on crash recovery", async () => {
-  await withTempDb(async db => {
-    const rpc = Rpc.make("write_marker", { payload: Schema.Struct({ line: Schema.String }), success: Schema.String, error: Schema.String })
-    let executions = 0
-    const started = Deferred.makeUnsafe<void>()
-    const gate = Deferred.makeUnsafe<void>()
-    const library = defineLibrary({ name: "markers", description: "", methods: [rpc] }).implement(
       {
-        write_marker: () => Effect.gen(function* () {
-          executions++
-          yield* Deferred.succeed(started, undefined)
-          yield* Deferred.await(gate)
-          return "written"
+        recover: (input, { ref }) => Effect.sync(() => {
+          calls.push(`recover:${input}:${effectKey(ref)}`)
+          return `verified:${input}`
         }),
       },
-      { recover: { write_marker: ({ line }) => Effect.fail(`Interrupted while writing ${line}`) } },
     )
-    const actor = Actor.make("markers-legacy", Effect.map(tools(), atom => ({ atom })))
-    const open = () => createTestStore({
-      actor,
-      journal: bunJournal({ filename: db, actor: "markers-legacy" }),
-      actorContext: Context.pick(ToolCatalog),
-      services: () => toolActs([library]),
-    })
 
-    const first = await Effect.runPromise(open())
-    await Effect.runPromise(first.send([{ type: "ModelReturned", purpose: "inference", callId: "m1", text: "", toolCalls: [{ callId: "c1", providerId: "p1", name: "markers__write_marker", input: { line: "z" } }] }]))
+    const first = await Effect.runPromise(host(actor, { storage, layer: makeLayer() }))
+    const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+    const pendingInvoke = Effect.runPromise(thread.invoke("charge", { orderId: "order-3" }, { id: "req-1" })).catch(() => undefined)
     await Effect.runPromise(Deferred.await(started))
     await Effect.runPromise(first.close)
+    await pendingInvoke
 
-    const second = await Effect.runPromise(open())
+    const second = await Effect.runPromise(host(actor, { storage, layer: makeLayer() }))
     try {
-      await Effect.runPromise(Effect.gen(function* () {
-        while (!second.snapshot().events.some(Schema.is(ToolReturned))) yield* Effect.sleep(5)
-        yield* second.wait
-      }).pipe(Effect.timeout(2_000)))
-      expect(executions).toBe(1)
-      const returned = second.snapshot().events.find(Schema.is(ToolReturned))
-      expect(returned?.error).toContain("Interrupted while writing z")
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      const result = await waitForResult(() => Effect.runPromise(reopened!.result("charge", "req-1")))
+      expect(result).toEqual({ status: "completed", output: "verified:order-3" })
+      expect(calls).toHaveLength(2)
+      expect(calls[0]!.startsWith("implement:order-3:")).toBe(true)
+      expect(calls[1]!.startsWith("recover:order-3:")).toBe(true)
+      expect(calls[0]!.slice("implement:order-3:".length)).toBe(calls[1]!.slice("recover:order-3:".length))
     } finally { await Effect.runPromise(second.close) }
   })
 })
