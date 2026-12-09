@@ -1,16 +1,21 @@
 import { eventLogService } from "@clavia/tardigrade-core"
 import { atomReplay } from "../../../core/src/runtime/atom-replay"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { expect, test } from "bun:test"
-import { Context, Effect } from "effect"
+import { Context, Effect, Layer, Stream } from "effect"
+import { Response } from "effect/ai"
 import * as fc from "fast-check"
 import { RUNTIME_PROPERTY_OPTIONS, RUNTIME_PROPERTY_TEST_TIMEOUT_MS } from "../properties/runtime/config"
-import { atom, createStore, createEventLog, EventLog, RuntimeError, type EffectCheckpoint, type Recorded } from "@clavia/tardigrade-core"
-import { createActor } from "@clavia/tardigrade-agent"
+import { Actor, actorMethod, atom, createStore, createEventLog, EventLog, RuntimeError, type EffectCheckpoint, type Recorded } from "@clavia/tardigrade-core"
+import { Agent, createActor } from "@clavia/tardigrade-agent"
 import { compact, DEFAULT_COMPACTION_POLICY, type CompactionOptions } from "@clavia/tardigrade-agent/atoms/compact"
-import { agentLog, contentServices, selection, turn } from "../fixtures/agent"
+import { agentLog, contentModelServices, contentServices, selection, turn } from "../fixtures/agent"
 import { compactState, type CompactionState } from "@clavia/tardigrade-agent/atoms/durable/compaction"
 import { ModelInfo } from "@clavia/tardigrade-agent/actor/context"
-import { Event, type Conversation } from "@clavia/tardigrade-agent/contracts/events"
+import { CompactionRatios, CompactionUpdated, Event, type Conversation } from "@clavia/tardigrade-agent/contracts/events"
+import { host } from "../../src/bun"
 
 import { messages as trajectoryMessages } from "@clavia/tardigrade-agent/atoms/durable/trajectory"
 
@@ -413,4 +418,74 @@ for (const paged of [false, true]) test(`measured boundaries preserve image tool
       expect(assistant.toolCalls[0]?.callId).toBe(tool.callId)
     }
   } finally { log.dispose() }
+})
+
+test("CompactionUpdated tightens native usage ratios mid-thread without breaking replay or checkpoints", async () => {
+  const storage = await mkdtemp(join(tmpdir(), "tardie-compaction-updated-"))
+  let modelCalls = 0
+  let summaryCalls = 0
+  const model = contentModelServices(prompt => {
+    modelCalls++
+    const system = prompt.content.find(message => message.role === "system")
+    if (system?.role === "system" && system.content.includes("Summarize this conversation briefly")) summaryCalls++
+  }, {
+    stream: () => Stream.make(
+      Response.makePart("text-start", { id: "reply" }),
+      Response.makePart("text-delta", { id: "reply", delta: "ok" }),
+      Response.makePart("text-end", { id: "reply" }),
+      Response.makePart("finish", { reason: "stop", usage: Response.Usage.make({ inputTokens: { total: 2_200 }, outputTokens: { total: 100 } }) }),
+    ),
+  })
+  const assistant = Actor.make("compaction-policy-e2e", Effect.gen(function* () {
+    const tools = yield* Agent.tools([])
+    const context = yield* Agent.compact(Agent.messages)
+    return yield* Agent.make({
+      system: "Answer concisely.",
+      tools,
+      context,
+      methods: {
+        setCompaction: actorMethod({
+          inputSchema: CompactionRatios,
+          outputSchema: CompactionRatios,
+          onReceive: CompactionUpdated.from(ratios => ratios),
+          result: input => ({ status: "completed", output: input }),
+        }),
+      },
+    })
+  }))
+  const open = () => host(assistant, {
+    storage,
+    checkpointPolicy: { mode: "threshold", options: { everyEvents: 2 } },
+    layer: Layer.merge(Layer.empty, model),
+  })
+  try {
+    const first = await Effect.runPromise(open())
+    try {
+      const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+      await Effect.runPromise(thread.invoke("message", { text: "First turn" }, { id: "turn-1" }))
+      expect(await Effect.runPromise(thread.result("message", "turn-1"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(summaryCalls).toBe(0)
+
+      await Effect.runPromise(thread.invoke("setCompaction", { triggerRatio: 0.45, retainRatio: 0.22 }, { id: "policy-1" }))
+      expect(await Effect.runPromise(thread.result("setCompaction", "policy-1"))).toEqual({ status: "completed", output: { triggerRatio: 0.45, retainRatio: 0.22 } })
+
+      await Effect.runPromise(thread.invoke("message", { text: "Second turn" }, { id: "turn-2" }))
+      expect(await Effect.runPromise(thread.result("message", "turn-2"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(summaryCalls).toBe(1)
+    } finally { await Effect.runPromise(first.close) }
+
+    const callsBeforeReopen = modelCalls
+    const second = await Effect.runPromise(open())
+    try {
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      expect(await Effect.runPromise(reopened!.result("message", "turn-1"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(await Effect.runPromise(reopened!.result("message", "turn-2"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(modelCalls).toBe(callsBeforeReopen)
+
+      await Effect.runPromise(reopened!.invoke("message", { text: "Third turn" }, { id: "turn-3" }))
+      expect(await Effect.runPromise(reopened!.result("message", "turn-3"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(summaryCalls).toBe(2)
+    } finally { await Effect.runPromise(second.close) }
+  } finally { await rm(storage, { recursive: true, force: true }) }
 })
