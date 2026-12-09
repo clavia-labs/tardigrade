@@ -4,9 +4,12 @@ import { Schema } from "effect"
 export type LibraryFetch = (...args: Parameters<typeof globalThis.fetch>) => ReturnType<typeof globalThis.fetch>
 
 export const DEFAULT_METHOD_EXECUTION = "foreground" as const
+export const DEFAULT_METHOD_RECOVERY = "retry" as const
 
 export const ExecutionMode = Schema.Literals(["foreground", "background"])
 export type ExecutionMode = typeof ExecutionMode.Type
+export const RecoveryMode = Schema.Literals(["retry", "interrupt"])
+export type RecoveryMode = typeof RecoveryMode.Type
 export const ToolCall = Schema.Struct({ callId: Schema.String, name: Schema.String, input: Schema.Json })
 export type ToolCall = typeof ToolCall.Type
 export const MethodAnnotations = Schema.Struct({
@@ -24,7 +27,7 @@ export interface LibraryContract {
 }
 export type LibrarySource = Pick<LibraryContract, "name"> | { readonly library: LibraryContract }
 
-export const ToolSpec = Schema.Struct({ name: Schema.String, description: Schema.String, inputSchema: Schema.Json, outputSchema: Schema.optionalKey(Schema.Json), annotations: Schema.optionalKey(MethodAnnotations), execution: Schema.optionalKey(ExecutionMode), promiseTimeoutMs: Schema.optionalKey(Schema.Int) })
+export const ToolSpec = Schema.Struct({ name: Schema.String, description: Schema.String, inputSchema: Schema.Json, outputSchema: Schema.optionalKey(Schema.Json), annotations: Schema.optionalKey(MethodAnnotations), execution: Schema.optionalKey(ExecutionMode), recovery: Schema.optionalKey(RecoveryMode), promiseTimeoutMs: Schema.optionalKey(Schema.Int) })
 export type ToolSpec = typeof ToolSpec.Type
 
 export const ToolPromise = Schema.Struct({ type: Schema.Literal("promise"), ref: EffectRef, handle: ExecutionHandle })

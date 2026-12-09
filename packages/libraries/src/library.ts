@@ -8,7 +8,7 @@ import { ToolError } from "./errors"
 import { StoredToolResult, isToolResultSchema } from "@clavia/tardigrade-model/object/content"
 import { persistToolResult } from "@clavia/tardigrade-model/object/tool-result"
 import { tool, promiseTool, type AgentTool, type ToolInvocation } from "./tool"
-import { MethodAnnotations, ExecutionMode, DEFAULT_METHOD_EXECUTION, type LibraryContract, type ToolSpec } from "./types"
+import { MethodAnnotations, ExecutionMode, DEFAULT_METHOD_EXECUTION, RecoveryMode, DEFAULT_METHOD_RECOVERY, type LibraryContract, type ToolSpec } from "./types"
 
 // MethodDescription describes a library method to models and RPC clients.
 export class MethodDescription extends Context.Service<MethodDescription, string>()("tardie/library/MethodDescription") {}
@@ -16,6 +16,8 @@ export class MethodDescription extends Context.Service<MethodDescription, string
 export class MethodHints extends Context.Service<MethodHints, MethodAnnotations>()("tardie/library/MethodHints") {}
 // MethodExecution selects whether a call waits for a value or returns a durable background handle.
 export class MethodExecution extends Context.Service<MethodExecution, ExecutionMode>()("tardie/library/MethodExecution") {}
+// MethodRecovery selects whether crash recovery retries an unsettled call or settles it as interrupted.
+export class MethodRecovery extends Context.Service<MethodRecovery, RecoveryMode>()("tardie/library/MethodRecovery") {}
 // MethodPromiseTimeout sets the background promise waiting budget in milliseconds; omission inherits the host policy.
 export class MethodPromiseTimeout extends Context.Service<MethodPromiseTimeout, number>()("tardie/library/MethodPromiseTimeout") {}
 
@@ -271,6 +273,7 @@ function compileLibrary<const Rpcs extends readonly LibraryRpc[]>(definition: Li
     const hints = Context.getOrUndefined(rpc.annotations, MethodHints)
     const annotations = hints ? Schema.decodeSync(MethodAnnotations)(hints) : undefined
     const execution = Schema.decodeSync(ExecutionMode)(Context.getOrUndefined(rpc.annotations, MethodExecution) ?? DEFAULT_METHOD_EXECUTION)
+    const recovery = Schema.decodeSync(RecoveryMode)(Context.getOrUndefined(rpc.annotations, MethodRecovery) ?? DEFAULT_METHOD_RECOVERY)
     const promiseTimeoutMs = Context.getOrUndefined(rpc.annotations, MethodPromiseTimeout)
     if (promiseTimeoutMs !== undefined && (!Number.isSafeInteger(promiseTimeoutMs) || promiseTimeoutMs < 1)) throw new Error("MethodPromiseTimeout must be a positive safe integer")
     if (promiseTimeoutMs !== undefined && execution !== "background") throw new Error("MethodPromiseTimeout requires background execution")
@@ -282,7 +285,7 @@ function compileLibrary<const Rpcs extends readonly LibraryRpc[]>(definition: Li
       name, method, description,
       inputSchema: jsonSchemaOf(rpc.payloadSchema === Schema.Void ? Schema.Struct({}) : rpc.payloadSchema, { onExcessProperty: "error" }),
       outputSchema: jsonSchemaOf(rpc.successSchema === Schema.Void ? Schema.Null : rpc.successSchema),
-      ...(annotations ? { annotations } : {}), execution, ...(promiseTimeoutMs === undefined ? {} : { promiseTimeoutMs }),
+      ...(annotations ? { annotations } : {}), execution, ...(recovery === DEFAULT_METHOD_RECOVERY ? {} : { recovery }), ...(promiseTimeoutMs === undefined ? {} : { promiseTimeoutMs }),
     }
   })
   for (const name of Object.keys(definition.toolNames ?? {})) if (!names.includes(name)) throw new Error(`Unknown method in ${definition.name}: ${name}`)

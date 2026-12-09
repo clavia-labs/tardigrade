@@ -156,6 +156,31 @@ const worker = host(assistant, {
 })
 ```
 
+### Crash recovery
+
+By default, library methods have at-least-once recovery semantics. If the host process crashes while a foreground or background method is running, recovery dispatches the accepted call again on restart with the same `EffectExecution.ref`. Side-effecting tools that need deduplication can store a durable claim keyed by `EffectExecution.ref` before running the external operation.
+
+For non-idempotent methods where re-running after a crash is unsafe, annotate the RPC with `MethodRecovery` set to `"interrupt"`. When recovery finds an unsettled call for that method, Tardigrade settles it as an interrupted tool error for the model without invoking the handler again, so the model or caller can inspect state before retrying.
+
+```ts
+import { Rpc } from "effect/rpc"
+import { Schema } from "effect"
+import { Library, MethodDescription, MethodRecovery } from "tardie/libraries"
+
+export const billing = Library.make("billing", {
+  description: "Billing operations.",
+  methods: [
+    Rpc.make("charge", {
+      payload: Schema.Struct({ amountCents: Schema.Int }),
+      success: Schema.String,
+      error: Schema.String,
+    })
+      .annotate(MethodDescription, "Charge a payment method.")
+      .annotate(MethodRecovery, "interrupt"),
+  ],
+})
+```
+
 ### Next steps
 
 Now that you know the basic concepts behind libraries, you are ready to create your own capabilities. Tardigrade also comes with a few native libraries that you can easily plug into your agent. <a href="/docs/libraries/workspace" target="_blank" rel="noopener noreferrer">Check them here</a>.

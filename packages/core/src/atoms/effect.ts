@@ -68,6 +68,7 @@ export interface EffectWork<Services = never> {
   readonly source: string
   readonly ref?: EffectRef
   readonly execute: (input: Schema.Json) => Effect.Effect<ExecutionResult, Schema.Json, Services | EffectExecution>
+  readonly recover?: (input: Schema.Json) => Effect.Effect<ExecutionResult, Schema.Json, Services | EffectExecution>
 }
 export interface IdentifiedEffectValue<Services = never> extends EffectWork<Services> {
   readonly ref: EffectRef

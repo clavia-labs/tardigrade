@@ -136,6 +136,7 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
     const settledProposals = new Set<string>()
     const executableEffects = () => snapshot.effects().filter(work => !settledProposals.has(work.source))
     const localRecovery = new Map<string, ReturnType<typeof snapshot.deferred>[number]>()
+    const recoveredPending = new Set<string>()
     const published = atom<typeof snapshot | undefined>(undefined)
     const bindings = atom<ReadonlyIndex<object, EffectRef>>(new Map())
     let checkpointPosition = 0
@@ -342,6 +343,7 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
         promiseTimeouts.delete(key)
         deadlineTimers.delete(key)
         localRecovery.delete(key)
+        recoveredPending.delete(key)
       }
       yield* Effect.try({ try: sync, catch: RuntimeError.from }).pipe(Effect.catch(error => Effect.sync(() => report(error))))
       yield* Queue.offer(notifications, records.map(record => recordEvent(record)))
@@ -552,6 +554,7 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
           for (const [key, work] of localRecovery) {
             if (store.get(executionDefect)) { localRecovery.clear(); break }
             localRecovery.delete(key)
+        recoveredPending.delete(key)
             if (!snapshot.effect(work.ref) || snapshot.effect(work.ref)?.cleanup?.request) continue
             const accepted = snapshot.effect(work.ref)?.request
             if (!accepted) return yield* Effect.fail(new RuntimeError("Recovery requires a committed request"))
@@ -563,7 +566,7 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
               continue
             }
             dispatched.add(key)
-            return { kind: "work" as const, ...claimWork(work), recovering: true as const }
+            return { kind: "work" as const, ...claimWork(work), recovering: true as const, recovered: true as const }
           }
           const proposals = yield* Effect.try({ try: () => snapshot.effects(), catch: RuntimeError.from })
           for (const work of proposals) {
@@ -581,7 +584,8 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
             const recorded = snapshot.effect(ref)?.request
             if (!recorded) return yield* Effect.fail(new RuntimeError("Effect execution requires a committed request"))
             dispatched.add(effectKey(recorded.ref))
-            return { kind: "work" as const, ...claimWork({ ...work, ref: recorded.ref }), recovering: false as const }
+            const recovered = recoveredPending.delete(effectKey(recorded.ref))
+            return { kind: "work" as const, ...claimWork({ ...work, ref: recorded.ref }), recovering: false as const, recovered }
           }
         }))
         if (!next) return
@@ -656,7 +660,8 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
               return { executor: "local" as const, id }
             }),
           }
-          const fiber = yield* runAttempt(work.execute(work.request.input), executionAttemptTimeoutMs, () => retryStarted).pipe(
+          const run = next.recovered && work.recover ? work.recover : work.execute
+          const fiber = yield* runAttempt(run(work.request.input), executionAttemptTimeoutMs, () => retryStarted).pipe(
             Effect.provideService(EffectExecution, execution),
             Effect.provide(services),
             Effect.flatMap(result => Schema.decodeEffect(ExecutionResult)(result).pipe(Effect.mapError(String))),
@@ -832,6 +837,7 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
           }
         }
         for (const cancellation of snapshot.cancelled()) queueCleanup(cancellation)
+        for (const work of snapshot.pending()) recoveredPending.add(effectKey(work.ref))
         const deferred = yield* Effect.try({ try: () => snapshot.deferred(), catch: RuntimeError.from })
         // localRecovery reruns the originating act with its recorded reference and deadline; implementations must recreate local producers (packages/platform/test/properties/runtime/deferred-recovery.ts, ownedProducerRecovery).
         for (const work of deferred) if (work.handle.executor === "local") localRecovery.set(effectKey(work.ref), work)
