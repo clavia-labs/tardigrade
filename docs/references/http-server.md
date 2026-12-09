@@ -8,7 +8,7 @@ An HTTP server over a durable SQLite log. It holds threads, runs the actor, and 
 bun run dev
 ```
 
-Bun 1.4 or later. `GET /healthz` answers once it is up.
+Bun 1.4 or later, or Node 22.19 or later for a project created with `--runtime node` (see [Node](/docs/platforms/node)). `GET /healthz` answers once it is up.
 
 ## Endpoints
 
@@ -36,7 +36,7 @@ Base path `/v1`. Runtime routes address instances of the actor mounted at the se
 | `PUT /v1/definitions` | Push an actor artifact to a host with a writable definition registry |
 | `GET /healthz` `GET /openapi.json` `GET /docs` | Unversioned |
 
-Bun HTTP hosts and Cloudflare Worker HTTP handlers serve Scalar at `/docs` and the OpenAPI document at `/openapi.json`. Each document describes its host's declared routes. Method calls use a generic payload in OpenAPI; `GET /v1/methods` provides the mounted actor's input and output schemas. An actor used in-process exposes no HTTP routes until a host serves it.
+Bun and Node HTTP hosts and Cloudflare Worker HTTP handlers serve Scalar at `/docs` and the OpenAPI document at `/openapi.json`. Each document describes its host's declared routes. Method calls use a generic payload in OpenAPI; `GET /v1/methods` provides the mounted actor's input and output schemas. An actor used in-process exposes no HTTP routes until a host serves it.
 
 ```bash
 curl -X POST localhost:4242/v1/actors/main/threads \

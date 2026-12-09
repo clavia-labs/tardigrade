@@ -1,0 +1,51 @@
+---
+title: Node
+description: Run a Tardigrade actor in a Node.js process.
+route: /docs/platforms/node
+section: Platforms
+sectionOrder: 3
+order: 2
+---
+
+`tardie/platform/node` hosts an actor in a Node.js process. It writes the same SQLite files as `tardie/platform/bun`, so a Bun host and a Node host can open each other's storage directory. It requires Node 22.19 or later, the minimum `@effect/platform-node` supports.
+
+## Create a project
+
+```sh
+tdg init counter --runtime node
+cd counter
+npm install
+npm run dev
+```
+
+The `--runtime node` flag writes a `server.ts` that imports `tardie/platform/node` and a `dev` script that runs `node --import tsx --watch server.ts`. Tardie ships TypeScript source, and Node strips types only outside `node_modules`, so a Node project loads its server through the [tsx](https://tsx.is) loader. The counter quickstart supports Node. The agent and RLM templates use Bun APIs and require the default Bun runtime.
+
+## Serve an actor
+
+```ts title="server.ts"
+import { Effect } from "effect"
+import { host, methodHttp, serveFetch } from "tardie/platform/node"
+import definition, { notifyLayer } from "./actor"
+
+const runtime = await Effect.runPromise(host(definition, {
+  storage: ".tardigrade",
+  layer: notifyLayer,
+}))
+
+const server = await Effect.runPromise(serveFetch(methodHttp(runtime), { port: 4242 }))
+console.log(`Listening on ${server.url}`)
+```
+
+`serveFetch` binds a Fetch API handler to `node:http`. `serve` binds a host built with `hostRoutes`. Both accept `hostname`, `port`, and `idleTimeoutSeconds`, with defaults in `DEFAULT_SERVE_OPTIONS`. An idle timeout of 0 keeps server-sent event streams open. Closing the server leaves the host running; close the host with `runtime.close`.
+
+## Runtime differences
+
+| | Bun | Node |
+| --- | --- | --- |
+| Import | `tardie/platform/bun` | `tardie/platform/node` |
+| SQLite | `bun:sqlite` | `node:sqlite` |
+| HTTP | `Bun.serve` | `node:http` |
+| Code isolate | `bunIsolate`, a Bun subprocess | `nodeIsolate`, a forked Node subprocess |
+| Journal, backup, promises | `bunJournal`, `bunBackup`, `bunPromises` | `nodeJournal`, `nodeBackup`, `nodePromises` |
+
+`nodeIsolate` forks each code body into a Node process with an empty environment. The child inherits the parent's loader flags, such as `--import tsx`, and drops inspector flags. Pass `execPath` and `execArgv` as its second argument to choose the Node binary and flags.

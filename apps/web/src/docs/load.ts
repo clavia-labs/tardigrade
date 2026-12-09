@@ -26,6 +26,8 @@ import Rlm, { frontmatter as rlmFrontmatter } from "@docs/examples/rlm.mdx"
 import rlmMarkdown from "@docs/examples/rlm.mdx?doc-source"
 import Celld, { frontmatter as celldFrontmatter } from "@docs/platforms/celld.mdx"
 import celldMarkdown from "@docs/platforms/celld.mdx?doc-source"
+import Node, { frontmatter as nodeFrontmatter } from "@docs/platforms/node.mdx"
+import nodeMarkdown from "@docs/platforms/node.mdx?doc-source"
 import Welcome, { frontmatter as welcomeFrontmatter } from "@docs/introduction.mdx"
 import welcomeMarkdown from "@docs/introduction.mdx?doc-source"
 import Why, { frontmatter as whyFrontmatter } from "@docs/notes/why-tardigrade.mdx"
@@ -81,6 +83,7 @@ const modules: ReadonlyArray<DocModule> = [
   { default: Actors, frontmatter: actorsFrontmatter, markdown: actorsMarkdown, source: "concepts/actors.mdx" },
   { default: VerifyingActors, frontmatter: verifyingActorsFrontmatter, markdown: verifyingActorsMarkdown, source: "concepts/verifying-actors.mdx" },
   { default: Celld, frontmatter: celldFrontmatter, markdown: celldMarkdown, source: "platforms/celld.mdx" },
+  { default: Node, frontmatter: nodeFrontmatter, markdown: nodeMarkdown, source: "platforms/node.mdx" },
   { default: Cli, frontmatter: cliFrontmatter, markdown: cliMarkdown, source: "references/cli.mdx" },
   { default: Rlm, frontmatter: rlmFrontmatter, markdown: rlmMarkdown, source: "examples/rlm.mdx" },
   { default: StateInitialisation, frontmatter: stateInitialisationFrontmatter, markdown: stateInitialisationMarkdown, source: "migration/state-initialisation.mdx" }
