@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { Effect } from "effect"
 import { decodeCheckpoint } from "@clavia/tardigrade-core"
 import { bunJournal } from "../../src/bun"
-import { bunThreadPath } from "../../src/bun/observe"
+import { localThreadPath } from "../../src/shared/local/observe"
 import { checkpointE2E } from "../properties/checkpoint/e2e"
 import { atomPopulationKinds } from "../fixtures/atoms/population"
 import { CHECKPOINT_E2E_ACTOR, checkpointE2EInstance } from "../fixtures/atoms/checkpoint-actor"
@@ -15,7 +15,7 @@ import { RUNTIME_PROPERTY_TEST_TIMEOUT_MS } from "../properties/runtime/config"
 
 for (const kind of atomPopulationKinds) test(`checkpoint E2E survives process death (${kind})`, async () => {
   const storage = mkdtempSync(join(tmpdir(), "tardie-checkpoint-e2e-"))
-  const filename = bunThreadPath(storage, { actor: CHECKPOINT_E2E_ACTOR, instance: checkpointE2EInstance(kind), thread: "one" })
+  const filename = localThreadPath(storage, { actor: CHECKPOINT_E2E_ACTOR, instance: checkpointE2EInstance(kind), thread: "one" })
   let child: ReturnType<typeof start> | undefined
   async function ready(running: ReturnType<typeof start>) {
     const reader = running.process.stdout.getReader()

@@ -1,7 +1,7 @@
 import { RuntimeError, durableAtom } from "@clavia/tardigrade-core"
 import { Schema } from "effect"
 import { ModelRef } from "@clavia/tardigrade-model/reference"
-import { type Event, ModelCalled, ModelReturned, ModelFailed, ModelUpdated, OutputRejected, TurnRequested, ToolReturned, CompactionFailed, TurnSettled } from "../../contracts/events"
+import { type Event, ModelCalled, ModelReturned, ModelFailed, ModelUpdated, OutputRejected, TurnRequested, ToolReturned, CompactionConfigured, CompactionUpdated, CompactionFailed, CompactionRatios, TurnSettled } from "../../contracts/events"
 
 export const DEFAULT_COMPACTION_MAX_CONTEXT_MESSAGES = 512
 
@@ -16,8 +16,18 @@ export const CompactionState = Schema.Struct({
   usageAnchor: Schema.optionalKey(Schema.NullOr(UsageAnchor)),
   usageAnchors: Schema.optionalKey(Schema.Array(UsageAnchor)),
   usageCall: Schema.optionalKey(Schema.NullOr(UsageCall)),
+  policy: Schema.optionalKey(Schema.NullOr(CompactionRatios)),
 })
 export function compactState(state: typeof CompactionState.Type, event: Event, _metadata?: unknown, position?: number, maxContextMessages = DEFAULT_COMPACTION_MAX_CONTEXT_MESSAGES): typeof CompactionState.Type {
+  if (event.type === "CompactionConfigured") {
+    if (state.policy) throw new RuntimeError("Compaction policy is already configured")
+    if (!(event.retainRatio > 0 && event.retainRatio < event.triggerRatio && event.triggerRatio < 1)) throw new RuntimeError("Compaction requires 0 < retainRatio < triggerRatio < 1")
+    return { ...state, policy: { triggerRatio: event.triggerRatio, retainRatio: event.retainRatio }, ...(position === undefined ? {} : { origin: position }) }
+  }
+  if (event.type === "CompactionUpdated") {
+    if (!(event.retainRatio > 0 && event.retainRatio < event.triggerRatio && event.triggerRatio < 1)) throw new RuntimeError("Compaction requires 0 < retainRatio < triggerRatio < 1")
+    return { ...state, policy: { triggerRatio: event.triggerRatio, retainRatio: event.retainRatio }, ...(position === undefined ? {} : { origin: position }) }
+  }
   if (event.type === "ModelUpdated") state = { ...state, usageAnchor: null, usageAnchors: [], usageCall: null }
   if (state.usageAnchor && (event.type === "TurnRequested" || event.type === "ToolReturned" || (event.type === "ModelReturned" && event.purpose === "inference"))) {
     state = { ...state, usageAnchor: { ...state.usageAnchor, after: state.usageAnchor.after + 1 },
@@ -61,5 +71,5 @@ export function compactState(state: typeof CompactionState.Type, event: Event, _
 // createCompactionState constructs the durable summary state for a compaction projection.
 export function createCompactionState(maxContextMessages = DEFAULT_COMPACTION_MAX_CONTEXT_MESSAGES) {
   if (!Number.isSafeInteger(maxContextMessages) || maxContextMessages < 1) throw new RuntimeError("Compaction requires maxContextMessages >= 1")
-  return durableAtom({ name: "agent.compaction.state", input: Schema.Union([ModelCalled, ModelReturned, ModelFailed, ModelUpdated, OutputRejected, TurnRequested, ToolReturned, CompactionFailed, TurnSettled]), schema: CompactionState, initial: { origin: null, through: 0, attempts: 0, summary: "", pending: null, failure: null }, reduce: (state, event, metadata, position) => compactState(state, event, metadata, position, maxContextMessages) })
+  return durableAtom({ name: "agent.compaction.state", input: Schema.Union([ModelCalled, ModelReturned, ModelFailed, ModelUpdated, OutputRejected, TurnRequested, ToolReturned, CompactionConfigured, CompactionUpdated, CompactionFailed, TurnSettled]), schema: CompactionState, initial: { origin: null, through: 0, attempts: 0, summary: "", pending: null, failure: null }, reduce: (state, event, metadata, position) => compactState(state, event, metadata, position, maxContextMessages) })
 }

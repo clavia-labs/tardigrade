@@ -23,7 +23,7 @@ test("template staging excludes local state and secrets, including stale output"
       const source = join(root, "examples", template)
       await mkdir(join(source, ".tardigrade"), { recursive: true })
       await writeFile(join(source, "actor.ts"), `export default "${template}"`)
-      if (template !== "rlm") for (const file of [template === "quickstart" ? "SKILL.md.template" : "services.ts.template", "server.ts.template", "worker.ts.template"]) await writeFile(join(source, file), "export {}")
+      if (template !== "rlm") for (const file of [...(template === "quickstart" ? ["SKILL.md.template", "server.node.ts.template"] : ["services.ts.template"]), "server.ts.template", "worker.ts.template"]) await writeFile(join(source, file), "export {}")
       if (template === "agent") await writeFile(join(source, "Dockerfile.template"), "FROM fixture")
       await writeFile(join(source, ".env"), "SECRET=fixture")
       await writeFile(join(source, ".tardigrade", "actor.sqlite"), "private conversation")
@@ -34,7 +34,7 @@ test("template staging excludes local state and secrets, including stale output"
     expect((await readdir(join(stage, "examples"))).sort()).toEqual(["agent", "quickstart", "rlm"])
     for (const template of ["quickstart", "agent", "rlm"]) {
       const target = join(stage, "examples", template)
-      expect((await readdir(target)).sort()).toEqual(template === "quickstart" ? ["SKILL.md.template", "actor.ts", "server.ts.template", "worker.ts.template"] : template === "agent" ? ["Dockerfile.template", "actor.ts", "server.ts.template", "services.ts.template", "worker.ts.template"] : ["actor.ts"])
+      expect((await readdir(target)).sort()).toEqual(template === "quickstart" ? ["SKILL.md.template", "actor.ts", "server.node.ts.template", "server.ts.template", "worker.ts.template"] : template === "agent" ? ["Dockerfile.template", "actor.ts", "server.ts.template", "services.ts.template", "worker.ts.template"] : ["actor.ts"])
       expect(await readFile(join(target, "actor.ts"), "utf8")).toBe(`export default "${template}"`)
     }
   } finally {

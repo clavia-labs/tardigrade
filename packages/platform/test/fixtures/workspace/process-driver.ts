@@ -5,13 +5,19 @@ import { createInterface } from "node:readline"
 import { Readable } from "node:stream"
 import { join } from "node:path"
 import { DEFAULT_WAIT_POLICY, testStage } from "../wait"
+import { bunCommand, nodeCommand, type SubprocessCommand } from "../runtime"
 import type { WorkspaceScenarioRequest, LifecycleResponse, WorkspaceScenarioDriver, WorkspaceCrashPoint } from "./shared"
 
-// bunWorkspaceLifecycle hosts a workspace process and its SQLite state in a killable subprocess; the process receives the state directory and args.
-export async function bunWorkspaceLifecycle(entry = new URL("./bun-process.ts", import.meta.url), args: readonly string[] = [], timeoutMs = DEFAULT_WAIT_POLICY.timeoutMs): Promise<WorkspaceScenarioDriver> {
+// bunWorkspaceLifecycle hosts a workspace process and its SQLite state in a killable Bun subprocess; the process receives the state directory and args.
+export const bunWorkspaceLifecycle = (entry = new URL("./bun-process.ts", import.meta.url), args: readonly string[] = [], timeoutMs = DEFAULT_WAIT_POLICY.timeoutMs) => processWorkspaceLifecycle(bunCommand, entry, args, timeoutMs)
+
+// nodeWorkspaceLifecycle hosts a local directory workspace and its SQLite state in a killable Node subprocess.
+export const nodeWorkspaceLifecycle = () => processWorkspaceLifecycle(nodeCommand, new URL("./node-process.ts", import.meta.url), [], DEFAULT_WAIT_POLICY.timeoutMs)
+
+async function processWorkspaceLifecycle(command: SubprocessCommand, entry: URL, args: readonly string[], timeoutMs: number): Promise<WorkspaceScenarioDriver> {
   const directory = await mkdtemp(join(tmpdir(), "tardie-workspace-lifecycle-"))
   const start = () => {
-    const child = Bun.spawn([process.execPath, entry.pathname, directory, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+    const child = Bun.spawn([...command(entry), directory, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
     return { child, reader: createInterface({ input: Readable.fromWeb(child.stdout) })[Symbol.asyncIterator](), errors: new Response(child.stderr).text() }
   }
   let processState: ReturnType<typeof start> | undefined

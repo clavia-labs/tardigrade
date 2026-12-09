@@ -20,7 +20,7 @@ import { readFileConfig, readProjectConfig, resolveRemote } from "./config"
 import { DEFAULT_INIT_ACTOR_NAME, defaultInitDirectory, initActor, initSummary, terminalColorsEnabled } from "./init"
 import { withLoader } from "./loader"
 import { resolveModelLock, writeModelLock } from "./model-lock"
-import { DEFAULT_INIT_TEMPLATE, INIT_TEMPLATES } from "./template"
+import { DEFAULT_INIT_RUNTIME, DEFAULT_INIT_TEMPLATE, INIT_RUNTIMES, INIT_TEMPLATES } from "./template"
 import {
   defaultModelFrom,
   defaultSetupJson,
@@ -416,6 +416,10 @@ export const initCommand = Command.make("init", {
     Flag.withDescription(`The actor template. Defaults to ${DEFAULT_INIT_TEMPLATE}.`),
     Flag.withDefault(DEFAULT_INIT_TEMPLATE)
   ),
+  runtime: Flag.Literals("runtime", INIT_RUNTIMES).pipe(
+    Flag.withDescription(`The local server runtime. Defaults to ${DEFAULT_INIT_RUNTIME}; node supports the quickstart template.`),
+    Flag.withDefault(DEFAULT_INIT_RUNTIME)
+  ),
   provider: setupProvider,
   providerConfig: setupProviderConfig,
   defaultModel: setupDefaultModel,
@@ -441,10 +445,11 @@ export const initCommand = Command.make("init", {
     if (existsSync(initializedRoot)) {
       return yield* userErrorOf(`init target already exists at ${initializedRoot}. Choose a new directory.`)
     }
+    if (flags.runtime === "node" && flags.template !== "quickstart") return yield* userErrorOf(`The ${flags.template} template runs on Bun. Use --template quickstart for a Node project.`)
     if (flags.template === "quickstart") {
       if (stated(flags.provider) || stated(flags.providerConfig) || stated(flags.defaultModel)) return yield* userErrorOf("The quickstart counter needs no model. Use --template agent to configure a model provider.")
       const initialized = yield* Effect.tryPromise({
-        try: () => initActor(name, { cwd: cli.cwd, ...(directory === undefined ? {} : { directory }), template: flags.template }),
+        try: () => initActor(name, { cwd: cli.cwd, ...(directory === undefined ? {} : { directory }), template: flags.template, runtime: flags.runtime }),
         catch: userErrorOf,
       })
       yield* Effect.gen(function* () {

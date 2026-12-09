@@ -8,7 +8,6 @@ export const modelState = durableAtom({
   schema: Schema.NullOr(ModelConfiguration), initial: null,
   reduce: (state, event) => {
     if (event.type === "ModelConfigured" && state) throw new RuntimeError("Model is already configured")
-    if (event.type === "ModelUpdated" && !state) throw new RuntimeError("Model is not configured")
     return { model: event.model, contextWindowTokens: event.contextWindowTokens }
   },
 })

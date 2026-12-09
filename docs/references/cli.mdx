@@ -99,7 +99,7 @@ A command flag takes precedence over an environment variable. An environment var
 | Model catalog cache | | `TARDIGRADE_MODEL_CATALOG_CACHE` | `.tardigrade/models.json` |
 | Provider credentials | | Variables named by each provider's `env` list | Values saved by interactive setup in `.dev.vars` |
 
-The generated `bun run dev` script starts `server.ts`. The counter stores instance databases in `.tardigrade/`; the agent template loads `.dev.vars` and uses `.tardigrade/`. Both store each instance's thread databases in a sibling `.sqlite.threads/` directory. Keep these directories present until the server stops. A deployment reads credentials from its platform secret store. Edit `server.ts` to supply application Effect services or change the server composition.
+The generated `bun run dev` script starts `server.ts`. `tdg init <name> --runtime node` writes a counter whose `npm run dev` script starts the same server on Node; see [Node](/docs/platforms/node). The counter stores instance databases in `.tardigrade/`; the agent template loads `.dev.vars` and uses `.tardigrade/`. Both store each instance's thread databases in a sibling `.sqlite.threads/` directory. Keep these directories present until the server stops. A deployment reads credentials from its platform secret store. Edit `server.ts` to supply application Effect services or change the server composition.
 
 ## Validate and run locally
 
