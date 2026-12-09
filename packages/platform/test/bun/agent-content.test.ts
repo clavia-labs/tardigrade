@@ -6,7 +6,8 @@ import { Deferred, Effect, Layer, Schema } from "effect"
 import { Prompt } from "effect/ai"
 import { Rpc } from "effect/rpc"
 import { contextProvider, type ContextRequest, type WireBlock } from "../fixtures/context-provider"
-import { Agent } from "@clavia/tardigrade-agent"
+import { Agent, AskPermission, permissions } from "@clavia/tardigrade-agent"
+import { pendingTools } from "@clavia/tardigrade-agent/atoms/durable/tools"
 import { Actor } from "@clavia/tardigrade-core"
 import { DEFAULT_WORKSPACE_SYSTEM, Library, log, MethodExecution, workspace } from "@clavia/tardigrade-libraries"
 import { host, journal, localWorkspace } from "../../src/bun"
@@ -408,6 +409,76 @@ test("Library.make recover can verify external state and complete a background t
       expect(toolResults).toHaveLength(1)
       const settled = records.find(isToolSettled)
       expect(JSON.stringify(settled)).toContain("verified:order-2")
+    } finally { await Effect.runPromise(second.close) }
+  } finally { await rm(storage, { recursive: true, force: true }) }
+})
+
+test("setModel and setPermissions update active policy mid-thread without breaking replay", async () => {
+  const storage = await mkdtemp(join(tmpdir(), "tardie-policy-methods-"))
+  const ops = Library.make(
+    "ops",
+    Rpc.make("ping", { payload: Schema.Struct({ tag: Schema.String }), success: Schema.String, error: Schema.String }),
+  )
+  const executed: string[] = []
+  const opsLayer = Layer.succeed(ops, {
+    ping: ({ tag }) => Effect.sync(() => { executed.push(tag); return `pong:${tag}` }),
+  })
+  let modelCalls = 0
+  let turnNumber = 0
+  const model = contentModelServices(() => { modelCalls++ }, {
+    toolCalls: prompt => {
+      const results = prompt.content.flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-result") : [])
+      if (results.length < turnNumber) return [{ id: `call-${turnNumber}`, name: "ops__ping", params: { tag: `t${turnNumber}` } }]
+      return []
+    },
+  })
+  const assistant = Actor.make("policy-methods-e2e", Effect.gen(function* () {
+    const rawTools = yield* Agent.tools([ops])
+    const permission = permissions(pendingTools, { policy: { default: "deny", actions: {} }, tools: rawTools })
+    const tools = Agent.withPermissions(rawTools, permission)
+    const context = yield* Agent.compact(Agent.messages)
+    return yield* Agent.make({ system: "Ping ops.", tools, context })
+  }))
+  const layer = Layer.mergeAll(
+    model,
+    opsLayer,
+    AskPermission.layer(() => Effect.die("AskPermission should not be called for deny/allow policies")),
+  )
+  try {
+    const first = await Effect.runPromise(host(assistant, { storage, layer }))
+    try {
+      const thread = await Effect.runPromise(first.allocateRootThread({ instance: "main", name: "t1" }))
+      turnNumber = 1
+      await Effect.runPromise(thread.invoke("message", { text: "First ping" }, { id: "turn-1" }))
+      expect(await Effect.runPromise(thread.result("message", "turn-1"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(executed).toEqual([])
+
+      await Effect.runPromise(thread.invoke("setPermissions", { default: "allow", actions: {} }, { id: "perm-1" }))
+      expect(await Effect.runPromise(thread.result("setPermissions", "perm-1"))).toEqual({ status: "completed", output: { default: "allow", actions: {} } })
+
+      await Effect.runPromise(thread.invoke("setModel", { model: { provider: "fixture", model_id: "test" }, contextWindowTokens: 8_192 }, { id: "model-1" }))
+      expect(await Effect.runPromise(thread.result("setModel", "model-1"))).toEqual({ status: "completed", output: { model: { provider: "fixture", model_id: "test" }, contextWindowTokens: 8_192 } })
+
+      turnNumber = 2
+      await Effect.runPromise(thread.invoke("message", { text: "Second ping" }, { id: "turn-2" }))
+      expect(await Effect.runPromise(thread.result("message", "turn-2"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(executed).toEqual(["t2"])
+
+      const records = await Effect.runPromise(thread.records())
+      const calledWindows = records.flatMap(record => record.event.type === "ModelCalled" && record.event.purpose === "inference" ? [record.event.contextWindowTokens] : [])
+      expect(calledWindows.at(0)).toBe(4_096)
+      expect(calledWindows.at(-1)).toBe(8_192)
+    } finally { await Effect.runPromise(first.close) }
+
+    const callsBeforeReopen = modelCalls
+    const second = await Effect.runPromise(host(assistant, { storage, layer }))
+    try {
+      const reopened = await Effect.runPromise(second.getThread({ instance: "main", thread: "t1" }))
+      expect(reopened).toBeDefined()
+      expect(await Effect.runPromise(reopened!.result("message", "turn-1"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(await Effect.runPromise(reopened!.result("message", "turn-2"))).toEqual({ status: "completed", output: { text: "ok" } })
+      expect(modelCalls).toBe(callsBeforeReopen)
+      expect(executed).toEqual(["t2"])
     } finally { await Effect.runPromise(second.close) }
   } finally { await rm(storage, { recursive: true, force: true }) }
 })

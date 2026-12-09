@@ -9,7 +9,6 @@ export function reducePermissions(state: typeof PermissionState.Type, event: Eve
     return { ...state, policy: event.policy }
   }
   if (event.type === "PermissionUpdated") {
-    if (!state.policy) throw new RuntimeError("Permission policy is not configured")
     return { ...state, policy: event.policy }
   }
   if (event.type === "PermissionResolved") {
