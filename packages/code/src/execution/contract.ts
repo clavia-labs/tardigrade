@@ -3,24 +3,43 @@
 // checks the args before the method runs, so a wrong call settles with a teaching error. Both
 // are pure functions of the schema, so replay reproduces every refusal (contract.test.ts).
 
-// SchemaNode is the schema subset the contract reads: type, properties, required, enum, items.
-// The subset keeps standard JSON Schema semantics. A keyword outside the subset is ignored, so
-// a richer schema stays a valid declaration.
+// SchemaNode is the schema subset the contract reads: type, properties, required, enum, items,
+// anyOf, oneOf. The subset keeps standard JSON Schema semantics. A keyword outside the subset is
+// ignored, so a richer schema stays a valid declaration.
 interface SchemaNode {
   readonly type?: string
   readonly properties?: Readonly<Record<string, SchemaNode>>
   readonly required?: ReadonlyArray<string>
   readonly enum?: ReadonlyArray<unknown>
   readonly items?: SchemaNode
+  readonly anyOf?: ReadonlyArray<SchemaNode>
+  readonly oneOf?: ReadonlyArray<SchemaNode>
 }
 
 const asNode = (schema: unknown): SchemaNode | undefined =>
   typeof schema === "object" && schema !== null ? (schema as SchemaNode) : undefined
 
+// unionOf reads the branches of a node that renders as a union. Schema generators write a
+// nullable field as `anyOf: [X, {type: "null"}]`, so the branches carry the field's real type.
+const unionOf = (node: SchemaNode): ReadonlyArray<SchemaNode> | undefined => {
+  const branches = node.anyOf ?? node.oneOf
+  return branches !== undefined && branches.length > 0 ? branches : undefined
+}
+
+// rendersAsUnion says whether a node's expression joins alternatives with ` | `, so an array of
+// it needs parentheses: `(string | null)[]`, not `string | null[]`.
+const rendersAsUnion = (node: SchemaNode): boolean => {
+  if (node.enum !== undefined && node.enum.length > 0) return node.enum.length > 1
+  const branches = unionOf(node)
+  return branches !== undefined && (branches.length > 1 || branches.some(rendersAsUnion))
+}
+
 // typeName renders one schema node as a type expression. Depth caps the nesting: an object
 // below the cap renders as `object`, so a deep schema still fits one line.
 const typeName = (node: SchemaNode, depth: number): string => {
   if (node.enum !== undefined && node.enum.length > 0) return node.enum.map((v) => JSON.stringify(v)).join(" | ")
+  const branches = unionOf(node)
+  if (branches !== undefined) return branches.map((branch) => typeName(branch, depth)).join(" | ")
   switch (node.type) {
     case "string":
     case "boolean":
@@ -30,7 +49,8 @@ const typeName = (node: SchemaNode, depth: number): string => {
     case "integer":
       return "number"
     case "array":
-      return node.items === undefined ? "array" : `${typeName(node.items, depth)}[]`
+      if (node.items === undefined) return "array"
+      return rendersAsUnion(node.items) ? `(${typeName(node.items, depth)})[]` : `${typeName(node.items, depth)}[]`
     case "object": {
       if (node.properties === undefined || depth <= 0) return "object"
       return objectBody(node, depth)
