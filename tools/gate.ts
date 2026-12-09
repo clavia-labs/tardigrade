@@ -85,6 +85,7 @@ const tasks: ReadonlyArray<Task> = [
   { id: "typecheck:example-codex-provider", cmd: ["bun", "--bun", "node_modules/.bin/tsc", "--noEmit", "-p", "examples/codex-provider/tsconfig.json"] },
   ...testedPackages.map((name) => ({ id: `test:${packageId(name)}`, cwd: pkg(name), cmd: ["bun", "test"] })),
   { id: "test:platform", cwd: pkg("platform"), cmd: ["bun", "run", "test"] },
+  { id: "test:platform:node", cwd: pkg("platform"), cmd: ["bun", "run", "test:node"] },
   { id: "test:platform:workers", cwd: pkg("platform"), cmd: ["bun", "run", "test:workers"] },
   ...platforms.map((name) => ({ id: `test:platform-${name}`, cwd: platformPkg(name), cmd: ["bun", "test"] })),
   { id: "test:platform-cloudflare:workers", cwd: platformPkg("cloudflare"), cmd: ["bun", "run", "test:workers"] },

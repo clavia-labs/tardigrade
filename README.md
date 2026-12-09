@@ -219,7 +219,7 @@ Or deploy to a Celld fleet, using its storage bucket:
 celld deploy --config celld.jsonc --bucket s3://actors
 ```
 
-See the [Cloudflare](docs/agent.mdx#deploy) and [Celld](docs/platforms/celld.mdx) guides for configuration and credentials. For a Bun process, see the [Bun example](packages/examples/bun.ts) and [service wiring](packages/examples/services.ts).
+See the [Cloudflare](docs/agent.mdx#deploy) and [Celld](docs/platforms/celld.mdx) guides for configuration and credentials. For a Bun process, see the [Bun example](packages/examples/bun.ts) and [service wiring](packages/examples/services.ts). For a Node process, see the [Node guide](docs/platforms/node.mdx).
 
 ## Contributing
 

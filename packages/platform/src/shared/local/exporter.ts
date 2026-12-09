@@ -1,17 +1,17 @@
 import { EventExporter, journalCall, RuntimeError, type ThreadCoordinate } from "@clavia/tardigrade-core"
 import { Effect, Fiber, Layer, Scope, Semaphore } from "effect"
 import { existsSync } from "node:fs"
-import { bunThreadPath } from "../observe"
-import { deliverExportWake, flushEventBatch, type EventExportSource } from "../../shared/exporter"
-import type { ExportOptions, ResolvedExportPolicy } from "../../shared/exporter/policy"
+import { localThreadPath } from "./observe"
+import { deliverExportWake, flushEventBatch, type EventExportSource } from "../exporter"
+import type { ExportOptions, ResolvedExportPolicy } from "../exporter/policy"
 
-export interface BunExporterOptions {
+export interface LocalExporterOptions {
   readonly layer: Layer.Layer<EventExporter, Error>
   readonly options?: ExportOptions
 }
 
-export function startBunExporter(
-  layer: BunExporterOptions["layer"],
+export function startLocalExporter(
+  layer: LocalExporterOptions["layer"],
   policy: ResolvedExportPolicy,
   storage: {
     readonly directory: string
@@ -21,7 +21,7 @@ export function startBunExporter(
   return Effect.gen(function* () {
     const scope = yield* Scope.Scope
     const source = (thread: ThreadCoordinate) => Effect.suspend(() => {
-      if (!existsSync(bunThreadPath(storage.directory, thread))) return Effect.fail(new RuntimeError(`Unknown thread: ${thread.thread}`))
+      if (!existsSync(localThreadPath(storage.directory, thread))) return Effect.fail(new RuntimeError(`Unknown thread: ${thread.thread}`))
       return journalCall(() => storage.journal(thread))
     })
 
