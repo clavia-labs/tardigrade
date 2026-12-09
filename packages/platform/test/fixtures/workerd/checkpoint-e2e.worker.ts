@@ -5,6 +5,7 @@ import { atomPopulationKinds, type AtomPopulationKind } from "../atoms/populatio
 
 const worker = (kind: AtomPopulationKind) => host(checkpointActor(kind), {
   checkpointPolicy: { mode: "threshold", options: { everyEvents: 1 } }, layer: Layer.empty,
+  bindings: (env: CheckpointBindings) => bindingsFor(kind, env),
 })
 const bindingsFor = (kind: AtomPopulationKind, env: CheckpointBindings) => ({
   regular: { ACTORS: env.CHECKPOINT_REGULAR_ACTORS, THREADS: env.CHECKPOINT_REGULAR_THREADS },
@@ -14,15 +15,7 @@ const bindingsFor = (kind: AtomPopulationKind, env: CheckpointBindings) => ({
 const objects = (kind: AtomPopulationKind) => {
   const target = worker(kind)
   return { ...target,
-    ActorObject: class extends target.ActorObject {
-      constructor(ctx: ConstructorParameters<typeof target.ActorObject>[0], env: ConstructorParameters<typeof target.ActorObject>[1]) {
-        super(ctx, { ...env, ...bindingsFor(kind, env as unknown as CheckpointBindings) })
-      }
-    },
     ThreadObject: class extends target.ThreadObject {
-      constructor(ctx: ConstructorParameters<typeof target.ThreadObject>[0], env: ConstructorParameters<typeof target.ThreadObject>[1]) {
-        super(ctx, { ...env, ...bindingsFor(kind, env as unknown as CheckpointBindings) })
-      }
       abort() { this.ctx.abort("Checkpoint E2E reset") }
     },
   }
@@ -48,5 +41,5 @@ export function checkpointFetch(request: Request, env: CheckpointBindings) {
   const path = new URL(request.url).pathname
   const kind = atomPopulationKinds.find(kind => path.startsWith(`/v1/actors/checkpoint-e2e-${kind}/`))
   if (!kind) return Promise.resolve(new Response("Unknown checkpoint population", { status: 404 }))
-  return workers[kind].fetch(request, bindingsFor(kind, env))
+  return workers[kind].fetch(request, env)
 }

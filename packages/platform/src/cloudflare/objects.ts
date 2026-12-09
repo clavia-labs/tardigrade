@@ -44,6 +44,16 @@ export interface CloudflareObjectBindings {
   readonly THREADS: { readonly getByName: (name: string) => ThreadRuntimeStub }
 }
 
+// resolveCloudflareBindings selects the ACTORS and THREADS namespaces for an instance.
+export function resolveCloudflareBindings<Env extends object>(bindings: ((env: Env, instance: string) => CloudflareObjectBindings) | undefined, env: Env, instance: string): CloudflareObjectBindings {
+  if (bindings) return bindings(env, instance)
+  const candidate = env as Partial<CloudflareObjectBindings>
+  if (typeof candidate.ACTORS?.getByName !== "function" || typeof candidate.THREADS?.getByName !== "function") {
+    throw new RuntimeError("Cloudflare host requires ACTORS and THREADS bindings or a bindings resolver")
+  }
+  return candidate as CloudflareObjectBindings
+}
+
 type ExecutionOptions<Event extends object, Services, State, Contracts extends ActorMethods<Event>> = ActorExecutionOptions<Event, Services, State, Contracts>
 export type ActorObjectOptions<Env extends object, Event extends object, Services, State, Contracts extends ActorMethods<Event>> = Omit<ExecutionOptions<Event, Services, State, Contracts>, "storage" | "services" | "from" | "delivery" | "actorContext" | "executionStreamBus" | "version"> & Pick<Parameters<typeof createThreadHost<Event, Services, State, Contracts>>[0], "from" | "delivery" | "transports" | "actorTransport" | "telemetry" | "defaultChildPlacement" | "provisionRetry"> & CheckpointChunkOptions & JournalRecordOptions & {
   readonly version?: (env: Env) => string | undefined
@@ -60,6 +70,7 @@ export type ActorObjectOptions<Env extends object, Event extends object, Service
   readonly watchdog?: { readonly policy?: Partial<WatchdogPolicy>; readonly retryable?: (error: Error) => boolean }
   readonly exporter?: CloudflareExporterOptions<Env>
   readonly http?: (env: Env) => MethodHttpOptions
+  readonly bindings?: (env: Env, instance: string) => CloudflareObjectBindings
   readonly generateName?: () => string
 }
 
@@ -129,8 +140,9 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
   if (options.defaultChildPlacement !== undefined && options.defaultChildPlacement !== "independent") throw new RuntimeError("Cloudflare object hosts require independent placement")
   const rpc = makeRetryingRpc(options.rpc)
   const validateCoordinate = Schema.decodeUnknownSync(ThreadCoordinate, { onExcessProperty: "error" })
+  const bindingsOf = (env: Env, instance: string) => resolveCloudflareBindings(options.bindings, env, instance)
 
-  class ActorObject extends DurableObject<Env & CloudflareObjectBindings> {
+  class ActorObject extends DurableObject<Env> {
     private instance: string | undefined
     private readonly version = options.version?.(this.env)
     private readonly identityReady = this.ctx.blockConcurrencyWhile(async () => {
@@ -181,7 +193,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
           defaultChildPlacement: DEFAULT_CLOUDFLARE_CHILD_PLACEMENT, supportedChildPlacements: CLOUDFLARE_CHILD_PLACEMENTS,
           ...(options.promises ? { promises: options.promises } : {}), ...(options.generateName ? { generateName: options.generateName } : {}),
           validateInitialState: state => prepareInitialState(options.initialStateAtoms ?? [], state).pipe(Effect.asVoid),
-          provision: allocation => rpc.call(this.env.THREADS, cloudflareThreadName(allocation.coordinate), "provision", stub => stub.provision({ type: "ThreadCreated", address: allocation.coordinate,
+          provision: allocation => rpc.call(bindingsOf(this.env, allocation.coordinate.instance).THREADS, cloudflareThreadName(allocation.coordinate), "provision", stub => stub.provision({ type: "ThreadCreated", address: allocation.coordinate,
             parent: allocation.parent === null ? null : { ...allocation.coordinate, thread: allocation.parent }, depth: allocation.depth, placement: allocation.placement,
           }, allocation.initialState), true).pipe(Effect.asVoid),
         })
@@ -209,12 +221,12 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
     }
     private deliver = (message: MessageDelivery) => createInvocation({
       supervisor: {
-        allocate: input => rpc.call(this.env.ACTORS, input.instance, "allocate", stub => stub.allocate(input), input.name !== undefined).pipe(Effect.map(value => ({ actor: value.actor, instance: value.instance, thread: value.thread }))),
-        lookup: coordinate => rpc.call(this.env.ACTORS, coordinate.instance, "lookup", stub => stub.lookup(coordinate), true).pipe(Effect.map(value => value === undefined ? undefined : { actor: value.actor, instance: value.instance, thread: value.thread })),
+        allocate: input => rpc.call(bindingsOf(this.env, input.instance).ACTORS, input.instance, "allocate", stub => stub.allocate(input), input.name !== undefined).pipe(Effect.map(value => ({ actor: value.actor, instance: value.instance, thread: value.thread }))),
+        lookup: coordinate => rpc.call(bindingsOf(this.env, coordinate.instance).ACTORS, coordinate.instance, "lookup", stub => stub.lookup(coordinate), true).pipe(Effect.map(value => value === undefined ? undefined : { actor: value.actor, instance: value.instance, thread: value.thread })),
         store: () => Effect.fail(new RuntimeError("Supervisor projections are owned by the Actor DO")),
       },
       reference: coordinate => Effect.succeed(coordinate),
-      receive: (target, body, message) => rpc.call(this.env.THREADS, cloudflareThreadName(target), "receive", stub => stub.receive({ target, body, message }), message.id !== undefined).pipe(Effect.map(receipt => ({ id: receipt.id, ...(receipt.position === undefined ? {} : { position: receipt.position }) }))),
+      receive: (target, body, message) => rpc.call(bindingsOf(this.env, target.instance).THREADS, cloudflareThreadName(target), "receive", stub => stub.receive({ target, body, message }), message.id !== undefined).pipe(Effect.map(receipt => ({ id: receipt.id, ...(receipt.position === undefined ? {} : { position: receipt.position }) }))),
       from: options.from ?? DEFAULT_EXTERNAL_SENDER, run: this.run,
       ...(options.actorTransport ? { actorTransport: options.actorTransport } : {}), ...(options.transports ? { transports: options.transports } : {}),
     }).send(message)
@@ -231,7 +243,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
       if (match?.[2] !== undefined) {
         const coordinate = { actor: options.actor.actorName, instance, thread: decodeURIComponent(match[2]) }
         if (!await this.lookup(coordinate)) return Response.json({ code: "thread_not_found", message: "Unknown thread" }, { status: 404 })
-        return this.env.THREADS.getByName(cloudflareThreadName(coordinate)).fetch(request)
+        return bindingsOf(this.env, coordinate.instance).THREADS.getByName(cloudflareThreadName(coordinate)).fetch(request)
       }
       const directory = this.supervisor(instance)
       const host = {
@@ -258,7 +270,7 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
     }) }
   }
 
-  class ThreadObject extends DurableObject<Env & CloudflareObjectBindings> {
+  class ThreadObject extends DurableObject<Env> {
     private coordinate: ThreadCoordinate | undefined
     private readonly version = options.version?.(this.env)
     private readonly identityReady = this.ctx.blockConcurrencyWhile(async () => {
@@ -309,14 +321,14 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
     }
     private supervisor(): typeof Supervisor.Service {
       return {
-        allocate: request => rpc.call(this.env.ACTORS, this.address().instance, "allocate", stub => stub.allocate(request), request.name !== undefined).pipe(Effect.map(value => ({ actor: value.actor, instance: value.instance, thread: value.thread }))),
-        lookup: coordinate => rpc.call(this.env.ACTORS, coordinate.instance, "lookup", stub => stub.lookup(coordinate), true).pipe(Effect.map(value => value === undefined ? undefined : { actor: value.actor, instance: value.instance, thread: value.thread })),
+        allocate: request => rpc.call(bindingsOf(this.env, this.address().instance).ACTORS, this.address().instance, "allocate", stub => stub.allocate(request), request.name !== undefined).pipe(Effect.map(value => ({ actor: value.actor, instance: value.instance, thread: value.thread }))),
+        lookup: coordinate => rpc.call(bindingsOf(this.env, coordinate.instance).ACTORS, coordinate.instance, "lookup", stub => stub.lookup(coordinate), true).pipe(Effect.map(value => value === undefined ? undefined : { actor: value.actor, instance: value.instance, thread: value.thread })),
         store: () => Effect.fail(new RuntimeError("Supervisor projections are owned by the Actor DO")),
       }
     }
     private send = (message: MessageDelivery) => createInvocation({
       supervisor: this.supervisor(), reference: coordinate => Effect.succeed(coordinate),
-      receive: (target, body, message) => rpc.call(this.env.THREADS, cloudflareThreadName(target), "receive", stub => stub.receive({ target, body, message }), message.id !== undefined).pipe(Effect.map(receipt => ({ id: receipt.id, ...(receipt.position === undefined ? {} : { position: receipt.position }) }))),
+      receive: (target, body, message) => rpc.call(bindingsOf(this.env, target.instance).THREADS, cloudflareThreadName(target), "receive", stub => stub.receive({ target, body, message }), message.id !== undefined).pipe(Effect.map(receipt => ({ id: receipt.id, ...(receipt.position === undefined ? {} : { position: receipt.position }) }))),
       from: this.address(), run: this.run,
       ...(options.actorTransport ? { actorTransport: options.actorTransport } : {}), ...(options.transports ? { transports: options.transports } : {}),
     }).send(message)
