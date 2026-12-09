@@ -23,14 +23,28 @@ export function libraryServices<const L extends readonly LibraryBinding[]>(libra
   const methods = toolsFromLibraries(implementations)
   const registry = new Map(methods.flatMap(method => [method.spec.name, ...(method.aliases ?? [])].map(name => [name, method] as const)))
   const catalog = libraryCatalog(libraries, additional)
-  return Layer.merge(Layer.succeed(ToolCatalog, catalog), ExecuteTool.layer(input => {
+  const run = (input: Parameters<Parameters<typeof ExecuteTool.layer>[0]>[0]) => {
     if (input.error !== undefined) return Effect.fail(input.error)
     if (input.value !== undefined) return Effect.succeed(input.value)
     const method = registry.get(input.call.name)
     return (method ? method.execute(input.call.input, input.call) : Effect.fail(new RuntimeError(`Unknown tool: ${input.call.name}`))).pipe(
       Effect.map(result => result.type === "promise" ? ExecuteTool.defer(result.handle) : result.value), Effect.mapError(String),
     )
-  }, { cancel: (input, context) => registry.get(input.call.name)?.cancel?.(context.handle, input.call) ?? Effect.void })).pipe(Layer.provide(libraryBindings(libraries)))
+  }
+  return Layer.merge(Layer.succeed(ToolCatalog, catalog), ExecuteTool.layer(run, {
+    cancel: (input, context) => registry.get(input.call.name)?.cancel?.(context.handle, input.call) ?? Effect.void,
+    recover: input => {
+      if (input.error !== undefined) return Effect.fail(input.error)
+      if (input.value !== undefined) return Effect.succeed(input.value)
+      const method = registry.get(input.call.name)
+      if (method?.recover) {
+        return method.recover(input.call.input, input.call).pipe(
+          Effect.map(result => result.type === "promise" ? ExecuteTool.defer(result.handle) : result.value), Effect.mapError(String),
+        )
+      }
+      return run(input)
+    },
+  })).pipe(Layer.provide(libraryBindings(libraries)))
 }
 
 /**

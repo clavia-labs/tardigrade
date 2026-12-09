@@ -30,6 +30,7 @@ export interface ActRequest<Value, Failure, Services> {
   readonly kind: "act"
   readonly identity: object
   readonly execute: (input: Schema.Json) => Effect.Effect<ExecutionResult, Schema.Json, Services | EffectExecution>
+  readonly recover?: (input: Schema.Json) => Effect.Effect<ExecutionResult, Schema.Json, Services | EffectExecution>
   // onRequested derives domain events committed with durable acceptance; callbacks must be pure.
   onRequested?(ref: EffectRef): readonly object[]
   // onDeferred derives domain events committed with the submitted handle; callbacks must be pure.
@@ -48,6 +49,7 @@ export interface ActCancellation {
 
 interface ImplementationService {
   readonly execute: (input: Schema.Json, ref: EffectRef) => Effect.Effect<ExecutionResult, Schema.Json, EffectExecution>
+  readonly recover: (input: Schema.Json, ref: EffectRef) => Effect.Effect<ExecutionResult, Schema.Json, EffectExecution>
   readonly cancel: (request: ActCancellation, execution: Pick<typeof EffectExecution.Service, "get" | "cancel">) => Effect.Effect<void, Error>
 }
 
@@ -85,24 +87,31 @@ export function act<const Name extends string, Input extends Schema.Json, Value 
   // @effect-diagnostics-next-line serviceNotAsClass:off
   const Implementation = Context.Service<ActService<Name>, ImplementationService>(`experimental/act/${options.name}`)
 
-  const layer = <Services, CancellationServices = never>(implement: (input: Input, context: { readonly ref: EffectRef; readonly signal: AbortSignal }) => Effect.Effect<Value | DeferredAct, Failure, Services>, cancellation?: { readonly cancel: (input: Input, context: Omit<ActCancellation, "request"> & Pick<typeof EffectExecution.Service, "get" | "cancel">) => Effect.Effect<void, Error, CancellationServices> }) => Layer.effect(Implementation, Effect.gen(function* () {
-    const services = yield* Effect.context<Exclude<Services, EffectExecution> | CancellationServices>()
+  const layer = <Services, CancellationServices = never, RecoveryServices = never>(implement: (input: Input, context: { readonly ref: EffectRef; readonly signal: AbortSignal }) => Effect.Effect<Value | DeferredAct, Failure, Services>, handlers?: {
+    readonly cancel?: (input: Input, context: Omit<ActCancellation, "request"> & Pick<typeof EffectExecution.Service, "get" | "cancel">) => Effect.Effect<void, Error, CancellationServices>
+    readonly recover?: (input: Input, context: { readonly ref: EffectRef; readonly signal: AbortSignal }) => Effect.Effect<Value | DeferredAct, Failure, RecoveryServices>
+  }) => Layer.effect(Implementation, Effect.gen(function* () {
+    const services = yield* Effect.context<Exclude<Services, EffectExecution> | CancellationServices | Exclude<RecoveryServices, EffectExecution>>()
+    const run = <RunServices>(handler: (input: Input, context: { readonly ref: EffectRef; readonly signal: AbortSignal }) => Effect.Effect<Value | DeferredAct, Failure, RunServices>) => (input: Schema.Json, ref: EffectRef) => Effect.suspend(() => {
+      const decoded = decodeInput(input)
+      return decoded ? Effect.succeed(decoded.value as Input) : Schema.decodeUnknownEffect(inputSchema)(input)
+    }).pipe(
+      Effect.orDie,
+      Effect.flatMap(value => EffectExecution.use(execution => Effect.suspend(() => handler(value, { ref, signal: execution.signal })).pipe(Effect.provideService(EffectExecution, execution), Effect.provide(services)))),
+      Effect.flatMap((value): Effect.Effect<ExecutionResult> => typeof value === "object" && value !== null && DeferredType in value
+        ? Schema.decodeEffect(ExecutionHandle)(value.handle).pipe(Effect.orDie, Effect.map(handle => ({ type: "promise" as const, handle })))
+        : Schema.decodeUnknownEffect(successSchema)(value).pipe(Effect.orDie, Effect.map(value => ({ type: "value" as const, value })))),
+      Effect.catch(reason => Schema.decodeEffect(failureSchema)(reason).pipe(Effect.orDie, Effect.flatMap(Effect.fail))),
+    )
+    const execute = run(implement)
+    const recover = handlers?.recover ? run(handlers.recover) : execute
     return {
-      cancel: (request, execution) => cancellation ? Schema.decodeUnknownEffect(inputSchema)(request.request.input).pipe(
+      cancel: (request, execution) => handlers?.cancel ? Schema.decodeUnknownEffect(inputSchema)(request.request.input).pipe(
         Effect.mapError(RuntimeError.from),
-        Effect.flatMap(input => cancellation.cancel(input, { ...request, ...execution })), Effect.provide(services),
+        Effect.flatMap(input => handlers.cancel!(input, { ...request, ...execution })), Effect.provide(services),
       ) : Effect.void,
-      execute: (input, ref) => Effect.suspend(() => {
-        const decoded = decodeInput(input)
-        return decoded ? Effect.succeed(decoded.value as Input) : Schema.decodeUnknownEffect(inputSchema)(input)
-      }).pipe(
-        Effect.orDie,
-        Effect.flatMap(value => EffectExecution.use(execution => Effect.suspend(() => implement(value, { ref, signal: execution.signal })).pipe(Effect.provideService(EffectExecution, execution), Effect.provide(services)))),
-        Effect.flatMap((value): Effect.Effect<ExecutionResult> => typeof value === "object" && value !== null && DeferredType in value
-          ? Schema.decodeEffect(ExecutionHandle)(value.handle).pipe(Effect.orDie, Effect.map(handle => ({ type: "promise" as const, handle })))
-          : Schema.decodeUnknownEffect(successSchema)(value).pipe(Effect.orDie, Effect.map(value => ({ type: "value" as const, value })))),
-        Effect.catch(reason => Schema.decodeEffect(failureSchema)(reason).pipe(Effect.orDie, Effect.flatMap(Effect.fail))),
-      ),
+      execute,
+      recover,
     }
   }))
 
@@ -130,6 +139,7 @@ export function act<const Name extends string, Input extends Schema.Json, Value 
         return invocation.onSettled?.(result, ref, handle) ?? []
       },
       execute: (acceptedInput: Schema.Json) => EffectExecution.use(({ ref }) => Implementation.use(service => service.execute(acceptedInput, ref))),
+      recover: (acceptedInput: Schema.Json) => EffectExecution.use(({ ref }) => Implementation.use(service => service.recover(acceptedInput, ref))),
     })
     return handle
   }
