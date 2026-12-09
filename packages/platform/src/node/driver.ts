@@ -4,6 +4,8 @@ import { constants } from "node:os"
 import { DatabaseSync } from "node:sqlite"
 import { Readable } from "node:stream"
 import { SqliteClient } from "@effect/sql-sqlite-node"
+import { NodeFileSystem, NodePath } from "@effect/platform-node"
+import { Layer } from "effect"
 import type { LocalDatabase, LocalDriver, LocalShellProcess } from "../shared/local/driver"
 
 const open = (filename: string, mode: "readonly" | "readwrite"): LocalDatabase => {
@@ -45,6 +47,7 @@ const shell = (command: string, options: { readonly cwd: string }) => new Promis
 export const nodeDriver: LocalDriver<SqliteClient.SqliteClientConfig> = {
   runtime: "Node",
   sqlite: SqliteClient.layer,
+  platform: Layer.mergeAll(NodeFileSystem.layer, NodePath.layer),
   open,
   shell,
   // SAFETY: a byte file stream converts to a web stream of Uint8Array chunks.

@@ -119,7 +119,7 @@ export function createLocalHost<Event extends object, Services, State, Contracts
         const context = yield* runtime.contextEffect
         return yield* Effect.gen(function* () {
           const backup = yield* RemoteBackup
-          const checkpoint = yield* Effect.try(() => captureHostCheckpoint(driver, { actor: host.actor, storage: options.storage, policy: options.checkpoint ?? {} }))
+          const checkpoint = yield* captureHostCheckpoint(driver, { actor: host.actor, storage: options.storage, policy: options.checkpoint ?? {} }).pipe(Effect.provide(driver.platform))
           yield* backup.save(checkpoint)
           return { id: checkpoint.id, createdAt: checkpoint.createdAt, digest: checkpoint.digest }
         }).pipe(Effect.provide(context))

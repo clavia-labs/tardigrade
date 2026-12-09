@@ -1,4 +1,4 @@
-import type { Layer } from "effect"
+import type { FileSystem, Layer, Path } from "effect"
 import type { SqlClient } from "effect/sql"
 
 type LocalSqliteValue = string | number | bigint | null | Uint8Array
@@ -17,10 +17,11 @@ export interface LocalShellProcess {
   readonly completed: Promise<{ readonly stdout: string; readonly stderr: string; readonly code: number | null }>
 }
 
-// LocalDriver binds the local host to one JavaScript runtime's SQLite, process, and file APIs.
+// LocalDriver binds the local host to one JavaScript runtime's SQLite, process, and file APIs; platform provides Effect's FileSystem and Path for that runtime.
 export interface LocalDriver<SqliteConfig extends { readonly filename: string }> {
   readonly runtime: string
   readonly sqlite: (config: SqliteConfig) => Layer.Layer<SqlClient.SqlClient, Error>
+  readonly platform: Layer.Layer<FileSystem.FileSystem | Path.Path>
   readonly open: (filename: string, mode: "readonly" | "readwrite") => LocalDatabase
   readonly shell: (command: string, options: { readonly cwd: string; readonly signal: AbortSignal }) => Promise<LocalShellProcess>
   readonly readFile: (path: string) => ReadableStream<Uint8Array>
