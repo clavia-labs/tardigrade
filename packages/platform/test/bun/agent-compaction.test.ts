@@ -8,13 +8,13 @@ import { Context, Effect, Layer, Stream } from "effect"
 import { Response } from "effect/ai"
 import * as fc from "fast-check"
 import { RUNTIME_PROPERTY_OPTIONS, RUNTIME_PROPERTY_TEST_TIMEOUT_MS } from "../properties/runtime/config"
-import { Actor, actorMethod, atom, createStore, createEventLog, EventLog, RuntimeError, type EffectCheckpoint, type Recorded } from "@clavia/tardigrade-core"
+import { Actor, atom, createStore, createEventLog, EventLog, RuntimeError, type EffectCheckpoint, type Recorded } from "@clavia/tardigrade-core"
 import { Agent, createActor } from "@clavia/tardigrade-agent"
 import { compact, DEFAULT_COMPACTION_POLICY, type CompactionOptions } from "@clavia/tardigrade-agent/atoms/compact"
 import { agentLog, contentModelServices, contentServices, selection, turn } from "../fixtures/agent"
 import { compactState, type CompactionState } from "@clavia/tardigrade-agent/atoms/durable/compaction"
 import { ModelInfo } from "@clavia/tardigrade-agent/actor/context"
-import { CompactionRatios, CompactionUpdated, Event, type Conversation } from "@clavia/tardigrade-agent/contracts/events"
+import { Event, type Conversation } from "@clavia/tardigrade-agent/contracts/events"
 import { host } from "../../src/bun"
 
 import { messages as trajectoryMessages } from "@clavia/tardigrade-agent/atoms/durable/trajectory"
@@ -443,14 +443,6 @@ test("CompactionUpdated tightens native usage ratios mid-thread without breaking
       system: "Answer concisely.",
       tools,
       context,
-      methods: {
-        setCompaction: actorMethod({
-          inputSchema: CompactionRatios,
-          outputSchema: CompactionRatios,
-          onReceive: CompactionUpdated.from(ratios => ratios),
-          result: input => ({ status: "completed", output: input }),
-        }),
-      },
     })
   }))
   const open = () => host(assistant, {
