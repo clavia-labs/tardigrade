@@ -85,6 +85,27 @@ describe("renderSignature", () => {
     })).toBe("{status: number, body?: string, handle?: {turn: string, round?: number}}")
     expect(renderShape(undefined)).toBe("unknown")
   })
+
+  test("anyOf and oneOf render as unions, parenthesized as array items", () => {
+    // The shapes Effect's Schema.toJsonSchemaDocument writes for a nullable field and a number.
+    const finiteOrSpecial = { anyOf: [{ type: "number" }, { type: "string", enum: ["Infinity", "-Infinity", "NaN"] }] }
+    expect(renderShape({
+      type: "object",
+      properties: {
+        exitCode: { anyOf: [{ type: "integer" }, { type: "null" }] },
+        durationMs: finiteOrSpecial,
+        tags: { type: "array", items: { oneOf: [{ type: "string" }, { type: "number" }] } }
+      },
+      required: ["exitCode", "durationMs"]
+    })).toBe('{exitCode: number | null, durationMs: number | "Infinity" | "-Infinity" | "NaN", tags?: (string | number)[]}')
+    expect(renderSignature("run", {
+      type: "object",
+      properties: { timeoutMs: { anyOf: [{ type: "number" }, { type: "null" }] } }
+    })).toBe("run({timeoutMs?: number | null})")
+    expect(renderShape({ type: "array", items: { enum: ["low", "high"] } })).toBe('("low" | "high")[]')
+    expect(renderShape({ type: "array", items: { anyOf: [{ enum: ["low", "high"] }] } })).toBe('("low" | "high")[]')
+    expect(renderShape({ type: "array", items: { anyOf: [{ type: "string" }] } })).toBe("string[]")
+  })
 })
 
 describe("checkInput", () => {
