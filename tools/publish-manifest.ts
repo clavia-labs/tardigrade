@@ -3,7 +3,6 @@ import manifest1 from "../packages/deprecated/agent/package.json"
 import manifest2 from "../packages/deprecated/core/package.json"
 import manifest3 from "../packages/code/package.json"
 import manifest4 from "../packages/deprecated/host/package.json"
-import manifest5 from "../packages/deprecated/channels/package.json"
 import manifest6 from "../packages/deprecated/client/package.json"
 import manifest7 from "../platform/bun/package.json"
 import manifest8 from "../platform/worker-loader/package.json"
@@ -39,7 +38,6 @@ export const publishSources = [
   { dir: "packages/deprecated/core", namespace: "deprecated/core", pkg: manifest2 },
   { dir: "packages/code", namespace: "code", pkg: manifest3 },
   { dir: "packages/deprecated/host", namespace: "deprecated/host", pkg: manifest4 },
-  { dir: "packages/deprecated/channels", namespace: "deprecated/channels", pkg: manifest5 },
   { dir: "packages/deprecated/client", namespace: "deprecated/client", pkg: manifest6 },
   { dir: "platform/bun", namespace: "deprecated/bun", pkg: manifest7 },
   { dir: "platform/worker-loader", namespace: "deprecated/worker-loader", pkg: manifest8 },
