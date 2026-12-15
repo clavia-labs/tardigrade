@@ -211,15 +211,6 @@
         "effect": "4.1.2",
       },
     },
-    "packages/deprecated/channels": {
-      "name": "@clavia/tardigrade-deprecated-channels",
-      "version": "0.0.1",
-      "dependencies": {
-        "@clavia/tardigrade-deprecated-core": "workspace:*",
-        "@clavia/tardigrade-deprecated-host": "workspace:*",
-        "effect": "4.1.2",
-      },
-    },
     "packages/deprecated/client": {
       "name": "@clavia/tardigrade-deprecated-client",
       "version": "0.0.1",
@@ -388,7 +379,6 @@
         "@clavia/tardigrade-code": "workspace:*",
         "@clavia/tardigrade-core": "workspace:*",
         "@clavia/tardigrade-deprecated-agent": "workspace:*",
-        "@clavia/tardigrade-deprecated-channels": "workspace:*",
         "@clavia/tardigrade-deprecated-cli": "workspace:*",
         "@clavia/tardigrade-deprecated-client": "workspace:*",
         "@clavia/tardigrade-deprecated-core": "workspace:*",
@@ -564,8 +554,6 @@
     "@clavia/tardigrade-core": ["@clavia/tardigrade-core@workspace:packages/core"],
 
     "@clavia/tardigrade-deprecated-agent": ["@clavia/tardigrade-deprecated-agent@workspace:packages/deprecated/agent"],
-
-    "@clavia/tardigrade-deprecated-channels": ["@clavia/tardigrade-deprecated-channels@workspace:packages/deprecated/channels"],
 
     "@clavia/tardigrade-deprecated-cli": ["@clavia/tardigrade-deprecated-cli@workspace:apps/cli"],
 
