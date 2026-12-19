@@ -44,7 +44,7 @@ export const testModelLayer = (script: TestModelScript) => {
   const provider = Layer.effect(LanguageModel.LanguageModel, LanguageModel.make({
     generateText: request => Effect.gen(function* () {
       const outcome = yield* invoke(request)
-      if (outcome.kind === "fail") return yield* Effect.fail(AiError.make({ module: "TestModel", method: "generateText", reason: outcome.reason }))
+      if (outcome.kind === "fail") return yield* AiError.make({ module: "TestModel", method: "generateText", reason: outcome.reason })
       const text = outcome.text === undefined ? [] : [Response.makePart("text", { text: outcome.text })]
       return [...text, ...calls(outcome), finish(outcome)]
     }),
