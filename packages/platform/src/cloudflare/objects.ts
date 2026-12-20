@@ -90,6 +90,9 @@ export type ActorObjectOptions<Env extends object, Event extends object, Service
 // cloudflareThreadName identifies a thread DO by its complete coordinate (test/workerd/thread-layout.workers.ts).
 export const cloudflareThreadName = (coordinate: ThreadCoordinate): string => JSON.stringify([coordinate.actor, coordinate.instance, coordinate.thread])
 
+const isPreRegistrationLifecycle = (event: object): boolean =>
+  "type" in event && (event.type === "ThreadCreated" || event.type === "StateInitialised" || event.type === "ThreadUpdated")
+
 // objectJournal commits journal records and watchdog admission in the same storage transaction (test/workerd/watchdog.workers.ts).
 export function objectJournal<Event extends object>(options: CheckpointChunkOptions & JournalRecordOptions & {
   readonly storage: DurableObjectStorage
@@ -97,6 +100,7 @@ export function objectJournal<Event extends object>(options: CheckpointChunkOpti
   readonly target: WatchdogTarget
   readonly alarms?: CloudflareAlarmOptions | undefined
   readonly watchdog: ReturnType<typeof createWatchdog>
+  readonly admitCreation?: boolean
   readonly exportPolicy?: ResolvedExportPolicy | undefined
   readonly exportCommit?: ReturnType<typeof cloudflareExporter>["record"]
 }) {
@@ -119,14 +123,16 @@ export function objectJournal<Event extends object>(options: CheckpointChunkOpti
         let progressCursor = 0
         let admission = false
         let expired = false
+        let preRegistrationOnly = records.length > 0
         for (const [index, record] of records.entries()) {
           const event: object = record.event
+          if (!isPreRegistrationLifecycle(event)) preRegistrationOnly = false
           if (Schema.is(PromiseSettled)(event) && event.result.status === "rejected" && Schema.is(PromiseTimedOut)(event.result.reason)) expired = true
           if ("type" in event && event.type === "ThreadUpdated") yield* options.watchdog.adoptVersion(cloudflareWatchdogTransactionSync(options.storage, options.alarms), options.target, (yield* Schema.decodeUnknownEffect(ThreadUpdated)(event)).version)
           if ("type" in event && (event.type === "EffectSettled" || event.type === "PromiseSettled")) progressCursor = position - records.length + index + 1
           if ("type" in event && (event.type === "MessageReceived" || event.type === "ThreadCreated" || event.type === "ThreadRequested" || event.type === "EffectCancelled" || event.type === "EffectDied")) admission = true
         }
-        if (records.length) yield* options.watchdog.admit(cloudflareWatchdogTransactionSync(options.storage, options.alarms), options.target, progressCursor, admission, expired)
+        if (records.length && (options.admitCreation !== false || !preRegistrationOnly)) yield* options.watchdog.admit(cloudflareWatchdogTransactionSync(options.storage, options.alarms), options.target, progressCursor, admission, expired)
       }))
       return undefined
     }),
@@ -319,7 +325,8 @@ export function createActorObjects<Env extends object = Record<string, unknown>,
     })
     private address() { if (!this.coordinate) throw new RuntimeError("Thread DO is not provisioned"); return this.coordinate }
     private storage() {
-      if (!this.journal) this.journal = objectJournal({ storage: this.ctx.storage, key: "events", logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, target: this.address(), watchdog: this.watchdog, exportPolicy: exportOptions?.policy, ...(this.exporter ? { exportCommit: this.exporter.record } : {}), ...(options.alarms ? { alarms: options.alarms } : {}) })
+      // ThreadObject defers watchdog admission past pre-registration provisioning commits so recovery stays owned by the supervisor until registration (test/workerd/thread-layout.workers.ts).
+      if (!this.journal) this.journal = objectJournal({ storage: this.ctx.storage, key: "events", logQuery: options.logQuery, checkpointChunkBytes: options.checkpointChunkBytes, eventInlineBytes: options.eventInlineBytes, familyIndexBatchSize: options.familyIndexBatchSize, invocationIndexBatchSize: options.invocationIndexBatchSize, searchIndex: options.searchIndex, target: this.address(), watchdog: this.watchdog, admitCreation: false, exportPolicy: exportOptions?.policy, ...(this.exporter ? { exportCommit: this.exporter.record } : {}), ...(options.alarms ? { alarms: options.alarms } : {}) })
       return this.journal
     }
     async provision(input: ThreadCreated, initialState?: InitialState): Promise<void> {
