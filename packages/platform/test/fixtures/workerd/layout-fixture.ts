@@ -75,16 +75,22 @@ export class LayoutActorDO extends worker.ActorObject {
 }
 export class LayoutThreadDO extends worker.ThreadObject {
   private provisionRelease: Deferred.Deferred<void> | undefined
+  private provisionAckRelease: Deferred.Deferred<void> | undefined
   private provisionEntered = false
   private provisionAttempts = 0
   private provisionFailures = 0
   failNextProvisions(count: number) { this.provisionFailures = count }
   provisionCalls() { return this.provisionAttempts }
   holdProvision() { this.provisionRelease = Deferred.makeUnsafe<void>() }
+  holdProvisionAck() { this.provisionAckRelease = Deferred.makeUnsafe<void>() }
   provisioning() { return this.provisionEntered }
   async releaseProvision() {
     if (this.provisionRelease) await Effect.runPromise(Deferred.succeed(this.provisionRelease, undefined))
     this.provisionRelease = undefined
+  }
+  async releaseProvisionAck() {
+    if (this.provisionAckRelease) await Effect.runPromise(Deferred.succeed(this.provisionAckRelease, undefined))
+    this.provisionAckRelease = undefined
   }
   override async provision(created: ThreadCreated, initialState?: InitialState) {
     this.provisionEntered = true
@@ -93,6 +99,7 @@ export class LayoutThreadDO extends worker.ThreadObject {
     if (this.provisionRelease) await Effect.runPromise(Deferred.await(this.provisionRelease))
     if (created.address.instance.startsWith("parallel-")) await Effect.runPromise(Effect.sleep(200))
     await super.provision(created, initialState)
+    if (this.provisionAckRelease) await Effect.runPromise(Deferred.await(this.provisionAckRelease))
     if (provisionResets.delete(cloudflareThreadName(created.address))) throw Object.assign(new Error("Durable Object reset because its code was updated."), { retryable: true })
   }
   async wake() {

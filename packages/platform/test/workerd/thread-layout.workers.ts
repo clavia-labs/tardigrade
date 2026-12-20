@@ -217,6 +217,41 @@ for (const status of ["failed", "registered"] as const) for (const outcome of ["
   })
 }
 
+test("delayed provisioning acknowledgement does not exhaust thread watchdog recovery before registration", async () => {
+  const instance = "delayed-registration"
+  const actor = bindings.ACTORS.getByName(instance)
+  const flow = threadFlow(request => SELF.fetch(request), instance)
+  const late = threadStub(instance, "late")
+  await late.holdProvisionAck()
+  const create = flow.request("", { name: "late" })
+  try {
+    await expect.poll(async () => (await late.records()).some(record => record.event.type === "ThreadCreated")).toBe(true)
+    expect(await actor.lookup(coordinate(instance, "late"))).toBeUndefined()
+    const preRegistration = await runInDurableObject(late, async (object, state) => {
+      await object.alarm()
+      return {
+        entries: [...(await Effect.runPromise(cloudflareWatchdogStorage(state.storage).transaction(tx => tx.list))).values()],
+        alarm: await state.storage.getAlarm(),
+      }
+    })
+    expect(preRegistration.entries).toEqual([])
+    expect(preRegistration.alarm).toBeNull()
+    await late.releaseProvisionAck()
+    expect((await create).status).toBe(200)
+    expect(await actor.lookup(coordinate(instance, "late"))).toEqual(coordinate(instance, "late"))
+    await flow.call("late", "set", 73, "after-registration", 73)
+    await flow.call("late", "read", null, "verify-after-registration", 73)
+    await late.failSpawns(true)
+    expect((await flow.request("/late/methods/spawn", 99, "genuine-defect")).status).toBe(202)
+    const status = () => runInDurableObject(late, async (_object, state) => Effect.runPromise(cloudflareWatchdogStorage(state.storage).transaction(tx => tx.list)))
+    await expect.poll(async () => (await status()).get(watchdogKey(coordinate(instance, "late")))?.status).toBe("blocked")
+  } finally {
+    await late.releaseProvisionAck()
+    await late.failSpawns(false)
+    await create.catch(() => undefined)
+  }
+})
+
 test.skipIf(!inject("longTests"))("200 concurrent creates finish while another thread is still provisioning", async () => {
   const instance = "parallel-creates"
   const actor = bindings.ACTORS.getByName(instance)
