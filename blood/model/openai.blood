@@ -1,4 +1,4 @@
-namespace tardigrade.providers
+namespace tardigrade.model
 
 /// OpenAiConfig configures an OpenAI-compatible /chat/completions provider.
 pub struct OpenAiConfig {
@@ -7,7 +7,7 @@ pub struct OpenAiConfig {
     pub base_url: str = DEFAULT_OPENAI_BASE_URL,
     pub max_tokens: Option<u64> = Option.None,
     pub temperature: Option<f64> = Option.None,
-    pub tools: Vec<ToolDef> = Vec.new<ToolDef>(),
+    pub tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
     pub timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
     pub organization: Option<str> = Option.None,
     pub project: Option<str> = Option.None,
@@ -355,7 +355,7 @@ pub layer OpenAiModel(cfg: OpenAiConfig): tardigrade.agent.Model
             base_url: cfg.base_url.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
-            tools: Vec.new<ToolDef>(),
+            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             organization: cfg.organization.clone(),
             project: cfg.project.clone(),
@@ -664,7 +664,7 @@ pub layer OpenAiStreamModel(cfg: OpenAiConfig): tardigrade.agent.Model
             base_url: cfg.base_url.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
-            tools: Vec.new<ToolDef>(),
+            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             organization: cfg.organization.clone(),
             project: cfg.project.clone(),

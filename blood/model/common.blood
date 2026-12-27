@@ -1,4 +1,4 @@
-namespace tardigrade.providers
+namespace tardigrade.model
 
 /// DEFAULT_OPENAI_BASE_URL is the default OpenAI-compatible API base URL.
 pub const DEFAULT_OPENAI_BASE_URL: str = "https://api.openai.com/v1"
@@ -14,17 +14,6 @@ pub const DEFAULT_MAX_TOKENS: u64 = 4096
 
 /// DEFAULT_SUMMARIZE_SYSTEM is the default system prompt used by Model.summarize.
 pub const DEFAULT_SUMMARIZE_SYSTEM: str = "Summarize the conversation concisely, preserving facts, decisions, and tool outputs."
-
-/// DEFAULT_TOOL_PARAMETERS_JSON is the default JSON Schema for a tool with no explicit parameters.
-pub const DEFAULT_TOOL_PARAMETERS_JSON: str = "{\"type\":\"object\",\"properties\":{}}"
-
-/// ToolDef describes one callable tool exposed to a language model.
-@derive(Eq, Show)
-pub struct ToolDef {
-    pub name: str,
-    pub description: str = "",
-    pub parameters_json: str = DEFAULT_TOOL_PARAMETERS_JSON,
-}
 
 /// join_url joins base and path while avoiding a double slash when base ends with '/'.
 pub fn join_url(base: str, path: str) -> str {

@@ -11,15 +11,19 @@ pub struct AgentHandles {
     pub needs_compact: atoms.Atom<bool>,
     pub infer: atoms.Atom<u64>,
     pub tools: atoms.Atom<u64>,
+    pub tasks: atoms.Atom<Vec<TaskRecord>>,
+    pub tasks_in: tardigrade.Input<TaskEvent>,
+    pub running_tasks: atoms.Atom<u64>,
 }
 
-/// build_agent composes O(1) messages index, tools, compaction, and inference into one reactive graph.
+/// build_agent composes O(1) messages index, tools, compaction, inference, and background tasks.
 pub fn build_agent(mut g: tardigrade.Graph, cfg: AgentConfig) -> AgentHandles {
     let system = g.constant(cfg.system.clone())
     let (messages, messages_in) = messages_atom(mut g)
     let (pending_tools, tools) = tools_atoms(mut g)
     let compact = compact_atoms(mut g, messages, pending_tools, cfg.compaction)
     let infer = infer_atom(mut g, system, messages, compact.state, pending_tools, compact.needs_compact)
+    let bg = tasks_atoms(mut g)
     AgentHandles {
         system,
         messages,
@@ -30,6 +34,9 @@ pub fn build_agent(mut g: tardigrade.Graph, cfg: AgentConfig) -> AgentHandles {
         needs_compact: compact.needs_compact,
         infer,
         tools,
+        tasks: bg.tasks,
+        tasks_in: bg.tasks_in,
+        running_tasks: bg.running_tasks,
     }
 }
 
@@ -86,6 +93,28 @@ pub fn cancel(
     fails { tardigrade.services.EventLogError }
 {
     a.cancel_call<AgentHandles, str, MessageMethod>("")?
+}
+
+/// start_task schedules an asynchronous background AgentTask without blocking InferEffect.
+pub fn start_task(
+    mut a: tardigrade.Actor<AgentHandles>,
+    task: AgentTask,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.send(a.handles.tasks_in, TaskEvent.TaskStarted { task: task.clone() })?
+}
+
+/// cancel_task retracts a running background AgentTask by id.
+pub fn cancel_task(
+    mut a: tardigrade.Actor<AgentHandles>,
+    id: str,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.send(a.handles.tasks_in, TaskEvent.TaskCancelled { id: id.clone() })?
 }
 
 /// message sends a user message, runs pending effects until idle, and returns the reply.
@@ -152,12 +181,13 @@ pub fn run(
                 }
                 if req_opt is .Some(cr) {
                     let all_recs = tardigrade.services.EventLog.load_port("messages")?
-                    let slice = decode_message_events(all_recs.view_of(), cr.from, cr.up_to)
+                    let up_to: u64 = snap_compaction_boundary(all_recs.view_of(), cr.from, cr.up_to)
+                    let slice = decode_message_events(all_recs.view_of(), cr.from, up_to)
                     let summary = Model.summarize(cr.prior_summary, slice)?
                     if a.settle(
                         p.pos,
                         a.handles.compaction_in,
-                        CompactionEvent.Compacted { up_to: cr.up_to, summary: move summary },
+                        CompactionEvent.Compacted { up_to, summary: move summary },
                     )? {
                         settled_this_round = settled_this_round + 1
                     }

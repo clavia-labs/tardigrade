@@ -1,4 +1,4 @@
-namespace tardigrade.providers
+namespace tardigrade.model
 
 /// AnthropicConfig configures an Anthropic /v1/messages provider.
 pub struct AnthropicConfig {
@@ -8,7 +8,7 @@ pub struct AnthropicConfig {
     pub api_version: str = DEFAULT_ANTHROPIC_VERSION,
     pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
     pub temperature: Option<f64> = Option.None,
-    pub tools: Vec<ToolDef> = Vec.new<ToolDef>(),
+    pub tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
     pub timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
     pub summarize_system: str = DEFAULT_SUMMARIZE_SYSTEM,
 }
@@ -308,7 +308,7 @@ pub layer AnthropicModel(cfg: AnthropicConfig): tardigrade.agent.Model
             api_version: cfg.api_version.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
-            tools: Vec.new<ToolDef>(),
+            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             summarize_system: cfg.summarize_system.clone(),
         }
@@ -650,7 +650,7 @@ pub layer AnthropicStreamModel(cfg: AnthropicConfig): tardigrade.agent.Model
             api_version: cfg.api_version.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
-            tools: Vec.new<ToolDef>(),
+            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             summarize_system: cfg.summarize_system.clone(),
         }

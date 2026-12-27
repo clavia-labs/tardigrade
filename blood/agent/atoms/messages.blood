@@ -86,17 +86,22 @@ pub fn decode_message_events(
                     })
                 },
                 .ToolReturned { call_id, output } => {
+                    let matched: bool = false
                     let rem: Vec<str> = Vec.new<str>()
                     for j in 0..pending_ids.len() {
-                        if pending_ids[j] != call_id {
+                        if pending_ids[j] == call_id {
+                            matched = true
+                        } else {
                             rem.push(pending_ids[j].clone())
                         }
                     }
                     pending_ids = move rem
-                    out.push(Message.Tool {
-                        call_id: move call_id,
-                        output: move output,
-                    })
+                    if matched {
+                        out.push(Message.Tool {
+                            call_id: move call_id,
+                            output: move output,
+                        })
+                    }
                 },
                 .TurnCancelled => {
                     for j in 0..pending_ids.len() {
@@ -111,6 +116,38 @@ pub fn decode_message_events(
         }
     }
     out
+}
+
+/// snap_compaction_boundary adjusts `target` to a MessageReceived boundary in `(from, len]`
+/// so compaction never splits an assistant tool_calls turn from its ToolReturned results
+/// and the active tail always starts on a user message.
+pub fn snap_compaction_boundary(
+    records: [tardigrade.EventRecord],
+    from: u64,
+    target: u64,
+) -> u64 {
+    let n: u64 = records.len()
+    let clamped: u64 = if target < n { target } else { n }
+    if clamped <= from {
+        return clamped
+    }
+    // Prefer walking backward to the nearest MessageReceived boundary above `from`.
+    let k: u64 = clamped
+    while k > from {
+        if k < n && records[k].name == "MessageReceived" {
+            return k
+        }
+        k = k - 1
+    }
+    // If no boundary existed at or before `target`, walk forward to the next MessageReceived.
+    let f: u64 = clamped + 1
+    while f < n {
+        if records[f].name == "MessageReceived" {
+            return f
+        }
+        f = f + 1
+    }
+    clamped
 }
 
 /// load_context materializes the active model context from EventLog starting at `compacted_up_to`.

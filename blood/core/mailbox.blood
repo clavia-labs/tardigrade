@@ -152,7 +152,7 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
             }
 
             if !first_pass {
-                if cfg.checkpoint_on_idle && pending.len() == 0 {
+                if cfg.checkpoint_on_idle && pending.len() == 0 && in_flight.len() == 0 {
                     a.checkpoint()?
                 }
                 on_step(a)

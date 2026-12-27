@@ -9,6 +9,17 @@ pub const DEFAULT_KEEP_RECENT: u64 = 4
 /// DEFAULT_CANCELLED_TOOL_OUTPUT is the synthetic tool output synthesized for dangling tool calls after TurnCancelled.
 pub const DEFAULT_CANCELLED_TOOL_OUTPUT: str = "cancelled"
 
+/// DEFAULT_TOOL_PARAMETERS_JSON is the default JSON Schema for a tool with no explicit parameters.
+pub const DEFAULT_TOOL_PARAMETERS_JSON: str = "{\"type\":\"object\",\"properties\":{}}"
+
+/// ToolDef describes one callable tool exposed to a language model.
+@derive(Eq, Show)
+pub struct ToolDef {
+    pub name: str,
+    pub description: str = "",
+    pub parameters_json: str = DEFAULT_TOOL_PARAMETERS_JSON,
+}
+
 /// CompactConfig controls when and how conversation history is summarized.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct CompactConfig {
@@ -145,4 +156,45 @@ pub enum StreamDelta {
     ToolCallStart { index: u64, id: str, name: str },
     ToolCallArgs { index: u64, delta: str },
     Done { finish_reason: Option<str> },
+}
+
+/// AgentTask is one asynchronous background task tracked independently of the foreground turn.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct AgentTask {
+    pub id: str,
+    pub name: str,
+    pub arg: str,
+}
+
+/// TaskStatus tracks the durable lifecycle state of an AgentTask.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub enum TaskStatus {
+    Running,
+    Completed { output: str },
+    Cancelled,
+}
+
+/// TaskRecord pairs an AgentTask with its current durable TaskStatus.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct TaskRecord {
+    pub task: AgentTask,
+    pub status: TaskStatus,
+}
+
+/// TaskEvent updates the durable background tasks atom on port "tasks".
+@derive(Eq, Show, bind.Pack)
+pub enum TaskEvent {
+    TaskStarted { task: AgentTask },
+    TaskCompleted { id: str, output: str },
+    TaskCancelled { id: str },
+}
+
+impl tardigrade.Event for TaskEvent {
+    fn name(ev: TaskEvent) -> str {
+        match ev {
+            .TaskStarted { .. } => "TaskStarted",
+            .TaskCompleted { .. } => "TaskCompleted",
+            .TaskCancelled { .. } => "TaskCancelled",
+        }
+    }
 }

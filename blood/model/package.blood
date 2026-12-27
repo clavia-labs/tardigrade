@@ -1,5 +1,5 @@
 Package {
-    name: "tardigrade.providers"
+    name: "tardigrade.model"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "tardigrade.agent", source: .Path { path: "../agent" }, caps: [] }
