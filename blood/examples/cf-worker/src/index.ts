@@ -56,7 +56,7 @@ interface StepWire {
 	nextAlarmMs: number | null;
 }
 
-const DEFAULT_WATCHDOG_LEASE_MS = 30_000;
+const DEFAULT_WATCHDOG_LEASE_MS = 60_000;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

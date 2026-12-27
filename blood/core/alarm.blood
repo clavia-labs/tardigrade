@@ -1,7 +1,7 @@
 namespace tardigrade
 
-/// DEFAULT_WATCHDOG_LEASE_MS is the default liveness watchdog lease duration in milliseconds.
-pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 30_000
+/// DEFAULT_WATCHDOG_LEASE_MS is the default liveness watchdog lease duration in milliseconds (1 minute).
+pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
 
 /// AlarmRequest is the effect payload for a durable timer firing at absolute epoch `fire_at_ms`.
 @derive(Copy, Eq, Show, bind.Pack)
