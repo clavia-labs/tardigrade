@@ -27,6 +27,7 @@ impl tardigrade.Durable<Vec<ToolCall>, AgentEvent> for PendingToolsReducer {
                 }
                 out
             },
+            .TurnCancelled => Vec.new<ToolCall>(),
         }
     }
 }

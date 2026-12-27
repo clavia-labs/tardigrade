@@ -35,6 +35,7 @@ impl tardigrade.Effect<(str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, b
             .Tool => true,
             .Assistant => false,
             .Empty => false,
+            .Cancelled => false,
         }
         if should_infer {
             let req = ModelRequest {

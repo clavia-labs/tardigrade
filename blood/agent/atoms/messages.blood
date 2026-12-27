@@ -24,6 +24,12 @@ impl tardigrade.Durable<MessagesIndex, AgentEvent> for MessagesIndexReducer {
                 last_text: output.clone(),
                 last_has_tools: false,
             },
+            .TurnCancelled => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.Cancelled,
+                last_text: "",
+                last_has_tools: false,
+            },
         }
     }
 }
@@ -44,8 +50,16 @@ pub fn messages_atom(
 }
 
 /// decode_message_events turns raw "messages" EventRecords into Message values.
-pub fn decode_message_events(records: [tardigrade.EventRecord], from: u64, to: u64) -> Vec<Message> {
+/// Any dangling tool_calls interrupted by TurnCancelled receive a synthetic cancelled tool output
+/// so downstream LLM prompts stay valid for OpenAI and Anthropic.
+pub fn decode_message_events(
+    records: [tardigrade.EventRecord],
+    from: u64,
+    to: u64,
+    cancelled_tool_output: str = DEFAULT_CANCELLED_TOOL_OUTPUT,
+) -> Vec<Message> {
     let out: Vec<Message> = Vec.new<Message>()
+    let pending_ids: Vec<str> = Vec.new<str>()
     let end: u64 = if to < records.len() { to } else { records.len() }
     let start: u64 = if from < end { from } else { end }
     for i in start..end {
@@ -57,15 +71,42 @@ pub fn decode_message_events(records: [tardigrade.EventRecord], from: u64, to: u
         }
         if ev_opt is .Some(ev) {
             match ev {
-                .MessageReceived { text } => out.push(Message.User { text: move text }),
-                .ModelReturned { text, tool_calls } => out.push(Message.Assistant {
-                    text: move text,
-                    tool_calls: move tool_calls,
-                }),
-                .ToolReturned { call_id, output } => out.push(Message.Tool {
-                    call_id: move call_id,
-                    output: move output,
-                }),
+                .MessageReceived { text } => {
+                    pending_ids = Vec.new<str>()
+                    out.push(Message.User { text: move text })
+                },
+                .ModelReturned { text, tool_calls } => {
+                    pending_ids = Vec.new<str>()
+                    for j in 0..tool_calls.len() {
+                        pending_ids.push(tool_calls[j].id.clone())
+                    }
+                    out.push(Message.Assistant {
+                        text: move text,
+                        tool_calls: move tool_calls,
+                    })
+                },
+                .ToolReturned { call_id, output } => {
+                    let rem: Vec<str> = Vec.new<str>()
+                    for j in 0..pending_ids.len() {
+                        if pending_ids[j] != call_id {
+                            rem.push(pending_ids[j].clone())
+                        }
+                    }
+                    pending_ids = move rem
+                    out.push(Message.Tool {
+                        call_id: move call_id,
+                        output: move output,
+                    })
+                },
+                .TurnCancelled => {
+                    for j in 0..pending_ids.len() {
+                        out.push(Message.Tool {
+                            call_id: pending_ids[j].clone(),
+                            output: cancelled_tool_output.clone(),
+                        })
+                    }
+                    pending_ids = Vec.new<str>()
+                },
             }
         }
     }

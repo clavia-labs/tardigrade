@@ -74,19 +74,14 @@ pub fn Actor.drain<A>(
         for outcome in move outcomes {
             match outcome {
                 .SettleOnly { pos } => {
-                    a.settle_only(pos)?
-                    settled_this_round = settled_this_round + 1
+                    if a.settle_only(pos)? {
+                        settled_this_round = settled_this_round + 1
+                    }
                 },
                 .SettleEvent { pos, port, name, payload } => {
-                    let _ = a.graph.apply(port, payload.view_of(), Option.Some(pos.clone()))
-                    let rec: EventRecord = EventRecord {
-                        port: move port,
-                        name: move name,
-                        payload: move payload,
-                        settles: Option.Some(move pos),
+                    if a.settle_raw(pos, move port, move name, move payload)? {
+                        settled_this_round = settled_this_round + 1
                     }
-                    tardigrade.services.EventLog.append(rec)?
-                    settled_this_round = settled_this_round + 1
                 },
                 .Ignore => {},
             }

@@ -136,7 +136,7 @@ priv fn drain_effects(
             if r_opt is .Some(np) {
                 println("  executing effect (seq=${p.pos.seq}, atom=${p.pos.atom}, port=${p.pos.port})")
                 Notify.send(np.total)
-                let _ = try { actor.settle_only(p.pos)? } catch { _ => () }
+                let _ = try { let _ = actor.settle_only(p.pos)? } catch { _ => () }
             }
         }
     }

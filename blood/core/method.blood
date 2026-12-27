@@ -39,3 +39,23 @@ pub fn Actor.observe<Handles, In, Out, Err, M: Method<Handles, In, Out, Err>>(
 {
     Method.result<M>(a.handles, a.graph, input)?
 }
+
+/// CancellableMethod declares how cancelling an in-flight Method call enters the reactive graph.
+pub trait CancellableMethod<Handles, In> {
+    fn on_cancel(handles: Handles, mut g: Graph, input: In) -> Vec<EventRecord>
+}
+
+/// Actor.cancel_call invokes a CancellableMethod's `on_cancel` and persists its EventRecords.
+/// Callers running live effects follow up with `InFlight.reconcile_actor` to abort retracted work.
+pub fn Actor.cancel_call<Handles, In, M: CancellableMethod<Handles, In>>(
+    mut a: Actor<Handles>,
+    input: In,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    let records: Vec<EventRecord> = CancellableMethod.on_cancel<M>(a.handles, mut a.graph, input)
+    for i in 0..records.len() {
+        tardigrade.services.EventLog.append(records[i])?
+    }
+}

@@ -5,7 +5,6 @@ pub struct Graph {
     store: atoms.Store,
     subs: Vec<Subscription>,
     effects: Vec<EffectSlot>,
-    settled: Vec<EffectPosition>,
     log_seq: u64,
 }
 
@@ -15,7 +14,6 @@ pub fn Graph.new() -> Graph {
         store: atoms.Store.new(),
         subs: Vec.new<Subscription>(),
         effects: Vec.new<EffectSlot>(),
-        settled: Vec.new<EffectPosition>(),
         log_seq: 0,
     }
 }

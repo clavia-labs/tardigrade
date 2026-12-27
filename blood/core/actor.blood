@@ -44,25 +44,39 @@ pub fn Actor.send<A, E: Event + bind.Pack>(
     tardigrade.services.EventLog.append(rec)?
 }
 
+/// Actor.is_active reports whether `pos` is currently proposed and unsettled.
+pub fn Actor.is_active<A>(a: Actor<A>, pos: EffectPosition) -> bool {
+    a.graph.is_active(pos)
+}
+
 /// Actor.settle marks `pos` settled, delivers a domain event to `input`, and persists to EventLog.
+/// Returns `false` without writing to EventLog if `pos` is no longer active.
 pub fn Actor.settle<A, E: Event + bind.Pack>(
     mut a: Actor<A>,
     pos: EffectPosition,
     input: Input<E>,
     event: E,
-) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+) -> bool needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    if !a.graph.is_active(pos) {
+        return false
+    }
     let rec: EventRecord = a.graph.settle(pos, input, event)
     tardigrade.services.EventLog.append(rec)?
+    true
 }
 
 /// Actor.settle_raw marks `pos` settled, applies a pre-packed domain payload to `port`, and persists.
+/// Returns `false` without writing to EventLog if `pos` is no longer active.
 pub fn Actor.settle_raw<A>(
     mut a: Actor<A>,
     pos: EffectPosition,
     move port: str,
     move name: str,
     move payload: buf<u8>,
-) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+) -> bool needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    if !a.graph.is_active(pos) {
+        return false
+    }
     let _ = a.graph.apply(port, payload.view_of(), Option.Some(pos.clone()))
     let rec: EventRecord = EventRecord {
         port: move port,
@@ -71,15 +85,21 @@ pub fn Actor.settle_raw<A>(
         settles: Option.Some(pos.clone()),
     }
     tardigrade.services.EventLog.append(rec)?
+    true
 }
 
 /// Actor.settle_only marks a fire-and-forget effect `pos` settled and persists to EventLog.
+/// Returns `false` without writing to EventLog if `pos` is no longer active.
 pub fn Actor.settle_only<A>(
     mut a: Actor<A>,
     pos: EffectPosition,
-) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+) -> bool needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    if !a.graph.is_active(pos) {
+        return false
+    }
     let rec: EventRecord = a.graph.settle_only(pos)
     tardigrade.services.EventLog.append(rec)?
+    true
 }
 
 /// Actor.read unpacks and returns the current value of `atom`.

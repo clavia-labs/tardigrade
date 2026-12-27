@@ -6,6 +6,9 @@ pub const DEFAULT_MAX_MESSAGES: u64 = 12
 /// DEFAULT_KEEP_RECENT is the default number of recent messages retained verbatim after compaction.
 pub const DEFAULT_KEEP_RECENT: u64 = 4
 
+/// DEFAULT_CANCELLED_TOOL_OUTPUT is the synthetic tool output synthesized for dangling tool calls after TurnCancelled.
+pub const DEFAULT_CANCELLED_TOOL_OUTPUT: str = "cancelled"
+
 /// CompactConfig controls when and how conversation history is summarized.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct CompactConfig {
@@ -28,13 +31,20 @@ pub struct ToolCall {
     pub arg: str,
 }
 
-/// MessageRole identifies the role of the latest message in the log.
+/// MessageRole identifies the role of the latest event in the messages log.
 @derive(Copy, Eq, Show, bind.Pack)
 pub enum MessageRole {
     Empty,
     User,
     Assistant,
     Tool,
+    Cancelled,
+}
+
+/// TurnError reports why a MessageMethod call terminated without a final assistant reply.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum TurnError {
+    Cancelled,
 }
 
 /// MessagesIndex is a constant-size durable summary of the "messages" event stream.
@@ -62,6 +72,7 @@ pub enum AgentEvent {
     MessageReceived { text: str },
     ModelReturned { text: str, tool_calls: Vec<ToolCall> },
     ToolReturned { call_id: str, output: str },
+    TurnCancelled,
 }
 
 impl tardigrade.Event for AgentEvent {
@@ -70,6 +81,7 @@ impl tardigrade.Event for AgentEvent {
             .MessageReceived { .. } => "MessageReceived",
             .ModelReturned { .. } => "ModelReturned",
             .ToolReturned { .. } => "ToolReturned",
+            .TurnCancelled => "TurnCancelled",
         }
     }
 }

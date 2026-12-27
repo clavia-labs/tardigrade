@@ -1,37 +1,32 @@
 namespace tardigrade
 
-/// CheckpointEffect is a single stamped effect stored inside a Checkpoint.
+/// CheckpointEffect is a single active effect stored inside a Checkpoint.
 @derive(bind.Pack)
 pub struct CheckpointEffect {
     pub pos: EffectPosition,
     pub tag: str,
     pub payload: buf<u8>,
+    pub settled: bool,
 }
 
-/// CheckpointSlot stores the active stamped effects for one effect atom at a checkpoint.
+/// CheckpointSlot stores the active effects for one effect atom at a checkpoint.
 @derive(bind.Pack)
 pub struct CheckpointSlot {
     pub atom: str,
     pub active: Vec<CheckpointEffect>,
 }
 
-/// Checkpoint is a serializable snapshot of Graph state at a specific event-log `seq`.
+/// Checkpoint is a serializable O(active effects) snapshot of Graph state at a specific `seq`.
 @derive(bind.Pack)
 pub struct Checkpoint {
     pub seq: u64,
     pub values: Vec<buf<u8>>,
-    pub settled: Vec<EffectPosition>,
     pub effects: Vec<CheckpointSlot>,
 }
 
-/// Graph.checkpoint captures a canonical snapshot of all nodes, effects, and settled positions.
+/// Graph.checkpoint captures a canonical snapshot of all nodes and active effects.
 pub fn Graph.checkpoint(g: Graph) -> Checkpoint {
     let values: Vec<buf<u8>> = g.store.snapshot()
-
-    let settled: Vec<EffectPosition> = Vec.new<EffectPosition>()
-    for i in 0..g.settled.len() {
-        settled.push(g.settled[i].clone())
-    }
 
     let effects: Vec<CheckpointSlot> = Vec.new<CheckpointSlot>()
     for i in 0..g.effects.len() {
@@ -41,6 +36,7 @@ pub fn Graph.checkpoint(g: Graph) -> Checkpoint {
                 pos: g.effects[i].active[j].pos.clone(),
                 tag: g.effects[i].active[j].tag.clone(),
                 payload: g.effects[i].active[j].payload.clone(),
+                settled: g.effects[i].active[j].settled,
             })
         }
         effects.push(CheckpointSlot {
@@ -52,7 +48,6 @@ pub fn Graph.checkpoint(g: Graph) -> Checkpoint {
     Checkpoint {
         seq: g.log_seq,
         values: move values,
-        settled: move settled,
         effects: move effects,
     }
 }
@@ -76,19 +71,14 @@ pub fn Graph.restore(mut g: Graph, cp: Checkpoint) -> bool {
         return false
     }
 
-    let settled: Vec<EffectPosition> = Vec.new<EffectPosition>()
-    for i in 0..cp.settled.len() {
-        settled.push(cp.settled[i].clone())
-    }
-    g.settled = move settled
-
     for i in 0..g.effects.len() {
-        let active: Vec<StampedEffect> = Vec.new<StampedEffect>()
+        let active: Vec<ActiveEffect> = Vec.new<ActiveEffect>()
         for j in 0..cp.effects[i].active.len() {
-            active.push(StampedEffect {
+            active.push(ActiveEffect {
                 pos: cp.effects[i].active[j].pos.clone(),
                 tag: cp.effects[i].active[j].tag.clone(),
                 payload: cp.effects[i].active[j].payload.clone(),
+                settled: cp.effects[i].active[j].settled,
             })
         }
         g.effects[i].active = move active

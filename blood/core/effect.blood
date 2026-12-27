@@ -60,17 +60,18 @@ pub struct PendingEffect {
     pub payload: buf<u8>,
 }
 
-priv struct StampedEffect {
+priv struct ActiveEffect {
     pos: EffectPosition,
     tag: str,
     payload: buf<u8>,
+    settled: bool,
 }
 
 priv struct EffectSlot {
     node_id: u32,
     atom: str,
     eval: fn(mut atoms.Store, mut EffectSlot, u64) -> bool,
-    active: Vec<StampedEffect>,
+    active: Vec<ActiveEffect>,
 }
 
 priv fn find_effect_slot(effects: [EffectSlot], node_id: u32) -> Option<u64> {
@@ -95,46 +96,61 @@ priv fn eval_effect_slot(
     false
 }
 
-priv fn is_settled(g: Graph, pos: EffectPosition) -> bool {
-    for i in 0..g.settled.len() {
-        if g.settled[i] == pos {
-            return true
+/// Graph.is_active reports whether `pos` is currently in an active slot and unsettled.
+pub fn Graph.is_active(g: Graph, pos: EffectPosition) -> bool {
+    for i in 0..g.effects.len() {
+        for j in 0..g.effects[i].active.len() {
+            if g.effects[i].active[j].pos == pos {
+                return !g.effects[i].active[j].settled
+            }
         }
     }
     false
 }
 
-priv fn mark_settled(mut g: Graph, pos: EffectPosition) {
-    if !is_settled(g, pos) {
-        g.settled.push(pos.clone())
+priv fn mark_settled(mut g: Graph, pos: EffectPosition) -> bool {
+    for i in 0..g.effects.len() {
+        for j in 0..g.effects[i].active.len() {
+            if g.effects[i].active[j].pos == pos {
+                if g.effects[i].active[j].settled {
+                    return false
+                }
+                g.effects[i].active[j].settled = true
+                return true
+            }
+        }
     }
+    false
 }
 
-priv fn stamp_effects(
-    prev: [StampedEffect],
+priv fn reconcile_active(
+    prev: [ActiveEffect],
     move next: Vec<EffectSpec>,
     atom: str,
     log_seq: u64,
-) -> Vec<StampedEffect> {
-    let out: Vec<StampedEffect> = Vec.new<StampedEffect>()
+) -> Vec<ActiveEffect> {
+    let out: Vec<ActiveEffect> = Vec.new<ActiveEffect>()
     for spec in move next {
         let kept_seq: Option<u64> = Option.None
+        let kept_settled: bool = false
         for i in 0..prev.len() {
             if prev[i].pos.port == spec.port
                 && prev[i].tag == spec.tag
                 && atoms.bytes_eq(prev[i].payload.view_of(), spec.payload.view_of())
             {
                 kept_seq = Option.Some(prev[i].pos.seq)
+                kept_settled = prev[i].settled
             }
         }
         let seq: u64 = match kept_seq {
             .Some(s) => s,
             .None => log_seq,
         }
-        out.push(StampedEffect {
+        out.push(ActiveEffect {
             pos: EffectPosition { seq, atom: atom.clone(), port: move spec.port },
             tag: move spec.tag,
             payload: move spec.payload,
+            settled: kept_settled,
         })
     }
     out
@@ -157,13 +173,13 @@ priv fn eval_effect<I: atoms.Inputs<In>, In, View: bind.Pack, E: Effect<In, View
     let out: EffectOut<View> = Effect.compute<E>(input)
     let EffectOut { view, effects } = move out
 
-    let stamped: Vec<StampedEffect> = stamp_effects(
+    let next_active: Vec<ActiveEffect> = reconcile_active(
         slot.active.view_of(),
         move effects,
         slot.atom,
         log_seq,
     )
-    slot.active = move stamped
+    slot.active = move next_active
 
     let packed: buf<u8> = atoms.pack(view)
     st.set_raw(slot.node_id, move packed)
@@ -196,7 +212,7 @@ pub fn Graph.effect<I: atoms.Inputs<In>, In, View: bind.Pack, E: Effect<In, View
         eval: { (mut st: atoms.Store, mut sl: EffectSlot, seq: u64) -> bool =>
             eval_effect<I, In, View, E>(mut st, mut sl, seq)
         },
-        active: Vec.new<StampedEffect>(),
+        active: Vec.new<ActiveEffect>(),
     })
     let _ = eval_effect<I, In, View, E>(mut g.store, mut g.effects[slot_idx], g.log_seq)
     atoms.Atom { id: node_id }
@@ -244,7 +260,7 @@ pub fn Graph.pending_effects(g: Graph) -> Vec<PendingEffect> {
     for i in 0..g.effects.len() {
         let active_len: u64 = g.effects[i].active.len()
         for j in 0..active_len {
-            if !is_settled(g, g.effects[i].active[j].pos) {
+            if !g.effects[i].active[j].settled {
                 out.push(PendingEffect {
                     pos: g.effects[i].active[j].pos.clone(),
                     tag: g.effects[i].active[j].tag.clone(),

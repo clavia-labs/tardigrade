@@ -85,7 +85,9 @@ pub fn Graph.apply(
 ) -> bool {
     g.log_seq = g.log_seq + 1
     if settles is .Some(pos) {
-        mark_settled(mut g, pos)
+        if !mark_settled(mut g, pos) {
+            return false
+        }
     }
     if port == "" {
         return false
