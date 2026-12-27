@@ -1,0 +1,331 @@
+namespace tardigrade.providers
+
+/// DEFAULT_OPENAI_BASE_URL is the default OpenAI-compatible API base URL.
+pub const DEFAULT_OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+
+/// DEFAULT_ANTHROPIC_BASE_URL is the default Anthropic Messages API base URL.
+pub const DEFAULT_ANTHROPIC_BASE_URL: str = "https://api.anthropic.com"
+
+/// DEFAULT_ANTHROPIC_VERSION is the default anthropic-version request header.
+pub const DEFAULT_ANTHROPIC_VERSION: str = "2023-06-01"
+
+/// DEFAULT_MAX_TOKENS is the default output token limit for providers that require it.
+pub const DEFAULT_MAX_TOKENS: u64 = 4096
+
+/// DEFAULT_SUMMARIZE_SYSTEM is the default system prompt used by Model.summarize.
+pub const DEFAULT_SUMMARIZE_SYSTEM: str = "Summarize the conversation concisely, preserving facts, decisions, and tool outputs."
+
+/// DEFAULT_TOOL_PARAMETERS_JSON is the default JSON Schema for a tool with no explicit parameters.
+pub const DEFAULT_TOOL_PARAMETERS_JSON: str = "{\"type\":\"object\",\"properties\":{}}"
+
+/// ToolDef describes one callable tool exposed to a language model.
+@derive(Eq, Show)
+pub struct ToolDef {
+    pub name: str,
+    pub description: str = "",
+    pub parameters_json: str = DEFAULT_TOOL_PARAMETERS_JSON,
+}
+
+/// join_url joins base and path while avoiding a double slash when base ends with '/'.
+pub fn join_url(base: str, path: str) -> str {
+    let end: u64 = base.len()
+    while end > 0 && base.byte(end - 1) == 47u8 {
+        end = end - 1
+    }
+    let clean: str = if end == base.len() { base.clone() } else { base[0..end].clone() }
+    "${clean}${path}"
+}
+
+/// trim_end_ws removes trailing ASCII whitespace (space, tab, CR, LF) from s.
+pub fn trim_end_ws(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 {
+        let b: u8 = s.byte(end - 1)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+/// parse_retry_after parses an integer retry-after header value in seconds.
+pub fn parse_retry_after(headers: http.ClientHeaders) -> Option<u64> {
+    match headers.get("retry-after") {
+        .Some(raw) => try {
+            Option.Some(std.num.parse_u64(raw)?)
+        } catch {
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// contains_substr reports whether needle occurs inside haystack.
+pub fn contains_substr(haystack: str, needle: str) -> bool {
+    try {
+        let _ = haystack.find(needle)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// first_header returns the first present header value from primary or fallback.
+pub fn first_header(headers: http.ClientHeaders, primary: str, fallback: str) -> Option<str> {
+    match headers.get(primary) {
+        .Some(v) => Option.Some(v.clone()),
+        .None => match headers.get(fallback) {
+            .Some(v) => Option.Some(v.clone()),
+            .None => Option.None,
+        },
+    }
+}
+
+/// parse_json_object parses raw JSON text into a std.json.Value object, falling back to an empty object.
+pub fn parse_json_object(raw: str) -> std.json.Value {
+    let decoded: Option<std.json.Value> = try {
+        Option.Some(std.json.decode<std.json.Value>(raw)?)
+    } catch {
+        _ => Option.None,
+    }
+    match move decoded {
+        .Some(v) => match v {
+            .Object { .. } => move v,
+            _ => {
+                let o = std.json.object()
+                o.finish()
+            },
+        },
+        .None => {
+            let o = std.json.object()
+            o.finish()
+        },
+    }
+}
+
+/// parse_tool_input parses a ToolCall.arg into a JSON object for Anthropic tool_use.input.
+/// Non-object strings are wrapped as {"input": arg} because Anthropic requires a JSON object.
+pub fn parse_tool_input(arg: str) -> std.json.Value {
+    let decoded: Option<std.json.Value> = try {
+        Option.Some(std.json.decode<std.json.Value>(arg)?)
+    } catch {
+        _ => Option.None,
+    }
+    match move decoded {
+        .Some(v) => match v {
+            .Object { .. } => move v,
+            _ => {
+                let o = std.json.object()
+                o.push("input", v)
+                o.finish()
+            },
+        },
+        .None => {
+            let o = std.json.object()
+            o.push("input", std.json.Value.Str(arg.clone()))
+            o.finish()
+        },
+    }
+}
+
+/// ensure_json_arguments returns arg when it is valid JSON, or encodes it as {"input": arg}.
+pub fn ensure_json_arguments(arg: str) -> str {
+    if arg == "" {
+        return "{}"
+    }
+    let valid: bool = try {
+        let _v = std.json.decode<std.json.Value>(arg)?
+        true
+    } catch {
+        _ => false,
+    }
+    if valid {
+        arg.clone()
+    } else {
+        let o = std.json.object()
+        o.push("input", std.json.Value.Str(arg.clone()))
+        std.json.encode<std.json.Value>(o.finish())
+    }
+}
+
+/// build_summarize_messages builds a prompt for Model.summarize from prior summary and history.
+pub fn build_summarize_messages(
+    system_prompt: str,
+    prior_summary: str,
+    messages: Vec<tardigrade.agent.Message>,
+) -> Vec<tardigrade.agent.Message> {
+    let transcript: str = ""
+    if prior_summary != "" {
+        transcript.push("Prior summary:\n")
+        transcript.push(prior_summary)
+        transcript.push("\n\nNew messages:\n")
+    }
+    for i in 0..messages.len() {
+        match messages[i] {
+            .System { text } => {
+                transcript.push("system: ")
+                transcript.push(text)
+                transcript.push("\n")
+            },
+            .User { text } => {
+                transcript.push("user: ")
+                transcript.push(text)
+                transcript.push("\n")
+            },
+            .Assistant { text, tool_calls } => {
+                transcript.push("assistant: ")
+                transcript.push(text)
+                if tool_calls.len() > 0 {
+                    transcript.push(" [tool_calls=")
+                    transcript.push("${tool_calls.len()}")
+                    transcript.push("]")
+                }
+                transcript.push("\n")
+            },
+            .Tool { call_id, output } => {
+                transcript.push("tool(")
+                transcript.push(call_id)
+                transcript.push("): ")
+                transcript.push(output)
+                transcript.push("\n")
+            },
+        }
+    }
+    [
+        tardigrade.agent.Message.System { text: system_prompt.clone() },
+        tardigrade.agent.Message.User { text: move transcript },
+    ]
+}
+
+/// map_transport_error converts an http.ClientError into a tardigrade.agent.ModelError.
+pub fn map_transport_error(provider: str, err: http.ClientError) -> tardigrade.agent.ModelError {
+    match err {
+        .Request { kind, .. } => {
+            let is_timeout: bool = kind is .Timeout { .. }
+            tardigrade.agent.ModelError {
+                provider: provider.clone(),
+                status: 0,
+                request_id: Option.None,
+                error_type: Option.None,
+                message: "$kind",
+                kind: if is_timeout {
+                    tardigrade.agent.ModelErrorKind.Timeout
+                } else {
+                    tardigrade.agent.ModelErrorKind.Transport
+                },
+            }
+        },
+        .Response { status, headers, kind, .. } => tardigrade.agent.ModelError {
+            provider: provider.clone(),
+            status,
+            request_id: first_header(headers, "x-request-id", "request-id"),
+            error_type: Option.None,
+            message: "$kind",
+            kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+        },
+    }
+}
+
+/// classify_status maps an HTTP error status code and optional provider error metadata to ModelErrorKind.
+pub fn classify_status(
+    status: u16,
+    error_type: Option<str>,
+    error_code: Option<str>,
+    retry_after_secs: Option<u64>,
+) -> tardigrade.agent.ModelErrorKind {
+    if status == 401u16 || status == 403u16 {
+        return tardigrade.agent.ModelErrorKind.Auth
+    }
+    if status == 400u16 || status == 404u16 || status == 409u16 || status == 422u16 {
+        return tardigrade.agent.ModelErrorKind.InvalidRequest
+    }
+    if status == 429u16 {
+        let is_quota: bool = match error_code {
+            .Some(c) => c == "insufficient_quota",
+            .None => false,
+        } || match error_type {
+            .Some(t) => t == "insufficient_quota" || contains_substr(t, "quota") || contains_substr(t, "exhausted"),
+            .None => false,
+        }
+        if is_quota {
+            return tardigrade.agent.ModelErrorKind.QuotaExhausted
+        }
+        return tardigrade.agent.ModelErrorKind.RateLimit { retry_after_secs }
+    }
+    if status == 529u16 {
+        return tardigrade.agent.ModelErrorKind.Overloaded
+    }
+    if status >= 500u16 {
+        return tardigrade.agent.ModelErrorKind.Server
+    }
+    tardigrade.agent.ModelErrorKind.InvalidRequest
+}
+
+/// DEFAULT_MAX_ERROR_BODY_BYTES caps how many bytes are buffered from a non-2xx streaming response.
+pub const DEFAULT_MAX_ERROR_BODY_BYTES: u64 = 65_536
+
+/// read_body_bounded drains an open BodyHandle up to max_bytes into a Vec<u8>.
+pub fn read_body_bounded(
+    provider: str,
+    mut handle: http.BodyHandle,
+    max_bytes: u64,
+) -> Vec<u8>
+    needs { http.Client }
+    fails { tardigrade.agent.ModelError }
+{
+    let out: Vec<u8> = Vec.new<u8>()
+    loop {
+        if out.len() >= max_bytes {
+            break
+        }
+        let rem: u64 = max_bytes - out.len()
+        let ask: u64 = if rem < http.CLIENT_READ_CHUNK_BYTES { rem } else { http.CLIENT_READ_CHUNK_BYTES }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, ask)?
+        } catch {
+            err => fail map_transport_error(provider, err),
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        out.push_bytes(data.view_of())
+        if done {
+            break
+        }
+    }
+    out
+}
+
+/// open_post_stream opens a streaming POST request with JSON body and options.
+pub fn open_post_stream(
+    provider: str,
+    url: str,
+    move payload: str,
+    options: http.RequestOptions,
+) -> http.OpenedResponse
+    needs { http.Client }
+    fails { tardigrade.agent.ModelError }
+{
+    let req0 = http.ClientRequest {
+        method: http.Method.Post,
+        url: url.clone(),
+        body: http.ClientBody.Json { data: move payload },
+    }
+    let req: http.ClientRequest = try {
+        req0.with_options(options)?
+    } catch {
+        err => fail tardigrade.agent.ModelError {
+            provider: provider.clone(),
+            status: 0,
+            request_id: Option.None,
+            error_type: Option.None,
+            message: "invalid header: $err",
+            kind: tardigrade.agent.ModelErrorKind.InvalidRequest,
+        },
+    }
+    try {
+        http.Client.open(req)?
+    } catch {
+        err => fail map_transport_error(provider, err),
+    }
+}

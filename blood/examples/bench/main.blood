@@ -1,0 +1,185 @@
+namespace bench
+
+// Matches clavia-labs/durable-bench/src/plan.ts:
+// - Historical turns cycle [1, 1, 0] tool calls
+// - Measured turns run 8 tool calls each (10 measured turns: 1 cold + 9 warm)
+// - Tool payload is 256B normally, 8192B when n % 97 == 0
+
+priv fn repeat_x(len: u64) -> str {
+    let s: str = ""
+    for _i in 0..len {
+        s.push("x")
+    }
+    s
+}
+
+priv fn make_payload(n: u64) -> str {
+    let head: str = "record $n: "
+    let target: u64 = if n % 97 == 0 { 8192 } else { 256 }
+    if head.len() >= target {
+        return head
+    }
+    let out: str = head.clone()
+    out.push(repeat_x(target - head.len()))
+    out
+}
+
+priv fn parse_planned_tools(text: str) -> u64 {
+    // Format: "tools=N"
+    if text == "tools=8" { return 8 }
+    if text == "tools=1" { return 1 }
+    0
+}
+
+pub layer BenchModel: tardigrade.agent.Model {
+    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        let n: u64 = messages.len()
+        let last_user: u64 = 0
+        let planned: u64 = 0
+        let total_tools: u64 = 0
+        for i in 0..n {
+            match messages[i] {
+                .User { text } => {
+                    last_user = i
+                    planned = parse_planned_tools(text)
+                },
+                .Tool { .. } => {
+                    total_tools = total_tools + 1
+                },
+                _ => {},
+            }
+        }
+        let done_this_turn: u64 = 0
+        for i in (last_user + 1)..n {
+            if messages[i] is .Tool { .. } {
+                done_this_turn = done_this_turn + 1
+            }
+        }
+        if done_this_turn < planned {
+            let next_id: u64 = total_tools + 1
+            let calls: Vec<tardigrade.agent.ToolCall> = [
+                tardigrade.agent.ToolCall {
+                    id: "call-$next_id",
+                    name: "lookup",
+                    arg: "$next_id",
+                },
+            ]
+            tardigrade.agent.ModelReply { text: "", tool_calls: move calls }
+        } else {
+            tardigrade.agent.ModelReply {
+                text: "done after $done_this_turn lookups",
+                tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
+            }
+        }
+    }
+
+    fn summarize(_prior: str, _msgs: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        ""
+    }
+}
+
+pub layer BenchTools: tardigrade.agent.Tools {
+    fn run(call: tardigrade.agent.ToolCall) -> str {
+        let n: u64 = std.num.parse_u64(call.arg) ?? 0
+        make_payload(n)
+    }
+}
+
+pub fn build_bench_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentHandles {
+    tardigrade.agent.build_agent(mut g, tardigrade.agent.AgentConfig {
+        system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
+        compaction: tardigrade.agent.CompactConfig {
+            max_messages: 1_000_000,
+            keep_recent: 4,
+        },
+    })
+}
+
+pub fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? } catch { _ => () }
+}
+
+pub fn run_turn(
+    mut a: tardigrade.Actor<tardigrade.agent.AgentHandles>,
+    prompt: str,
+) -> () needs { std.tasks.Tasks, tardigrade.services.EventLog, tardigrade.agent.Model, tardigrade.agent.Tools } {
+    let _ = try {
+        tardigrade.agent.message(mut a, prompt, 32)?
+    } catch {
+        _ => tardigrade.agent.MessageReply {
+            text: "",
+            report: tardigrade.DrainReport { rounds: 0, settled: 0, remaining: 0 },
+        },
+    }
+}
+
+priv fn run_size(turns: u64, db_path: str) -> () needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools } fails { tardigrade.services.EventLogError } {
+    provide {
+        tardigrade.sqlite.SqliteEventLog(db_path),
+    } {
+        // Phase 1: seed N historical turns + checkpoint
+        let seed_t0 = std.perf.now_ns()
+        let seed_actor_res = try { tardigrade.Actor.open(build_bench_agent)? }
+        let .Ok(seed_a) = move seed_actor_res else {
+            println("seed open failed")
+            return
+        }
+        for i in 0..turns {
+            let tools_for_turn: u64 = if i % 3 == 2 { 0 } else { 1 }
+            let prompt: str = if tools_for_turn == 1 { "tools=1" } else { "tools=0" }
+            run_turn(mut seed_a, prompt)
+        }
+        let _ = try { seed_a.checkpoint()? } catch { _ => () }
+        let seed_ms = (std.perf.now_ns() - seed_t0) / 1_000_000
+
+        // Phase 2: cold open + 1st measured 8-tool turn
+        let allocs_before = std.perf.heap_allocs()
+        let bytes_before = std.perf.heap_bytes()
+        let cold_t0 = std.perf.now_ns()
+
+        let cold_res = try { tardigrade.Actor.open(build_bench_agent)? }
+        let .Ok(a) = move cold_res else {
+            println("cold open failed")
+            return
+        }
+        run_turn(mut a, "tools=8")
+        let cold_ms = (std.perf.now_ns() - cold_t0) / 1_000_000
+        let cold_allocs = std.perf.heap_allocs() - allocs_before
+        let cold_bytes_kb = (std.perf.heap_bytes() - bytes_before) / 1024
+
+        // Phase 3: 9 warm 8-tool turns (take median)
+        let warm_times: Vec<u64> = Vec.new<u64>()
+        let w_allocs_before = std.perf.heap_allocs()
+        let w_bytes_before = std.perf.heap_bytes()
+        for _k in 0..9 {
+            let wt0 = std.perf.now_ns()
+            run_turn(mut a, "tools=8")
+            warm_times.push((std.perf.now_ns() - wt0) / 1_000_000)
+        }
+        let warm_allocs_per_turn = (std.perf.heap_allocs() - w_allocs_before) / 9
+        let warm_bytes_kb_per_turn = (std.perf.heap_bytes() - w_bytes_before) / (9 * 1024)
+
+        // Simple sort of 9 warm timings for median (index 4)
+        for i in 0..warm_times.len() {
+            for j in (i + 1)..warm_times.len() {
+                if warm_times[j] < warm_times[i] {
+                    let tmp = warm_times[i]
+                    warm_times[i] = warm_times[j]
+                    warm_times[j] = tmp
+                }
+            }
+        }
+        let warm_med_ms = warm_times[4]
+        let total_msgs = try { a.read(a.handles.messages)?.count } catch { _ => 0 }
+
+        println("turns=$turns | seed=${seed_ms}ms | cold=${cold_ms}ms (${cold_allocs} allocs, ${cold_bytes_kb}KB) | warm_med=${warm_med_ms}ms (${warm_allocs_per_turn} allocs/turn, ${warm_bytes_kb_per_turn}KB/turn) | msgs=$total_msgs seq=${a.log_seq()}")
+    }
+}
+
+pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs } fails { tardigrade.services.EventLogError } {
+    provide { std.tasks.PoolTasks, BenchModel, BenchTools } {
+        run_size(50, "/tmp/tardigrade_bench_50.db")?
+        run_size(250, "/tmp/tardigrade_bench_250.db")?
+        run_size(1000, "/tmp/tardigrade_bench_1000.db")?
+    }
+}

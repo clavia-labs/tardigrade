@@ -1,0 +1,179 @@
+namespace tardigrade.wasm
+
+// Minimal wire-encoded step API for Cloudflare Durable Objects (workerd):
+// - Zero historical message copying across JS <-> Wasm.
+// - Wasm owns the O(1) reactive Graph (MessagesIndex, PendingTools, Compact, Infer, Tools).
+// - JS host owns the warm full Message[] history, DO SQLite, and Model/Tool IO.
+
+priv fn build_wasm_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentHandles {
+    tardigrade.agent.build_agent(mut g, tardigrade.agent.AgentConfig {
+        system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
+        compaction: tardigrade.agent.CompactConfig {
+            max_messages: 1_000_000,
+            keep_recent: 4,
+        },
+    })
+}
+
+priv fn push_u32_le(mut out: buf<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn push_u64_le(mut out: buf<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xffff_ffff).to_u32())
+    push_u32_le(mut out, ((v >> 32) & 0xffff_ffff).to_u32())
+}
+
+priv fn push_bytes_lp(mut out: buf<u8>, bytes: [u8]) {
+    push_u32_le(mut out, bytes.len().to_u32())
+    for i in 0..bytes.len() { out.push(bytes[i]) }
+}
+
+priv fn push_str_lp(mut out: buf<u8>, s: str) {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    push_bytes_lp(mut out, b.view_of())
+}
+
+priv fn copy_out(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    needed = src.len()
+    if out.len() < src.len() { return -1 }
+    for i in 0..src.len() { out[i] = src[i] }
+    0
+}
+
+@derive(std.Json)
+pub struct StepInput {
+    pub kind: str,              // "user" | "model" | "tool"
+    pub text: str = "",
+    pub call_id: str = "",
+    pub tool_name: str = "",
+    pub tool_arg: str = "",
+    pub has_tool: bool = false,
+    @std.Json(default: true) pub tool_calls: Vec<tardigrade.agent.ToolCall>,
+    pub settle_seq: u64 = 0,
+    pub settle_atom: str = "",
+    pub settle_port: str = "",
+    pub has_settle: bool = false,
+}
+
+priv fn restore_graph(cp_in: [u8]) -> (tardigrade.Graph, tardigrade.agent.AgentHandles) {
+    let g: tardigrade.Graph = tardigrade.Graph.new()
+    let handles: tardigrade.agent.AgentHandles = build_wasm_agent(mut g)
+    if cp_in.len() > 0 {
+        let cp_opt: Option<tardigrade.Checkpoint> = try {
+            let r: bind.Reader = bind.reader(cp_in)?
+            Option.Some(bind.Pack.unpack(cp_in, mut r)?)
+        } catch {
+            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+        }
+        if cp_opt is .Some(cp) {
+            let _ = g.restore(cp)
+        }
+    }
+    (move g, handles)
+}
+
+/// tdg_step applies one small JSON StepInput (User / ModelReturned / ToolReturned) to the O(1)
+/// reactive Graph, returning:
+///   [cp_bytes][event_record][pending_effects]
+/// so the JS Durable Object host persists the EventRecord and runs Model/Tool IO directly.
+@export("tdg_step")
+pub fn tdg_step(
+    cp_in: [u8],
+    step_json: [u8],
+    mut out: [u8],
+    mut needed: u64,
+) -> i32 {
+    let (g, handles) = restore_graph(cp_in)
+
+    let json_str: str = std.text.from_utf8(step_json.to_vec()) ?? "{}"
+    let step_opt: Option<StepInput> = try {
+        Option.Some(std.json.decode<StepInput>(json_str)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(step) = step_opt else { return -2 }
+
+    let ev: tardigrade.agent.AgentEvent = if step.kind == "user" {
+        tardigrade.agent.AgentEvent.MessageReceived { text: step.text.clone() }
+    } else if step.kind == "model" {
+        let calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
+        for i in 0..step.tool_calls.len() {
+            calls.push(step.tool_calls[i].clone())
+        }
+        if calls.len() == 0 && step.has_tool {
+            calls.push(tardigrade.agent.ToolCall {
+                id: step.call_id.clone(),
+                name: step.tool_name.clone(),
+                arg: step.tool_arg.clone(),
+            })
+        }
+        tardigrade.agent.AgentEvent.ModelReturned {
+            text: step.text.clone(),
+            tool_calls: move calls,
+        }
+    } else {
+        tardigrade.agent.AgentEvent.ToolReturned {
+            call_id: step.call_id.clone(),
+            output: step.text.clone(),
+        }
+    }
+
+    let rec: tardigrade.EventRecord = if step.has_settle {
+        let pos = tardigrade.EffectPosition {
+            seq: step.settle_seq,
+            atom: step.settle_atom.clone(),
+            port: step.settle_port.clone(),
+        }
+        g.settle(pos, handles.messages_in, ev)
+    } else {
+        g.send(handles.messages_in, ev)
+    }
+
+    let cp_out: tardigrade.Checkpoint = g.checkpoint()
+    let cp_bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(cp_out, mut cp_bytes)
+
+    let pending: Vec<tardigrade.PendingEffect> = g.pending_effects()
+
+    let wire: buf<u8> = std.buf.new<u8>()
+    // 1. updated checkpoint bytes
+    push_bytes_lp(mut wire, cp_bytes.view_of())
+    // 2. emitted EventRecord
+    push_str_lp(mut wire, rec.port)
+    push_str_lp(mut wire, rec.name)
+    push_bytes_lp(mut wire, rec.payload.view_of())
+    match rec.settles {
+        .Some(pos) => {
+            wire.push(1u8)
+            push_u64_le(mut wire, pos.seq)
+            push_str_lp(mut wire, pos.atom)
+            push_str_lp(mut wire, pos.port)
+        },
+        .None => wire.push(0u8),
+    }
+    // 3. pending effects (each with EffectPosition + tag)
+    push_u32_le(mut wire, pending.len().to_u32())
+    for i in 0..pending.len() {
+        push_u64_le(mut wire, pending[i].pos.seq)
+        push_str_lp(mut wire, pending[i].pos.atom)
+        push_str_lp(mut wire, pending[i].pos.port)
+        push_str_lp(mut wire, pending[i].tag)
+    }
+
+    copy_out(wire.view_of(), mut out, mut needed)
+}
+
+@export("tdg_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x5444_4731 {
+        let empty: [u8; 1] = [0u8]
+        let out: [u8; 1] = [0u8]
+        let needed: u64 = 0
+        let _ = tdg_step(empty, empty, mut out, mut needed)
+    }
+    0x5444_4731
+}

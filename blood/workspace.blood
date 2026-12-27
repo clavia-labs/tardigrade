@@ -1,0 +1,9 @@
+Workspace {
+    members: ["atoms", "core", "sqlite", "agent", "providers", "wasm", "examples/counter", "examples/agent", "examples/bench"]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

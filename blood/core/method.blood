@@ -1,0 +1,41 @@
+namespace tardigrade
+
+/// MethodStatus is the external state-machine status of an actor method call.
+@derive(Eq, bind.Pack)
+pub enum MethodStatus<Out, Err> {
+    Pending,
+    Completed { output: Out },
+    Failed { error: Err },
+}
+
+/// Method defines one pure external interaction on an Actor: how a call enters the
+/// reactive graph (`on_receive`) and how its status is derived from atom state (`result`).
+pub trait Method<Handles, In, Out, Err> {
+    fn on_receive(handles: Handles, mut g: Graph, input: In) -> Vec<EventRecord>
+    fn result(handles: Handles, g: Graph, input: In) -> MethodStatus<Out, Err> fails { atoms.ReadError }
+}
+
+/// Actor.call invokes a Method (`on_receive` -> persist to EventLog -> `result`) on the actor.
+pub fn Actor.call<Handles, In, Out, Err, M: Method<Handles, In, Out, Err>>(
+    mut a: Actor<Handles>,
+    input: In,
+) -> MethodStatus<Out, Err>
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError, atoms.ReadError }
+{
+    let records: Vec<EventRecord> = Method.on_receive<M>(a.handles, mut a.graph, input)
+    for i in 0..records.len() {
+        tardigrade.services.EventLog.append(records[i])?
+    }
+    Method.result<M>(a.handles, a.graph, input)?
+}
+
+/// Actor.observe evaluates a Method's `result` without emitting new events.
+pub fn Actor.observe<Handles, In, Out, Err, M: Method<Handles, In, Out, Err>>(
+    a: Actor<Handles>,
+    input: In,
+) -> MethodStatus<Out, Err>
+    fails { atoms.ReadError }
+{
+    Method.result<M>(a.handles, a.graph, input)?
+}

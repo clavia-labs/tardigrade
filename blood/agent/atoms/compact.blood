@@ -1,0 +1,97 @@
+namespace tardigrade.agent
+
+/// CompactRequest carries only the lightweight range `[from, up_to)` and prior summary.
+@derive(bind.Pack)
+pub struct CompactRequest {
+    pub from: u64,
+    pub up_to: u64,
+    pub prior_summary: str,
+}
+
+impl tardigrade.EffectKind for CompactRequest {
+    fn tag() -> str { "compact" }
+}
+
+/// CompactionReducer advances the durable CompactionState watermark and summary.
+pub struct CompactionReducer {}
+
+impl tardigrade.Durable<CompactionState, CompactionEvent> for CompactionReducer {
+    fn reduce(state: CompactionState, ev: CompactionEvent) -> CompactionState {
+        match ev {
+            .Compacted { up_to, summary } => {
+                if up_to > state.compacted_up_to {
+                    CompactionState { compacted_up_to: up_to, summary: summary.clone() }
+                } else {
+                    state.clone()
+                }
+            },
+        }
+    }
+}
+
+/// CompactEffect proposes a summarize effect in O(1) when uncompacted messages exceed `cfg.max_messages`.
+pub struct CompactEffect {}
+
+impl tardigrade.Effect<(MessagesIndex, (CompactionState, (Vec<ToolCall>, CompactConfig))), bool> for CompactEffect {
+    fn compute(
+        input: (MessagesIndex, (CompactionState, (Vec<ToolCall>, CompactConfig))),
+    ) -> tardigrade.EffectOut<bool> {
+        let idx: MessagesIndex = input.0.clone()
+        let comp: CompactionState = input.1.0.clone()
+        let pending_tools: Vec<ToolCall> = input.1.1.0.clone()
+        let cfg: CompactConfig = input.1.1.1
+
+        if pending_tools.len() > 0 {
+            return tardigrade.EffectOut.view(false)
+        }
+        if idx.count <= comp.compacted_up_to {
+            return tardigrade.EffectOut.view(false)
+        }
+        let uncompacted: u64 = idx.count - comp.compacted_up_to
+        if uncompacted <= cfg.max_messages || idx.count <= cfg.keep_recent {
+            return tardigrade.EffectOut.view(false)
+        }
+
+        let target_up_to: u64 = idx.count - cfg.keep_recent
+        if target_up_to <= comp.compacted_up_to {
+            return tardigrade.EffectOut.view(false)
+        }
+
+        let req = CompactRequest {
+            from: comp.compacted_up_to,
+            up_to: target_up_to,
+            prior_summary: comp.summary.clone(),
+        }
+        let spec = tardigrade.EffectSpec.of("summarize", req)
+        tardigrade.EffectOut.with_effect(true, move spec)
+    }
+}
+
+/// CompactHandles exposes the durable compaction state and O(1) needs_compact flag.
+pub struct CompactHandles {
+    pub state: atoms.Atom<CompactionState>,
+    pub state_in: tardigrade.Input<CompactionEvent>,
+    pub needs_compact: atoms.Atom<bool>,
+}
+
+/// compact_atoms registers durable compaction state and O(1) summarize effect atom.
+pub fn compact_atoms(
+    mut g: tardigrade.Graph,
+    messages: atoms.Atom<MessagesIndex>,
+    pending_tools: atoms.Atom<Vec<ToolCall>>,
+    cfg: CompactConfig,
+) -> CompactHandles {
+    let (state, state_in) = g.durable<CompactionState, CompactionEvent, CompactionReducer>(
+        "compaction",
+        CompactionState { compacted_up_to: 0, summary: "" },
+    )
+    let cfg_atom = g.constant(cfg)
+    let needs_compact = g.effect<
+        (atoms.Atom<MessagesIndex>, (atoms.Atom<CompactionState>, (atoms.Atom<Vec<ToolCall>>, atoms.Atom<CompactConfig>))),
+        (MessagesIndex, (CompactionState, (Vec<ToolCall>, CompactConfig))),
+        bool,
+        CompactEffect,
+    >("compact", (messages, (state, (pending_tools, cfg_atom))))
+
+    CompactHandles { state, state_in, needs_compact }
+}

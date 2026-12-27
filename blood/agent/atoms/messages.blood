@@ -1,0 +1,93 @@
+namespace tardigrade.agent
+
+/// MessagesIndexReducer tracks O(1) message metadata directly from the "messages" event stream.
+pub struct MessagesIndexReducer {}
+
+impl tardigrade.Durable<MessagesIndex, AgentEvent> for MessagesIndexReducer {
+    fn reduce(idx: MessagesIndex, ev: AgentEvent) -> MessagesIndex {
+        match ev {
+            .MessageReceived { text } => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.User,
+                last_text: text.clone(),
+                last_has_tools: false,
+            },
+            .ModelReturned { text, tool_calls } => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.Assistant,
+                last_text: text.clone(),
+                last_has_tools: tool_calls.len() > 0,
+            },
+            .ToolReturned { output, .. } => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.Tool,
+                last_text: output.clone(),
+                last_has_tools: false,
+            },
+        }
+    }
+}
+
+/// messages_atom registers the constant-size MessagesIndex durable atom on port "messages".
+pub fn messages_atom(
+    mut g: tardigrade.Graph,
+) -> (atoms.Atom<MessagesIndex>, tardigrade.Input<AgentEvent>) {
+    g.durable<MessagesIndex, AgentEvent, MessagesIndexReducer>(
+        "messages",
+        MessagesIndex {
+            count: 0,
+            last_role: MessageRole.Empty,
+            last_text: "",
+            last_has_tools: false,
+        },
+    )
+}
+
+/// decode_message_events turns raw "messages" EventRecords into Message values.
+pub fn decode_message_events(records: [tardigrade.EventRecord], from: u64, to: u64) -> Vec<Message> {
+    let out: Vec<Message> = Vec.new<Message>()
+    let end: u64 = if to < records.len() { to } else { records.len() }
+    let start: u64 = if from < end { from } else { end }
+    for i in start..end {
+        let ev_opt: Option<AgentEvent> = try {
+            let r: bind.Reader = bind.reader(records[i].payload.view_of())?
+            Option.Some(bind.Pack.unpack(records[i].payload.view_of(), mut r)?)
+        } catch {
+            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+        }
+        if ev_opt is .Some(ev) {
+            match ev {
+                .MessageReceived { text } => out.push(Message.User { text: move text }),
+                .ModelReturned { text, tool_calls } => out.push(Message.Assistant {
+                    text: move text,
+                    tool_calls: move tool_calls,
+                }),
+                .ToolReturned { call_id, output } => out.push(Message.Tool {
+                    call_id: move call_id,
+                    output: move output,
+                }),
+            }
+        }
+    }
+    out
+}
+
+/// load_context materializes the active model context from EventLog starting at `compacted_up_to`.
+pub fn load_context(
+    system: str,
+    comp: CompactionState,
+) -> Vec<Message> needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let records: Vec<tardigrade.EventRecord> = tardigrade.services.EventLog.load_port("messages")?
+    let out: Vec<Message> = Vec.new<Message>()
+    if system != "" {
+        out.push(Message.System { text: system.clone() })
+    }
+    if comp.summary != "" {
+        out.push(Message.System { text: "Conversation summary: ${comp.summary}" })
+    }
+    let tail: Vec<Message> = decode_message_events(records.view_of(), comp.compacted_up_to, records.len())
+    for m in move tail {
+        out.push(move m)
+    }
+    out
+}

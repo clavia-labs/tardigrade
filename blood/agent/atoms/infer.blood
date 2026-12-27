@@ -1,0 +1,68 @@
+namespace tardigrade.agent
+
+/// ModelRequest carries only the O(1) prompt metadata; full messages are fetched from EventLog once.
+@derive(bind.Pack)
+pub struct ModelRequest {
+    pub system: str,
+    pub compaction: CompactionState,
+    pub msg_count: u64,
+}
+
+impl tardigrade.EffectKind for ModelRequest {
+    fn tag() -> str { "model" }
+}
+
+/// InferEffect proposes a model call in O(1) once compaction and pending tool calls have settled.
+pub struct InferEffect {}
+
+impl tardigrade.Effect<(str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, bool)))), u64> for InferEffect {
+    fn compute(
+        input: (str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, bool)))),
+    ) -> tardigrade.EffectOut<u64> {
+        let system: str = input.0.clone()
+        let idx: MessagesIndex = input.1.0.clone()
+        let comp: CompactionState = input.1.1.0.clone()
+        let pending_tools: Vec<ToolCall> = input.1.1.1.0.clone()
+        let needs_compact: bool = input.1.1.1.1
+
+        let n: u64 = idx.count
+        if n == 0 || pending_tools.len() > 0 || needs_compact {
+            return tardigrade.EffectOut.view(move n)
+        }
+
+        let should_infer: bool = match idx.last_role {
+            .User => true,
+            .Tool => true,
+            .Assistant => false,
+            .Empty => false,
+        }
+        if should_infer {
+            let req = ModelRequest {
+                system: move system,
+                compaction: move comp,
+                msg_count: n,
+            }
+            let spec = tardigrade.EffectSpec.of("llm", req)
+            tardigrade.EffectOut.with_effect(move n, move spec)
+        } else {
+            tardigrade.EffectOut.view(move n)
+        }
+    }
+}
+
+/// infer_atom registers the O(1) model inference effect atom.
+pub fn infer_atom(
+    mut g: tardigrade.Graph,
+    system: atoms.Atom<str>,
+    messages: atoms.Atom<MessagesIndex>,
+    compaction: atoms.Atom<CompactionState>,
+    pending_tools: atoms.Atom<Vec<ToolCall>>,
+    needs_compact: atoms.Atom<bool>,
+) -> atoms.Atom<u64> {
+    g.effect<
+        (atoms.Atom<str>, (atoms.Atom<MessagesIndex>, (atoms.Atom<CompactionState>, (atoms.Atom<Vec<ToolCall>>, atoms.Atom<bool>)))),
+        (str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, bool)))),
+        u64,
+        InferEffect,
+    >("infer", (system, (messages, (compaction, (pending_tools, needs_compact)))))
+}

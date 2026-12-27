@@ -1,0 +1,181 @@
+namespace agent
+
+// Stubbed Model and Tools layers so the example runs offline with zero API keys
+pub layer ModelStub: tardigrade.agent.Model {
+    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        let n: u64 = messages.len()
+        if n == 0 {
+            return tardigrade.agent.ModelReply {
+                text: "",
+                tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
+            }
+        }
+        if messages[n - 1] is .User { text } {
+            let calls: Vec<tardigrade.agent.ToolCall> = [
+                tardigrade.agent.ToolCall { id: "c1", name: "weather", arg: text.clone() },
+                tardigrade.agent.ToolCall { id: "c2", name: "time", arg: text.clone() },
+            ]
+            return tardigrade.agent.ModelReply { text: "", tool_calls: move calls }
+        }
+        let summary: str = "Context(${n} msgs):"
+        for i in 0..n {
+            if messages[i] is .Tool { call_id, output } {
+                summary.push(" [$call_id=$output]")
+            }
+        }
+        tardigrade.agent.ModelReply {
+            text: move summary,
+            tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
+        }
+    }
+
+    fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        let prefix: str = if prior_summary == "" { "" } else { "$prior_summary; " }
+        "${prefix}folded ${messages.len()} older messages"
+    }
+}
+
+pub layer ToolsStub: tardigrade.agent.Tools {
+    fn run(call: tardigrade.agent.ToolCall) -> str {
+        if call.name == "weather" {
+            "${call.arg}: 22C sunny"
+        } else if call.name == "time" {
+            "${call.arg}: 14:15 JST"
+        } else {
+            "unknown tool"
+        }
+    }
+}
+
+// Explicit actor builder with a small compaction threshold so 2 turns exercise compaction
+priv fn build_demo_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentHandles {
+    tardigrade.agent.build_agent(mut g, tardigrade.agent.AgentConfig {
+        system: "You are a concise travel assistant.",
+        compaction: tardigrade.agent.CompactConfig {
+            max_messages: 5,
+            keep_recent: 2,
+        },
+    })
+}
+
+// HTTP API surface wired to tardigrade.Actor<AgentHandles>
+@derive(std.Json, Eq, Show)
+pub struct AskReq {
+    pub prompt: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AskResp {
+    pub reply: str,
+    pub rounds: u64,
+    pub settled: u64,
+    pub total_messages: u64,
+    pub context_messages: u64,
+    pub summary: str,
+}
+
+@derive(http.Api)
+pub service AgentApi {
+    @http.post(path: "/ask")
+    @http.body(req)
+    fn ask(req: AskReq) -> AskResp
+
+    @http.get(path: "/context")
+    fn context() -> Vec<tardigrade.agent.Message>
+}
+
+pub layer AgentApi.Live: AgentApi
+    needs { tardigrade.services.EventLog, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools }
+{
+    fn ask(req: AskReq) -> AskResp {
+        let actor_res = try { tardigrade.Actor.open(build_demo_agent)? }
+        let .Ok(a) = move actor_res else {
+            return AskResp {
+                reply: "(open failed)",
+                rounds: 0,
+                settled: 0,
+                total_messages: 0,
+                context_messages: 0,
+                summary: "",
+            }
+        }
+
+        let res = try {
+            tardigrade.agent.message(mut a, req.prompt)?
+        } catch {
+            _ => tardigrade.agent.MessageReply {
+                text: "(pending)",
+                report: tardigrade.DrainReport { rounds: 0, settled: 0, remaining: 0 },
+            },
+        }
+
+        let _ = try { a.checkpoint()? } catch { _ => () }
+
+        let reply: str = res.text
+        let report = res.report
+        let total_messages: u64 = try { a.read(a.handles.messages)?.count } catch { _ => 0 }
+        let sys: str = try { a.read(a.handles.system)? } catch { _ => "" }
+        let comp: tardigrade.agent.CompactionState = try {
+            a.read(a.handles.compaction)?
+        } catch {
+            _ => tardigrade.agent.CompactionState { compacted_up_to: 0, summary: "" },
+        }
+        let context_messages: u64 = try {
+            tardigrade.agent.load_context(sys, comp)?.len()
+        } catch {
+            _ => 0,
+        }
+        let summary: str = comp.summary.clone()
+
+        AskResp {
+            reply: move reply,
+            rounds: report.rounds,
+            settled: report.settled,
+            total_messages,
+            context_messages,
+            summary: move summary,
+        }
+    }
+
+    fn context() -> Vec<tardigrade.agent.Message> {
+        let actor_res = try { tardigrade.Actor.open(build_demo_agent)? }
+        let .Ok(a) = move actor_res else {
+            return Vec.new<tardigrade.agent.Message>()
+        }
+        let sys: str = try { a.read(a.handles.system)? } catch { _ => "" }
+        let comp: tardigrade.agent.CompactionState = try {
+            a.read(a.handles.compaction)?
+        } catch {
+            _ => tardigrade.agent.CompactionState { compacted_up_to: 0, summary: "" },
+        }
+        try { tardigrade.agent.load_context(sys, comp)? } catch { _ => Vec.new<tardigrade.agent.Message>() }
+    }
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? } catch { _ => () }
+}
+
+pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { http.ClientError, tardigrade.services.EventLogError } {
+    let db_path: str = std.sys.Env.var("AGENT_DB") ?? "/tmp/tardigrade_agent.db"
+    provide {
+        std.tasks.PoolTasks,
+        tardigrade.sqlite.SqliteEventLog(db_path),
+        ModelStub,
+        ToolsStub,
+        AgentApi.Live,
+        AgentApi.Http.App,
+        http.Call.Loopback,
+    } {
+        let client = AgentApi.Http.Client { base: "http://local" }
+
+        let r1 = client.ask(AskReq { prompt: "Tokyo" })?
+        println("Turn 1 -> reply=\"${r1.reply}\" (rounds=${r1.rounds}, settled=${r1.settled}, total=${r1.total_messages}, ctx=${r1.context_messages}, summary=\"${r1.summary}\")")
+
+        let r2 = client.ask(AskReq { prompt: "Osaka" })?
+        println("Turn 2 -> reply=\"${r2.reply}\" (rounds=${r2.rounds}, settled=${r2.settled}, total=${r2.total_messages}, ctx=${r2.context_messages}, summary=\"${r2.summary}\")")
+
+        let ctx = client.context()?
+        println("GET /context -> ${ctx.len()} messages in active window")
+    }
+}

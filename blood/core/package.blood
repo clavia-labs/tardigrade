@@ -1,0 +1,7 @@
+Package {
+    name: "tardigrade"
+    caps: []
+    deps: [
+        Dep { name: "atoms", source: .Path { path: "../atoms" }, caps: [] }
+    ]
+}

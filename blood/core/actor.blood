@@ -1,0 +1,98 @@
+namespace tardigrade
+
+/// Actor pairs an actor's typed handles `A` with its live Graph backed by EventLog.
+pub struct Actor<A> {
+    pub handles: A,
+    graph: Graph,
+}
+
+/// Actor.open builds the actor graph, hydrates from the latest compatible Checkpoint if present,
+/// and replays only the remaining EventLog tail (falling back to full replay on layout change).
+pub fn Actor.open<A>(
+    build: fn(mut Graph) -> A,
+) -> Actor<A> needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let g: Graph = Graph.new()
+    let handles: A = build(mut g)
+    let restored: bool = match tardigrade.services.EventLog.load_checkpoint()? {
+        .Some(cp) => g.restore(cp),
+        .None => false,
+    }
+    let history: Vec<EventRecord> = if restored {
+        tardigrade.services.EventLog.load_after(g.log_seq())?
+    } else {
+        tardigrade.services.EventLog.load()?
+    }
+    g.replay(history.view_of())
+    Actor { handles: move handles, graph: move g }
+}
+
+/// Actor.checkpoint saves a snapshot of the actor's current Graph state to EventLog.
+pub fn Actor.checkpoint<A>(
+    a: Actor<A>,
+) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let cp: Checkpoint = a.graph.checkpoint()
+    tardigrade.services.EventLog.save_checkpoint(cp)?
+}
+
+/// Actor.send applies a domain event to `input` and persists its EventRecord to EventLog.
+pub fn Actor.send<A, E: Event + bind.Pack>(
+    mut a: Actor<A>,
+    input: Input<E>,
+    event: E,
+) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let rec: EventRecord = a.graph.send(input, event)
+    tardigrade.services.EventLog.append(rec)?
+}
+
+/// Actor.settle marks `pos` settled, delivers a domain event to `input`, and persists to EventLog.
+pub fn Actor.settle<A, E: Event + bind.Pack>(
+    mut a: Actor<A>,
+    pos: EffectPosition,
+    input: Input<E>,
+    event: E,
+) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let rec: EventRecord = a.graph.settle(pos, input, event)
+    tardigrade.services.EventLog.append(rec)?
+}
+
+/// Actor.settle_raw marks `pos` settled, applies a pre-packed domain payload to `port`, and persists.
+pub fn Actor.settle_raw<A>(
+    mut a: Actor<A>,
+    pos: EffectPosition,
+    move port: str,
+    move name: str,
+    move payload: buf<u8>,
+) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let _ = a.graph.apply(port, payload.view_of(), Option.Some(pos.clone()))
+    let rec: EventRecord = EventRecord {
+        port: move port,
+        name: move name,
+        payload: move payload,
+        settles: Option.Some(pos.clone()),
+    }
+    tardigrade.services.EventLog.append(rec)?
+}
+
+/// Actor.settle_only marks a fire-and-forget effect `pos` settled and persists to EventLog.
+pub fn Actor.settle_only<A>(
+    mut a: Actor<A>,
+    pos: EffectPosition,
+) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let rec: EventRecord = a.graph.settle_only(pos)
+    tardigrade.services.EventLog.append(rec)?
+}
+
+/// Actor.read unpacks and returns the current value of `atom`.
+pub fn Actor.read<A, T: bind.Pack>(a: Actor<A>, atom: atoms.Atom<T>) -> T fails { atoms.ReadError } {
+    a.graph.read(atom)?
+}
+
+/// Actor.pending_effects returns all currently proposed effects that have not yet settled.
+pub fn Actor.pending_effects<A>(a: Actor<A>) -> Vec<PendingEffect> {
+    a.graph.pending_effects()
+}
+
+/// Actor.log_seq returns the current immutable event-log sequence number.
+pub fn Actor.log_seq<A>(a: Actor<A>) -> u64 {
+    a.graph.log_seq()
+}

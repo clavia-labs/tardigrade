@@ -1,0 +1,267 @@
+namespace atoms
+
+/// Atom is a typed handle referencing a node inside a Store.
+@derive(Copy, Eq)
+pub struct Atom<T> {
+    pub id: u32,
+}
+
+/// ReadError reports a decode failure when unpacking a node's stored bytes.
+@derive(Show)
+pub enum ReadError {
+    TooLarge { len: u64, limit: u64 },
+    Malformed { at: u64 },
+}
+
+/// Inputs describes one or more upstream Atom handles and how to unpack their values.
+pub trait Inputs<Value> {
+    fn collect_ids(self_inputs: Self, mut out: Vec<u32>)
+    fn read(s: Store, ids: [u32], mut at: u64) -> Value fails { ReadError }
+}
+
+/// Derive computes a derived atom's value from unpacked upstream inputs.
+pub trait Derive<In, Out> {
+    fn compute(input: In) -> Out
+}
+
+priv struct Node {
+    value: buf<u8>,
+    inputs: Vec<u32>,
+    is_custom: bool,
+    eval: fn(mut Store, u32) -> bool,
+}
+
+/// Store owns reactive atom nodes and propagates updates in glitch-free topological order.
+pub struct Store {
+    nodes: Vec<Node>,
+}
+
+priv fn noop_eval(mut _s: Store, _id: u32) -> bool { false }
+
+/// pack serializes value into canonical bind.Pack bytes.
+pub fn pack<T: bind.Pack>(value: T) -> buf<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(value, mut out)
+    out
+}
+
+/// unpack deserializes canonical bind.Pack bytes into T.
+pub fn unpack<T: bind.Pack>(bytes: [u8]) -> T fails { ReadError } {
+    let r: bind.Reader = try {
+        bind.reader(bytes)?
+    } catch {
+        bind.TooLarge { len, limit } => fail ReadError.TooLarge { len, limit },
+    }
+    try {
+        bind.Pack.unpack(bytes, mut r)?
+    } catch {
+        std.Malformed { at } => fail ReadError.Malformed { at },
+    }
+}
+
+/// bytes_eq reports whether two byte slices are equal.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+impl<A: bind.Pack> Inputs<A> for Atom<A> {
+    fn collect_ids(a: Atom<A>, mut out: Vec<u32>) {
+        out.push(a.id)
+    }
+
+    fn read(s: Store, ids: [u32], mut at: u64) -> A fails { ReadError } {
+        let id: u32 = ids[at]
+        at = at + 1
+        unpack<A>(s.nodes[id.to_u64()].value.view_of())?
+    }
+}
+
+impl<IA: Inputs<VA>, VA, IB: Inputs<VB>, VB> Inputs<(VA, VB)> for (IA, IB) {
+    fn collect_ids(pair: (IA, IB), mut out: Vec<u32>) {
+        Inputs.collect_ids<IA>(pair.0, mut out)
+        Inputs.collect_ids<IB>(pair.1, mut out)
+    }
+
+    fn read(s: Store, ids: [u32], mut at: u64) -> (VA, VB) fails { ReadError } {
+        let a: VA = Inputs.read<IA>(s, ids, mut at)?
+        let b: VB = Inputs.read<IB>(s, ids, mut at)?
+        (a, b)
+    }
+}
+
+priv fn eval_derive<I: Inputs<In>, In, Out: bind.Pack, D: Derive<In, Out>>(mut s: Store, id: u32) -> bool {
+    let maybe_in: Option<In> = try {
+        let at: u64 = 0
+        Option.Some(Inputs.read<I>(s, s.nodes[id.to_u64()].inputs.view_of(), mut at)?)
+    } catch {
+        ReadError.TooLarge { .. } | ReadError.Malformed { .. } => Option.None,
+    }
+    let .Some(input) = maybe_in else { return false }
+    let next: Out = Derive.compute<D>(input)
+    let packed: buf<u8> = pack(next)
+    let idx: u64 = id.to_u64()
+    if s.nodes[idx].value.len() > 0 && bytes_eq(s.nodes[idx].value.view_of(), packed.view_of()) {
+        return false
+    }
+    s.nodes[idx].value = move packed
+    true
+}
+
+/// Store.new creates an empty reactive atom store.
+pub fn Store.new() -> Store {
+    Store { nodes: Vec.new<Node>() }
+}
+
+/// Store.len returns the number of registered atom nodes.
+pub fn Store.len(s: Store) -> u64 {
+    s.nodes.len()
+}
+
+/// Store.source registers a mutable root atom initialized to initial.
+pub fn Store.source<T: bind.Pack>(mut s: Store, initial: T) -> Atom<T> {
+    let id: u32 = s.nodes.len().to_u32()
+    let packed: buf<u8> = pack(initial)
+    s.nodes.push(Node {
+        value: move packed,
+        inputs: Vec.new<u32>(),
+        is_custom: false,
+        eval: noop_eval,
+    })
+    Atom { id }
+}
+
+/// Store.constant registers a root atom with an initial packed value.
+pub fn Store.constant<T: bind.Pack>(mut s: Store, value: T) -> Atom<T> {
+    s.source(value)
+}
+
+/// Store.read unpacks and returns the current value stored for atom.
+pub fn Store.read<T: bind.Pack>(s: Store, atom: Atom<T>) -> T fails { ReadError } {
+    unpack<T>(s.nodes[atom.id.to_u64()].value.view_of())?
+}
+
+/// Store.read_id unpacks and returns the current value stored at node id.
+pub fn Store.read_id<T: bind.Pack>(s: Store, id: u32) -> T fails { ReadError } {
+    unpack<T>(s.nodes[id.to_u64()].value.view_of())?
+}
+
+/// Store.inputs_of returns a copy of the upstream node IDs for node id.
+pub fn Store.inputs_of(s: Store, id: u32) -> Vec<u32> {
+    s.nodes[id.to_u64()].inputs.clone()
+}
+
+/// Store.set_raw replaces node id's packed bytes without propagating, returning whether bytes changed.
+pub fn Store.set_raw(mut s: Store, id: u32, move packed: buf<u8>) -> bool {
+    let idx: u64 = id.to_u64()
+    if s.nodes[idx].value.len() > 0 && bytes_eq(s.nodes[idx].value.view_of(), packed.view_of()) {
+        return false
+    }
+    s.nodes[idx].value = move packed
+    true
+}
+
+/// Store.add_custom registers a custom downstream node evaluated by propagate_with callbacks.
+pub fn Store.add_custom(mut s: Store, move inputs: Vec<u32>) -> u32 {
+    let id: u32 = s.nodes.len().to_u32()
+    s.nodes.push(Node {
+        value: std.buf.new<u8>(),
+        inputs: move inputs,
+        is_custom: true,
+        eval: noop_eval,
+    })
+    id
+}
+
+/// Store.set updates a root atom and propagates changes to dependent derived atoms.
+pub fn Store.set<T: bind.Pack>(mut s: Store, atom: Atom<T>, value: T) -> bool {
+    let packed: buf<u8> = pack(value)
+    if !s.set_raw(atom.id, move packed) {
+        return false
+    }
+    let n: u64 = s.nodes.len()
+    let dirty: Vec<bool> = Vec.new<bool>()
+    for _i in 0..n { dirty.push(false) }
+    let idx: u64 = atom.id.to_u64()
+    dirty[idx] = true
+    s.propagate_dirty(mut dirty, idx + 1)
+    true
+}
+
+/// Store.derive registers a derived atom computed from one or more upstream atoms.
+pub fn Store.derive<I: Inputs<In>, In, Out: bind.Pack, D: Derive<In, Out>>(
+    mut s: Store,
+    inputs: I,
+) -> Atom<Out> {
+    let id: u32 = s.nodes.len().to_u32()
+    let input_ids: Vec<u32> = Vec.new<u32>()
+    Inputs.collect_ids<I>(inputs, mut input_ids)
+    s.nodes.push(Node {
+        value: std.buf.new<u8>(),
+        inputs: move input_ids,
+        is_custom: false,
+        eval: { (mut st: Store, nid: u32) -> bool => eval_derive<I, In, Out, D>(mut st, nid) },
+    })
+    let _ = eval_derive<I, In, Out, D>(mut s, id)
+    Atom { id }
+}
+
+/// Store.propagate_dirty recomputes dependent derived nodes in topological order from start.
+pub fn Store.propagate_dirty(mut s: Store, mut dirty: Vec<bool>, start: u64) {
+    s.propagate_with(mut dirty, start, |mut _st: Store, _nid: u32| -> bool { false })
+}
+
+/// Store.propagate_with recomputes dependent nodes in topological order, invoking on_custom for custom nodes.
+@inline
+pub fn Store.propagate_with(
+    mut s: Store,
+    mut dirty: Vec<bool>,
+    start: u64,
+    on_custom: |mut Store, u32| -> bool,
+) {
+    let n: u64 = s.nodes.len()
+    for i in start..n {
+        let needs_eval: bool = false
+        let input_count: u64 = s.nodes[i].inputs.len()
+        for j in 0..input_count {
+            let dep: u64 = s.nodes[i].inputs[j].to_u64()
+            if dirty[dep] {
+                needs_eval = true
+            }
+        }
+        if needs_eval {
+            let changed: bool = if s.nodes[i].is_custom {
+                on_custom(mut s, i.to_u32())
+            } else {
+                let eval_fn: fn(mut Store, u32) -> bool = s.nodes[i].eval
+                eval_fn(mut s, i.to_u32())
+            }
+            if changed {
+                dirty[i] = true
+            }
+        }
+    }
+}
+
+/// Store.snapshot captures packed bytes for all nodes in registration order.
+pub fn Store.snapshot(s: Store) -> Vec<buf<u8>> {
+    let out: Vec<buf<u8>> = Vec.new<buf<u8>>()
+    for i in 0..s.nodes.len() {
+        out.push(s.nodes[i].value.clone())
+    }
+    out
+}
+
+/// Store.restore hydrates all nodes from a snapshot when the node count matches.
+pub fn Store.restore(mut s: Store, values: [buf<u8>]) -> bool {
+    if values.len() != s.nodes.len() {
+        return false
+    }
+    for i in 0..s.nodes.len() {
+        s.nodes[i].value = values[i].clone()
+    }
+    true
+}

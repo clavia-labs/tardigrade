@@ -1,0 +1,136 @@
+namespace tardigrade.agent
+
+/// DEFAULT_MAX_MESSAGES is the default uncompacted message count before compaction triggers.
+pub const DEFAULT_MAX_MESSAGES: u64 = 12
+
+/// DEFAULT_KEEP_RECENT is the default number of recent messages retained verbatim after compaction.
+pub const DEFAULT_KEEP_RECENT: u64 = 4
+
+/// CompactConfig controls when and how conversation history is summarized.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct CompactConfig {
+    pub max_messages: u64 = DEFAULT_MAX_MESSAGES,
+    pub keep_recent: u64 = DEFAULT_KEEP_RECENT,
+}
+
+/// AgentConfig configures an agent actor's prompt and compaction policy.
+@derive(Eq, Show, bind.Pack)
+pub struct AgentConfig {
+    pub system: str = "You are a helpful assistant.",
+    pub compaction: CompactConfig = CompactConfig {},
+}
+
+/// ToolCall is one model-requested tool invocation.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arg: str,
+}
+
+/// MessageRole identifies the role of the latest message in the log.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum MessageRole {
+    Empty,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// MessagesIndex is a constant-size durable summary of the "messages" event stream.
+/// Full message bodies stay in EventLog and are loaded only when building an LLM prompt.
+@derive(Eq, Show, bind.Pack)
+pub struct MessagesIndex {
+    pub count: u64,
+    pub last_role: MessageRole,
+    pub last_text: str,
+    pub last_has_tools: bool,
+}
+
+/// Message is one turn in the conversation history.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub enum Message {
+    System { text: str },
+    User { text: str },
+    Assistant { text: str, tool_calls: Vec<ToolCall> },
+    Tool { call_id: str, output: str },
+}
+
+/// AgentEvent is a domain event applied to the durable messages atom.
+@derive(Eq, Show, bind.Pack)
+pub enum AgentEvent {
+    MessageReceived { text: str },
+    ModelReturned { text: str, tool_calls: Vec<ToolCall> },
+    ToolReturned { call_id: str, output: str },
+}
+
+impl tardigrade.Event for AgentEvent {
+    fn name(ev: AgentEvent) -> str {
+        match ev {
+            .MessageReceived { .. } => "MessageReceived",
+            .ModelReturned { .. } => "ModelReturned",
+            .ToolReturned { .. } => "ToolReturned",
+        }
+    }
+}
+
+/// CompactionState tracks the durable rolling summary and message watermark.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct CompactionState {
+    pub compacted_up_to: u64,
+    pub summary: str,
+}
+
+/// CompactionEvent updates CompactionState when a summarize effect settles.
+@derive(Eq, Show, bind.Pack)
+pub enum CompactionEvent {
+    Compacted { up_to: u64, summary: str },
+}
+
+impl tardigrade.Event for CompactionEvent {
+    fn name(ev: CompactionEvent) -> str {
+        match ev {
+            .Compacted { .. } => "Compacted",
+        }
+    }
+}
+
+/// ModelReply is the structured response returned by the Model service.
+pub struct ModelReply {
+    pub text: str,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// ModelErrorKind classifies provider and transport failures for retry and error handling.
+@derive(Eq, Show)
+pub enum ModelErrorKind {
+    Auth,
+    RateLimit { retry_after_secs: Option<u64> },
+    QuotaExhausted,
+    InvalidRequest,
+    Overloaded,
+    Server,
+    Transport,
+    Timeout,
+    InvalidResponse,
+}
+
+/// ModelError is the typed error returned by Model providers.
+@derive(Eq, Show)
+pub struct ModelError {
+    pub provider: str,
+    pub status: u16,
+    pub request_id: Option<str>,
+    pub error_type: Option<str>,
+    pub message: str,
+    pub kind: ModelErrorKind,
+}
+
+/// StreamDelta is one incremental event emitted while a Model streams a response.
+@derive(Eq, Show, std.Json)
+pub enum StreamDelta {
+    Text { text: str },
+    ToolCallStart { index: u64, id: str, name: str },
+    ToolCallArgs { index: u64, delta: str },
+    Done { finish_reason: Option<str> },
+}

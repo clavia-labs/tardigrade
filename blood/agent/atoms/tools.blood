@@ -1,0 +1,60 @@
+namespace tardigrade.agent
+
+/// ToolRequest is the effect payload for one parallel tool invocation.
+@derive(bind.Pack)
+pub struct ToolRequest {
+    pub call: ToolCall,
+}
+
+impl tardigrade.EffectKind for ToolRequest {
+    fn tag() -> str { "tool" }
+}
+
+/// PendingToolsReducer tracks unsettled tool calls directly from the "messages" event stream in O(1).
+pub struct PendingToolsReducer {}
+
+impl tardigrade.Durable<Vec<ToolCall>, AgentEvent> for PendingToolsReducer {
+    fn reduce(pending: Vec<ToolCall>, ev: AgentEvent) -> Vec<ToolCall> {
+        match ev {
+            .MessageReceived { .. } => Vec.new<ToolCall>(),
+            .ModelReturned { tool_calls, .. } => tool_calls.clone(),
+            .ToolReturned { call_id, .. } => {
+                let out: Vec<ToolCall> = Vec.new<ToolCall>()
+                for i in 0..pending.len() {
+                    if pending[i].id != call_id {
+                        out.push(pending[i].clone())
+                    }
+                }
+                out
+            },
+        }
+    }
+}
+
+/// ToolsEffect proposes one concurrent effect per pending tool call, keyed by `call.id`.
+pub struct ToolsEffect {}
+
+impl tardigrade.Effect<Vec<ToolCall>, u64> for ToolsEffect {
+    fn compute(calls: Vec<ToolCall>) -> tardigrade.EffectOut<u64> {
+        let count: u64 = calls.len()
+        let specs: Vec<tardigrade.EffectSpec> = Vec.new<tardigrade.EffectSpec>()
+        for i in 0..count {
+            let port: str = calls[i].id.clone()
+            specs.push(tardigrade.EffectSpec.of(port, ToolRequest { call: calls[i].clone() }))
+        }
+        tardigrade.EffectOut { view: count, effects: move specs }
+    }
+}
+
+/// tools_atoms registers the durable pending_tools projection on port "messages"
+/// and the parallel tools effect atom reading it.
+pub fn tools_atoms(
+    mut g: tardigrade.Graph,
+) -> (atoms.Atom<Vec<ToolCall>>, atoms.Atom<u64>) {
+    let (pending, _) = g.durable<Vec<ToolCall>, AgentEvent, PendingToolsReducer>(
+        "messages",
+        Vec.new<ToolCall>(),
+    )
+    let effect_atom = g.effect<atoms.Atom<Vec<ToolCall>>, Vec<ToolCall>, u64, ToolsEffect>("tools", pending)
+    (pending, effect_atom)
+}
