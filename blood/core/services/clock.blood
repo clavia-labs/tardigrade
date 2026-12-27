@@ -1,0 +1,11 @@
+namespace tardigrade.services
+
+/// Clock is the shareable wall-clock capability returning epoch milliseconds.
+pub shareable service Clock {
+    fn now_ms() -> u64
+}
+
+/// FixedClock is a deterministic Clock layer returning a fixed timestamp `now_ms`.
+pub layer FixedClock(ms: u64): Clock {
+    fn now_ms() -> u64 { ms }
+}
