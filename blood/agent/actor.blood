@@ -260,3 +260,114 @@ pub fn run(
         remaining: a.pending_effects().len(),
     }
 }
+
+/// AgentEffects implements `tardigrade.Effects` for all agent effect tags ("model", "tool",
+/// "compact", "task") so an agent actor can run directly on `Actor.run_loop`.
+pub layer AgentEffects: tardigrade.Effects
+    needs { tardigrade.services.EventLog, Model, Tools }
+{
+    fn run(p: tardigrade.PendingEffect) -> tardigrade.EffectOutcome {
+        if p.tag == "tool" {
+            let req_opt: Option<ToolRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            return match req_opt {
+                .Some(tr) => {
+                    let output = Tools.run(tr.call)
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "messages",
+                        AgentEvent.ToolReturned {
+                            call_id: tr.call.id.clone(),
+                            output: move output,
+                        },
+                    )
+                },
+                .None => tardigrade.EffectOutcome.Ignore,
+            }
+        }
+
+        if p.tag == "task" {
+            let req_opt: Option<TaskRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            return match req_opt {
+                .Some(tr) => {
+                    let output = Tools.run(ToolCall {
+                        id: tr.task.id.clone(),
+                        name: tr.task.name.clone(),
+                        arg: tr.task.arg.clone(),
+                    })
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "tasks",
+                        TaskEvent.TaskCompleted {
+                            id: tr.task.id.clone(),
+                            output: move output,
+                        },
+                    )
+                },
+                .None => tardigrade.EffectOutcome.Ignore,
+            }
+        }
+
+        if p.tag == "compact" {
+            let req_opt: Option<CompactRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            if req_opt is .Some(cr) {
+                return try {
+                    let all_recs = tardigrade.services.EventLog.load_port("messages")?
+                    let up_to: u64 = snap_compaction_boundary(all_recs.view_of(), cr.from, cr.up_to)
+                    let slice = decode_message_events(all_recs.view_of(), cr.from, up_to)
+                    let summary = Model.summarize(cr.prior_summary, slice)?
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "compaction",
+                        CompactionEvent.Compacted { up_to, summary: move summary },
+                    )
+                } catch {
+                    _ => tardigrade.EffectOutcome.Ignore,
+                }
+            }
+            return tardigrade.EffectOutcome.Ignore
+        }
+
+        if p.tag == "model" {
+            let req_opt: Option<ModelRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            if req_opt is .Some(mr) {
+                return try {
+                    let ctx = load_context(mr.system, mr.compaction)?
+                    let reply = Model.complete(ctx)?
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "messages",
+                        AgentEvent.ModelReturned {
+                            text: move reply.text,
+                            tool_calls: move reply.tool_calls,
+                        },
+                    )
+                } catch {
+                    _ => tardigrade.EffectOutcome.Ignore,
+                }
+            }
+            return tardigrade.EffectOutcome.Ignore
+        }
+
+        tardigrade.EffectOutcome.Ignore
+    }
+}

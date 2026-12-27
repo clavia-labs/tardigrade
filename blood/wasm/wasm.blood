@@ -163,6 +163,14 @@ pub fn tdg_step(
         push_str_lp(mut wire, pending[i].pos.port)
         push_str_lp(mut wire, pending[i].tag)
     }
+    // 4. earliest domain alarm deadline (if any)
+    match g.next_alarm_ms() {
+        .Some(ms) => {
+            wire.push(1u8)
+            push_u64_le(mut wire, ms)
+        },
+        .None => wire.push(0u8),
+    }
 
     copy_out(wire.view_of(), mut out, mut needed)
 }

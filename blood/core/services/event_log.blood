@@ -6,8 +6,8 @@ pub struct EventLogError {
     pub message: str,
 }
 
-/// EventLog is the durable append-only event log and checkpoint capability.
-pub service EventLog {
+/// EventLog is the shareable durable append-only event log and checkpoint capability.
+pub shareable service EventLog {
     fn append(rec: tardigrade.EventRecord) -> () fails { EventLogError }
     fn load() -> Vec<tardigrade.EventRecord> fails { EventLogError }
     fn load_after(after_seq: u64) -> Vec<tardigrade.EventRecord> fails { EventLogError }

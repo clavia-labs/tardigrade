@@ -53,7 +53,10 @@ interface StepWire {
 		settlePort: string | null;
 	};
 	pending: PendingEff[];
+	nextAlarmMs: number | null;
 }
+
+const DEFAULT_WATCHDOG_LEASE_MS = 30_000;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -165,10 +168,15 @@ function decodeStepWire(buf: Uint8Array): StepWire {
 			tag: readStr(),
 		});
 	}
+	let nextAlarmMs: number | null = null;
+	if (at < buf.length && buf[at++] === 1) {
+		nextAlarmMs = readU64();
+	}
 	return {
 		cp,
 		rec: { port, name, payload: evPayload, settleSeq, settleAtom, settlePort },
 		pending,
+		nextAlarmMs,
 	};
 }
 
@@ -332,6 +340,27 @@ export class AgentDO extends DurableObject<Env> {
 		);
 	}
 
+	private async syncAlarm(hasPending: boolean, domainAlarmMs: number | null) {
+		const watchdogMs = hasPending ? Date.now() + DEFAULT_WATCHDOG_LEASE_MS : null;
+		let target: number | null = null;
+		if (watchdogMs !== null && domainAlarmMs !== null) {
+			target = Math.min(watchdogMs, domainAlarmMs);
+		} else {
+			target = watchdogMs ?? domainAlarmMs;
+		}
+		if (target !== null) {
+			await this.ctx.storage.setAlarm(target);
+		} else {
+			await this.ctx.storage.deleteAlarm();
+		}
+	}
+
+	override async alarm(): Promise<void> {
+		this.ensureHydrated();
+		// Watchdog wake: if the DO was evicted mid-turn, clear stale alarm once hydrated and idle.
+		await this.ctx.storage.deleteAlarm();
+	}
+
 	private runTool(tc: ToolCall): string {
 		let parsed: Record<string, unknown> = {};
 		try {
@@ -443,6 +472,7 @@ export class AgentDO extends DurableObject<Env> {
 			this.ctx.storage.sql.exec("DELETE FROM events; DELETE FROM checkpoints; DELETE FROM notes;");
 			this.cp = new Uint8Array(0);
 			this.messages = [];
+			await this.ctx.storage.deleteAlarm();
 			return Response.json({ ok: true, cleared: true });
 		}
 
@@ -463,6 +493,7 @@ export class AgentDO extends DurableObject<Env> {
 			let step = this.wasmStep({ kind: "user", text });
 			this.cp = step.cp;
 			this.persist(step.rec, userMsg);
+			await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
 
 			let rounds = 0;
 			const executedTools: Array<{ name: string; arg: string; output: string }> = [];
@@ -492,6 +523,7 @@ export class AgentDO extends DurableObject<Env> {
 					});
 					this.cp = step.cp;
 					this.persist(step.rec, asstMsg);
+					await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
 				} else {
 					for (const eff of pending) {
 						if (eff.tag !== "tool") continue;
@@ -520,6 +552,7 @@ export class AgentDO extends DurableObject<Env> {
 						});
 						this.cp = step.cp;
 						this.persist(step.rec, toolMsg);
+						await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
 					}
 				}
 			}

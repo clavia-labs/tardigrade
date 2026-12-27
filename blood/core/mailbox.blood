@@ -1,9 +1,10 @@
 namespace tardigrade
 
-/// Inbox carries external commands and completed effect outcomes into a live Actor loop.
+/// Inbox carries external commands, alarm wake-ups, and completed effect outcomes into a live Actor loop.
 pub enum Inbox<Cmd> {
     Command { cmd: Cmd },
     EffectDone { pos: EffectPosition, outcome: EffectOutcome },
+    AlarmDue,
     Stop,
 }
 
@@ -11,6 +12,7 @@ pub enum Inbox<Cmd> {
 @derive(Copy, Eq, Show)
 pub struct LoopConfig {
     pub checkpoint_on_idle: bool = true,
+    pub watchdog_lease_ms: u64 = DEFAULT_WATCHDOG_LEASE_MS,
 }
 
 priv linear struct WorkItem {
@@ -103,8 +105,8 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
     on_cmd: |mut Actor<A>, move Cmd| -> (),
     on_step: |Actor<A>| -> (),
 ) -> ()
-    needs { std.tasks.Tasks, tardigrade.services.EventLog, Effects }
-    fails { tardigrade.services.EventLogError }
+    needs { std.tasks.Tasks, tardigrade.services.EventLog, tardigrade.services.Clock, tardigrade.services.Alarm, Effects }
+    fails { tardigrade.services.EventLogError, tardigrade.services.AlarmError }
 {
     let work_ch: std.sync.Channel<WorkItem> = std.sync.Channel.unbounded<WorkItem>()
     defer release_work_ch(move work_ch)
@@ -151,6 +153,13 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
                 }
             }
 
+            let watchdog_ms: Option<u64> = if cfg.watchdog_lease_ms > 0 && (pending.len() > 0 || in_flight.len() > 0) {
+                Option.Some(tardigrade.services.Clock.now_ms() + cfg.watchdog_lease_ms)
+            } else {
+                Option.None
+            }
+            let _ = a.sync_alarm(watchdog_ms)?
+
             if !first_pass {
                 if cfg.checkpoint_on_idle && pending.len() == 0 && in_flight.len() == 0 {
                     a.checkpoint()?
@@ -164,6 +173,7 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
 
             match move msg {
                 .Stop => break,
+                .AlarmDue => {},
                 .Command { cmd } => {
                     on_cmd(mut a, move cmd)
                 },
