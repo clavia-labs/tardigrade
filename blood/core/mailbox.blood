@@ -65,10 +65,28 @@ priv fn join_all_workers(move workers: Vec<WorkerEntry>) needs { std.tasks.Tasks
     })
 }
 
-/// EffectExecutor is the shareable service invoked by `Actor.run_loop` inside forked tasks.
+/// Effects is the shareable service invoked by `Actor.run_loop` inside forked tasks.
 /// Implement a layer for your actor (e.g. dispatching `Model`, `Tools`, or `http.Client`).
-pub shareable service EffectExecutor {
-    fn execute(p: PendingEffect) -> EffectOutcome
+pub shareable service Effects {
+    fn run(p: PendingEffect) -> EffectOutcome
+}
+
+priv fn run_one_effect<Cmd: std.Portable + std.Shareable>(
+    work_ch: std.sync.Channel<WorkItem>,
+    inbox: std.sync.Channel<Inbox<Cmd>>,
+) needs { std.tasks.Tasks, Effects } {
+    let item_res = try { work_ch.recv()? }
+    if move item_res is .Ok(item) {
+        let WorkItem { pending, source } = move item
+        let done_pos: EffectPosition = pending.pos.clone()
+        let outcome: EffectOutcome = run_under_cancel(move source, || {
+            Effects.run(pending)
+        })
+        let _ = inbox.send(Inbox.EffectDone {
+            pos: move done_pos,
+            outcome: move outcome,
+        })
+    }
 }
 
 /// Actor.run_loop runs a non-blocking single-owner mailbox loop over `inbox`.
@@ -78,24 +96,6 @@ pub shareable service EffectExecutor {
 /// 2. Receives external commands (`Inbox.Command`) and completed effects (`Inbox.EffectDone`).
 /// 3. After every command or settle, calls `in_flight.reconcile_actor(a)` to abort retracted work.
 /// 4. On `Inbox.Stop` or channel close, cancels and joins all remaining workers cleanly.
-priv fn run_one_effect<Cmd: std.Portable + std.Shareable>(
-    work_ch: std.sync.Channel<WorkItem>,
-    inbox: std.sync.Channel<Inbox<Cmd>>,
-) needs { std.tasks.Tasks, EffectExecutor } {
-    let item_res = try { work_ch.recv()? }
-    if move item_res is .Ok(item) {
-        let WorkItem { pending, source } = move item
-        let done_pos: EffectPosition = pending.pos.clone()
-        let outcome: EffectOutcome = run_under_cancel(move source, || {
-            EffectExecutor.execute(pending)
-        })
-        let _ = inbox.send(Inbox.EffectDone {
-            pos: move done_pos,
-            outcome: move outcome,
-        })
-    }
-}
-
 pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
     mut a: Actor<A>,
     inbox: std.sync.Channel<Inbox<Cmd>>,
@@ -103,7 +103,7 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
     on_cmd: |mut Actor<A>, move Cmd| -> (),
     on_step: |Actor<A>| -> (),
 ) -> ()
-    needs { std.tasks.Tasks, tardigrade.services.EventLog, EffectExecutor }
+    needs { std.tasks.Tasks, tardigrade.services.EventLog, Effects }
     fails { tardigrade.services.EventLogError }
 {
     let work_ch: std.sync.Channel<WorkItem> = std.sync.Channel.unbounded<WorkItem>()
