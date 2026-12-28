@@ -208,6 +208,7 @@ pub fn run(
                         AgentEvent.ModelReturned {
                             text: move reply.text,
                             tool_calls: move reply.tool_calls,
+                            reasoning: move reply.reasoning,
                         },
                     )? {
                         settled_this_round = settled_this_round + 1
@@ -359,6 +360,7 @@ pub layer AgentEffects: tardigrade.Effects
                         AgentEvent.ModelReturned {
                             text: move reply.text,
                             tool_calls: move reply.tool_calls,
+                            reasoning: move reply.reasoning,
                         },
                     )
                 } catch {

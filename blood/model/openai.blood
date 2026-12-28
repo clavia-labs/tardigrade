@@ -7,6 +7,10 @@ pub struct OpenAiConfig {
     pub base_url: str = DEFAULT_OPENAI_BASE_URL,
     pub max_tokens: Option<u64> = Option.None,
     pub temperature: Option<f64> = Option.None,
+    pub reasoning_effort: Option<str> = Option.None,
+    pub prompt_cache_key: Option<str> = Option.None,
+    pub prompt_cache_retention: Option<str> = Option.None,
+    pub response_format: tardigrade.agent.ResponseFormat = tardigrade.agent.ResponseFormat.Text,
     pub tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
     pub timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
     pub organization: Option<str> = Option.None,
@@ -29,6 +33,8 @@ priv struct OpenAiRespToolCall {
 @derive(std.Json)
 priv struct OpenAiRespMessage {
     @std.Json(default: true) content: Option<str>,
+    @std.Json(default: true) reasoning: Option<str>,
+    @std.Json(default: true) reasoning_content: Option<str>,
     @std.Json(default: true) tool_calls: Option<Vec<OpenAiRespToolCall>>,
 }
 
@@ -57,20 +63,107 @@ priv struct OpenAiErrEnvelope {
 }
 
 /// openai_build_request encodes messages and config into an OpenAI Chat Completions JSON payload.
-pub fn openai_build_request(cfg: OpenAiConfig, messages: Vec<tardigrade.agent.Message>) -> str {
-    openai_build_request_ex(cfg, messages, false)
+pub fn openai_build_request(
+    cfg: OpenAiConfig,
+    messages: Vec<tardigrade.agent.Message>,
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    openai_build_request_ex(cfg, messages, false)?
 }
 
 /// openai_build_stream_request encodes a streaming OpenAI Chat Completions JSON payload.
-pub fn openai_build_stream_request(cfg: OpenAiConfig, messages: Vec<tardigrade.agent.Message>) -> str {
-    openai_build_request_ex(cfg, messages, true)
+pub fn openai_build_stream_request(
+    cfg: OpenAiConfig,
+    messages: Vec<tardigrade.agent.Message>,
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    openai_build_request_ex(cfg, messages, true)?
+}
+
+priv fn encode_openai_user_parts(
+    parts: [tardigrade.agent.ContentPart],
+) -> std.json.Value
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    if parts.len() == 0 {
+        return std.json.Value.Str("")
+    }
+    let arr = std.buf.new<std.json.Value>()
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text { text } => {
+                let p = std.json.object()
+                p.push("type", std.json.Value.Str("text"))
+                p.push("text", std.json.Value.Str(text.clone()))
+                arr.push(p.finish())
+            },
+            .ImageUrl { url, detail } => {
+                let iu = std.json.object()
+                iu.push("url", std.json.Value.Str(url.clone()))
+                if detail is .Some(d) {
+                    if d != "" {
+                        iu.push("detail", std.json.Value.Str(d.clone()))
+                    }
+                }
+                let p = std.json.object()
+                p.push("type", std.json.Value.Str("image_url"))
+                p.push("image_url", iu.finish())
+                arr.push(p.finish())
+            },
+            .File { media_type, filename, byte_size: _, object, detail } => {
+                let resolved = resolve_file("openai", object, media_type)?
+                if starts_with_prefix(media_type, "image/") {
+                    let norm_mt: str = normalize_image_media_type(media_type)
+                    let url_str: str = match resolved {
+                        .Url { url } => move url,
+                        .Base64 { data } => ensure_data_uri(norm_mt, data),
+                    }
+                    let iu = std.json.object()
+                    iu.push("url", std.json.Value.Str(move url_str))
+                    if detail is .Some(d) {
+                        if d != "" {
+                            iu.push("detail", std.json.Value.Str(d.clone()))
+                        }
+                    }
+                    let p = std.json.object()
+                    p.push("type", std.json.Value.Str("image_url"))
+                    p.push("image_url", iu.finish())
+                    arr.push(p.finish())
+                } else {
+                    let fname: str = match filename {
+                        .Some(f) => if f != "" { f.clone() } else { "document.pdf" },
+                        .None => "document.pdf",
+                    }
+                    let fobj = std.json.object()
+                    fobj.push("filename", std.json.Value.Str(move fname))
+                    match resolved {
+                        .Url { url } => fobj.push("file_url", std.json.Value.Str(move url)),
+                        .Base64 { data } => fobj.push("file_data", std.json.Value.Str(ensure_data_uri(media_type, data))),
+                    }
+                    let p = std.json.object()
+                    p.push("type", std.json.Value.Str("file"))
+                    p.push("file", fobj.finish())
+                    arr.push(p.finish())
+                }
+            },
+        }
+    }
+    std.json.Value.List(move arr)
 }
 
 priv fn openai_build_request_ex(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
     stream: bool,
-) -> str {
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
     let wire_msgs = std.buf.new<std.json.Value>()
 
     if messages.len() == 0 {
@@ -93,7 +186,13 @@ priv fn openai_build_request_ex(
                     o.push("content", std.json.Value.Str(text.clone()))
                     wire_msgs.push(o.finish())
                 },
-                .Assistant { text, tool_calls } => {
+                .UserParts { parts } => {
+                    let o = std.json.object()
+                    o.push("role", std.json.Value.Str("user"))
+                    o.push("content", encode_openai_user_parts(parts.view_of())?)
+                    wire_msgs.push(o.finish())
+                },
+                .Assistant { text, tool_calls, .. } => {
                     let o = std.json.object()
                     o.push("role", std.json.Value.Str("assistant"))
                     if text == "" && tool_calls.len() > 0 {
@@ -138,8 +237,41 @@ priv fn openai_build_request_ex(
     if cfg.max_tokens is .Some(n) {
         root.push("max_tokens", std.json.Value.Number(std.json.Number { text: "$n" }))
     }
-    if cfg.temperature is .Some(t) {
+    // Omit temperature when reasoning_effort is set (o-series models reject temperature).
+    if cfg.reasoning_effort is .Some(effort) {
+        if effort != "" {
+            root.push("reasoning_effort", std.json.Value.Str(effort.clone()))
+        }
+    } else if cfg.temperature is .Some(t) {
         root.push("temperature", std.json.Value.Number(std.json.Number { text: "$t" }))
+    }
+    if cfg.prompt_cache_key is .Some(ck) {
+        if ck != "" {
+            root.push("prompt_cache_key", std.json.Value.Str(ck.clone()))
+        }
+    }
+    if cfg.prompt_cache_retention is .Some(cr) {
+        if cr != "" {
+            root.push("prompt_cache_retention", std.json.Value.Str(cr.clone()))
+        }
+    }
+    match cfg.response_format {
+        .Text => {},
+        .JsonObject => {
+            let rf = std.json.object()
+            rf.push("type", std.json.Value.Str("json_object"))
+            root.push("response_format", rf.finish())
+        },
+        .JsonSchema { name, schema_json, strict } => {
+            let js = std.json.object()
+            js.push("name", std.json.Value.Str(name.clone()))
+            js.push("schema", parse_json_object(schema_json))
+            js.push("strict", std.json.Value.Bool(strict))
+            let rf = std.json.object()
+            rf.push("type", std.json.Value.Str("json_schema"))
+            rf.push("json_schema", js.finish())
+            root.push("response_format", rf.finish())
+        },
     }
     if cfg.tools.len() > 0 {
         let tools = std.buf.new<std.json.Value>()
@@ -190,7 +322,21 @@ pub fn openai_parse_response(body: str) -> tardigrade.agent.ModelReply fails { t
     let msg_opt = resp.choices[0].message
     let text: str = ""
     let tool_calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
+    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
     if msg_opt is .Some(msg) {
+        let r_text: str = match msg.reasoning {
+            .Some(r) => if r != "" { r.clone() } else { "" },
+            .None => match msg.reasoning_content {
+                .Some(rc) => if rc != "" { rc.clone() } else { "" },
+                .None => "",
+            },
+        }
+        if r_text != "" {
+            reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
+                text: move r_text,
+                signature: Option.None,
+            })
+        }
         if msg.content is .Some(c) {
             text = c.clone()
         }
@@ -223,7 +369,11 @@ pub fn openai_parse_response(body: str) -> tardigrade.agent.ModelReply fails { t
             }
         }
     }
-    tardigrade.agent.ModelReply { text: move text, tool_calls: move tool_calls }
+    tardigrade.agent.ModelReply {
+        text: move text,
+        tool_calls: move tool_calls,
+        reasoning: move reasoning,
+    }
 }
 
 priv fn decode_openai_error_detail(body: str) -> Option<OpenAiErrDetail> {
@@ -298,11 +448,11 @@ pub fn openai_complete(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
 ) -> tardigrade.agent.ModelReply
-    needs { http.Client }
+    needs { http.Client, tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/chat/completions")
-    let payload: str = openai_build_request(cfg, messages)
+    let payload: str = openai_build_request(cfg, messages)?
     let headers: Vec<(str, str)> = [("accept", "application/json")]
     if cfg.organization is .Some(org) {
         if org != "" {
@@ -342,7 +492,7 @@ pub fn openai_complete(
 
 /// OpenAiModel provides tardigrade.agent.Model backed by an OpenAI-compatible HTTP endpoint.
 pub layer OpenAiModel(cfg: OpenAiConfig): tardigrade.agent.Model
-    needs { http.Client }
+    needs { http.Client, tardigrade.services.ObjectStorage }
 {
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         openai_complete(cfg, messages)?
@@ -355,6 +505,10 @@ pub layer OpenAiModel(cfg: OpenAiConfig): tardigrade.agent.Model
             base_url: cfg.base_url.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
+            reasoning_effort: Option.None,
+            prompt_cache_key: cfg.prompt_cache_key.clone(),
+            prompt_cache_retention: cfg.prompt_cache_retention.clone(),
+            response_format: tardigrade.agent.ResponseFormat.Text,
             tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             organization: cfg.organization.clone(),
@@ -383,6 +537,8 @@ priv struct OpenAiDeltaToolCall {
 @derive(std.Json)
 priv struct OpenAiDelta {
     @std.Json(default: true) content: Option<str>,
+    @std.Json(default: true) reasoning: Option<str>,
+    @std.Json(default: true) reasoning_content: Option<str>,
     @std.Json(default: true) tool_calls: Option<Vec<OpenAiDeltaToolCall>>,
 }
 
@@ -409,6 +565,7 @@ priv struct OpenAiActiveTool {
 pub struct OpenAiStreamAcc {
     priv resp_id: str = "resp",
     priv text: str = "",
+    priv reasoning: str = "",
     priv tools: Vec<OpenAiActiveTool> = Vec.new<OpenAiActiveTool>(),
     priv finish_reason: Option<str> = Option.None,
     priv done_emitted: bool = false,
@@ -477,6 +634,19 @@ pub fn openai_stream_step(
         }
     }
     if choice.delta is .Some(delta) {
+        let r_piece: str = match delta.reasoning {
+            .Some(r) => if r != "" { r.clone() } else { "" },
+            .None => match delta.reasoning_content {
+                .Some(rc) => if rc != "" { rc.clone() } else { "" },
+                .None => "",
+            },
+        }
+        if r_piece != "" {
+            acc.reasoning.push(r_piece)
+            tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Reasoning {
+                text: move r_piece,
+            })
+        }
         if delta.content is .Some(piece) {
             if piece != "" {
                 acc.text.push(piece)
@@ -556,9 +726,17 @@ pub fn openai_stream_finish(mut acc: OpenAiStreamAcc) -> tardigrade.agent.ModelR
             arg: move arg,
         })
     }
+    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+    if acc.reasoning != "" {
+        reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
+            text: acc.reasoning.clone(),
+            signature: Option.None,
+        })
+    }
     tardigrade.agent.ModelReply {
         text: acc.text.clone(),
         tool_calls: move tool_calls,
+        reasoning: move reasoning,
     }
 }
 
@@ -567,11 +745,11 @@ pub fn openai_complete_stream(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
 ) -> tardigrade.agent.ModelReply
-    needs { http.Client, tardigrade.agent.StreamSink }
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/chat/completions")
-    let payload: str = openai_build_stream_request(cfg, messages)
+    let payload: str = openai_build_stream_request(cfg, messages)?
     let headers: Vec<(str, str)> = [("accept", "text/event-stream")]
     if cfg.organization is .Some(org) {
         if org != "" {
@@ -651,7 +829,7 @@ pub fn openai_complete_stream(
 
 /// OpenAiStreamModel provides tardigrade.agent.Model using SSE streaming into StreamSink.
 pub layer OpenAiStreamModel(cfg: OpenAiConfig): tardigrade.agent.Model
-    needs { http.Client, tardigrade.agent.StreamSink }
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
 {
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         openai_complete_stream(cfg, messages)?
@@ -664,6 +842,10 @@ pub layer OpenAiStreamModel(cfg: OpenAiConfig): tardigrade.agent.Model
             base_url: cfg.base_url.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
+            reasoning_effort: Option.None,
+            prompt_cache_key: cfg.prompt_cache_key.clone(),
+            prompt_cache_retention: cfg.prompt_cache_retention.clone(),
+            response_format: tardigrade.agent.ResponseFormat.Text,
             tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             organization: cfg.organization.clone(),

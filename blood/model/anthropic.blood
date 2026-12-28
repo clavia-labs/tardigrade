@@ -8,6 +8,10 @@ pub struct AnthropicConfig {
     pub api_version: str = DEFAULT_ANTHROPIC_VERSION,
     pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
     pub temperature: Option<f64> = Option.None,
+    pub thinking_budget_tokens: Option<u64> = Option.None,
+    pub prompt_caching: bool = false,
+    pub cache_ttl: Option<str> = Option.None,
+    pub response_format: tardigrade.agent.ResponseFormat = tardigrade.agent.ResponseFormat.Text,
     pub tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
     pub timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
     pub summarize_system: str = DEFAULT_SUMMARIZE_SYSTEM,
@@ -17,6 +21,9 @@ pub struct AnthropicConfig {
 priv struct AnthropicRespBlock {
     @std.Json(default: true) r#type: str,
     @std.Json(default: true) text: Option<str>,
+    @std.Json(default: true) thinking: Option<str>,
+    @std.Json(default: true) signature: Option<str>,
+    @std.Json(default: true) data: Option<str>,
     @std.Json(default: true) id: Option<str>,
     @std.Json(default: true) name: Option<str>,
     @std.Json(default: true) input: Option<std.json.Value>,
@@ -55,21 +62,126 @@ priv fn push_wire_block(mut wire: Vec<AnthropicWireMsg>, role: str, move block: 
     }
 }
 
+priv fn make_cache_control(cache_ttl: Option<str>) -> std.json.Value {
+    let cc = std.json.object()
+    cc.push("type", std.json.Value.Str("ephemeral"))
+    if cache_ttl is .Some(ttl) {
+        if ttl != "" {
+            cc.push("ttl", std.json.Value.Str(ttl.clone()))
+        }
+    }
+    cc.finish()
+}
+
+priv fn push_anthropic_user_parts(
+    mut wire: Vec<AnthropicWireMsg>,
+    parts: [tardigrade.agent.ContentPart],
+) -> ()
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    if parts.len() == 0 {
+        let b = std.json.object()
+        b.push("type", std.json.Value.Str("text"))
+        b.push("text", std.json.Value.Str(" "))
+        push_wire_block(mut wire, "user", b.finish())
+        return
+    }
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text { text } => {
+                let b = std.json.object()
+                b.push("type", std.json.Value.Str("text"))
+                b.push("text", std.json.Value.Str(if text != "" { text.clone() } else { " " }))
+                push_wire_block(mut wire, "user", b.finish())
+            },
+            .ImageUrl { url, detail: _ } => {
+                let src = std.json.object()
+                src.push("type", std.json.Value.Str("url"))
+                src.push("url", std.json.Value.Str(url.clone()))
+                let b = std.json.object()
+                b.push("type", std.json.Value.Str("image"))
+                b.push("source", src.finish())
+                push_wire_block(mut wire, "user", b.finish())
+            },
+            .File { media_type, filename, byte_size: _, object, detail: _ } => {
+                let resolved = resolve_file("anthropic", object, media_type)?
+                if starts_with_prefix(media_type, "image/") {
+                    let norm_mt: str = normalize_image_media_type(media_type)
+                    let src = std.json.object()
+                    match resolved {
+                        .Url { url } => {
+                            src.push("type", std.json.Value.Str("url"))
+                            src.push("url", std.json.Value.Str(move url))
+                        },
+                        .Base64 { data } => {
+                            src.push("type", std.json.Value.Str("base64"))
+                            src.push("media_type", std.json.Value.Str(move norm_mt))
+                            src.push("data", std.json.Value.Str(strip_data_uri_prefix(data)))
+                        },
+                    }
+                    let b = std.json.object()
+                    b.push("type", std.json.Value.Str("image"))
+                    b.push("source", src.finish())
+                    push_wire_block(mut wire, "user", b.finish())
+                } else {
+                    let src = std.json.object()
+                    match resolved {
+                        .Url { url } => {
+                            src.push("type", std.json.Value.Str("url"))
+                            src.push("url", std.json.Value.Str(move url))
+                        },
+                        .Base64 { data } => {
+                            src.push("type", std.json.Value.Str("base64"))
+                            src.push("media_type", std.json.Value.Str(media_type.clone()))
+                            src.push("data", std.json.Value.Str(strip_data_uri_prefix(data)))
+                        },
+                    }
+                    let b = std.json.object()
+                    b.push("type", std.json.Value.Str("document"))
+                    b.push("source", src.finish())
+                    if filename is .Some(fname) {
+                        if fname != "" {
+                            b.push("title", std.json.Value.Str(fname.clone()))
+                        }
+                    }
+                    push_wire_block(mut wire, "user", b.finish())
+                }
+            },
+        }
+    }
+}
+
 /// anthropic_build_request encodes messages and config into an Anthropic Messages API JSON payload.
-pub fn anthropic_build_request(cfg: AnthropicConfig, messages: Vec<tardigrade.agent.Message>) -> str {
-    anthropic_build_request_ex(cfg, messages, false)
+pub fn anthropic_build_request(
+    cfg: AnthropicConfig,
+    messages: Vec<tardigrade.agent.Message>,
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    anthropic_build_request_ex(cfg, messages, false)?
 }
 
 /// anthropic_build_stream_request encodes a streaming Anthropic Messages API JSON payload.
-pub fn anthropic_build_stream_request(cfg: AnthropicConfig, messages: Vec<tardigrade.agent.Message>) -> str {
-    anthropic_build_request_ex(cfg, messages, true)
+pub fn anthropic_build_stream_request(
+    cfg: AnthropicConfig,
+    messages: Vec<tardigrade.agent.Message>,
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    anthropic_build_request_ex(cfg, messages, true)?
 }
 
 priv fn anthropic_build_request_ex(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
     stream: bool,
-) -> str {
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
     let system_text: str = ""
     let wire: Vec<AnthropicWireMsg> = Vec.new<AnthropicWireMsg>()
 
@@ -91,6 +203,9 @@ priv fn anthropic_build_request_ex(
                 b.push("text", std.json.Value.Str(if text != "" { text.clone() } else { " " }))
                 push_wire_block(mut wire, "user", b.finish())
             },
+            .UserParts { parts } => {
+                push_anthropic_user_parts(mut wire, parts.view_of())?
+            },
             .Tool { call_id, output } => {
                 // Anthropic encodes tool results as tool_result blocks inside a user message.
                 let b = std.json.object()
@@ -99,7 +214,32 @@ priv fn anthropic_build_request_ex(
                 b.push("content", std.json.Value.Str(output.clone()))
                 push_wire_block(mut wire, "user", b.finish())
             },
-            .Assistant { text, tool_calls } => {
+            .Assistant { text, tool_calls, reasoning } => {
+                // Anthropic requires thinking/redacted_thinking blocks before text and tool_use,
+                // and requires a non-empty signature on thinking blocks.
+                for r in 0..reasoning.len() {
+                    match reasoning[r] {
+                        .Thinking { text: t, signature } => {
+                            if signature is .Some(sig) {
+                                if sig != "" {
+                                    let tb = std.json.object()
+                                    tb.push("type", std.json.Value.Str("thinking"))
+                                    tb.push("thinking", std.json.Value.Str(t.clone()))
+                                    tb.push("signature", std.json.Value.Str(sig.clone()))
+                                    push_wire_block(mut wire, "assistant", tb.finish())
+                                }
+                            }
+                        },
+                        .Redacted { data } => {
+                            if data != "" {
+                                let rb = std.json.object()
+                                rb.push("type", std.json.Value.Str("redacted_thinking"))
+                                rb.push("data", std.json.Value.Str(data.clone()))
+                                push_wire_block(mut wire, "assistant", rb.finish())
+                            }
+                        },
+                    }
+                }
                 // Anthropic rejects trailing whitespace in the final assistant text block.
                 let clean_text: str = if is_last && tool_calls.len() == 0 {
                     trim_end_ws(text)
@@ -134,9 +274,23 @@ priv fn anthropic_build_request_ex(
 
     let wire_msgs = std.buf.new<std.json.Value>()
     for i in 0..wire.len() {
+        let is_last_msg: bool = i + 1 == wire.len()
         let blocks = std.buf.new<std.json.Value>()
         for j in 0..wire[i].blocks.len() {
-            blocks.push(wire[i].blocks[j].clone())
+            let is_last_blk: bool = is_last_msg && (j + 1 == wire[i].blocks.len())
+            if cfg.prompt_caching && is_last_blk && wire[i].role == "user" {
+                // Attach cache_control breakpoint on the final user content block.
+                let raw_blk: str = std.json.encode<std.json.Value>(wire[i].blocks[j])
+                let patched: str = if raw_blk.len() > 2 && raw_blk.byte(raw_blk.len() - 1) == 125u8 {
+                    let cc_str: str = std.json.encode<std.json.Value>(make_cache_control(cfg.cache_ttl))
+                    "${raw_blk[0..(raw_blk.len() - 1)]},\"cache_control\":${cc_str}}"
+                } else {
+                    raw_blk
+                }
+                blocks.push(parse_json_object(patched))
+            } else {
+                blocks.push(wire[i].blocks[j].clone())
+            }
         }
         let m = std.json.object()
         m.push("role", std.json.Value.Str(wire[i].role.clone()))
@@ -144,17 +298,47 @@ priv fn anthropic_build_request_ex(
         wire_msgs.push(m.finish())
     }
 
+    // Anthropic requires max_tokens > thinking.budget_tokens.
+    let eff_max_tokens: u64 = match cfg.thinking_budget_tokens {
+        .Some(budget) => if cfg.max_tokens <= budget { budget + 1024 } else { cfg.max_tokens },
+        .None => cfg.max_tokens,
+    }
+
     let root = std.json.object()
     root.push("model", std.json.Value.Str(cfg.model.clone()))
-    root.push("max_tokens", std.json.Value.Number(std.json.Number { text: "${cfg.max_tokens}" }))
+    root.push("max_tokens", std.json.Value.Number(std.json.Number { text: "${eff_max_tokens}" }))
     if stream {
         root.push("stream", std.json.Value.Bool(true))
     }
     if system_text != "" {
-        root.push("system", std.json.Value.Str(move system_text))
+        if cfg.prompt_caching {
+            let sys_blocks = std.buf.new<std.json.Value>()
+            let sb = std.json.object()
+            sb.push("type", std.json.Value.Str("text"))
+            sb.push("text", std.json.Value.Str(move system_text))
+            sb.push("cache_control", make_cache_control(cfg.cache_ttl))
+            sys_blocks.push(sb.finish())
+            root.push("system", std.json.Value.List(move sys_blocks))
+        } else {
+            root.push("system", std.json.Value.Str(move system_text))
+        }
     }
-    if cfg.temperature is .Some(t) {
+    // Omit temperature when thinking is enabled (Anthropic rejects temperature + thinking).
+    if cfg.thinking_budget_tokens is .Some(budget) {
+        let th = std.json.object()
+        th.push("type", std.json.Value.Str("enabled"))
+        th.push("budget_tokens", std.json.Value.Number(std.json.Number { text: "$budget" }))
+        root.push("thinking", th.finish())
+    } else if cfg.temperature is .Some(t) {
         root.push("temperature", std.json.Value.Number(std.json.Number { text: "$t" }))
+    }
+    if cfg.response_format is .JsonSchema { schema_json, .. } {
+        let fmt = std.json.object()
+        fmt.push("type", std.json.Value.Str("json_schema"))
+        fmt.push("schema", parse_json_object(schema_json))
+        let oc = std.json.object()
+        oc.push("format", fmt.finish())
+        root.push("output_config", oc.finish())
     }
     root.push("messages", std.json.Value.List(move wire_msgs))
     if cfg.tools.len() > 0 {
@@ -167,6 +351,9 @@ priv fn anthropic_build_request_ex(
                 item.push("description", std.json.Value.Str(td.description.clone()))
             }
             item.push("input_schema", parse_json_object(td.parameters_json))
+            if cfg.prompt_caching && i + 1 == cfg.tools.len() {
+                item.push("cache_control", make_cache_control(cfg.cache_ttl))
+            }
             tools.push(item.finish())
         }
         root.push("tools", std.json.Value.List(move tools))
@@ -192,11 +379,31 @@ pub fn anthropic_parse_response(body: str) -> tardigrade.agent.ModelReply fails 
     let resp_id: str = resp.id ?? "msg"
     let text: str = ""
     let tool_calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
+    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
     for i in 0..resp.content.len() {
         let blk = resp.content[i]
         if blk.r#type == "text" {
             if blk.text is .Some(t) {
                 text.push(t)
+            }
+        } else if blk.r#type == "thinking" {
+            let t: str = match blk.thinking {
+                .Some(s) => s.clone(),
+                .None => "",
+            }
+            let sig: Option<str> = match blk.signature {
+                .Some(s) => if s != "" { Option.Some(s.clone()) } else { Option.None },
+                .None => Option.None,
+            }
+            reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
+                text: move t,
+                signature: move sig,
+            })
+        } else if blk.r#type == "redacted_thinking" {
+            if blk.data is .Some(d) {
+                if d != "" {
+                    reasoning.push(tardigrade.agent.ReasoningBlock.Redacted { data: d.clone() })
+                }
             }
         } else if blk.r#type == "tool_use" {
             let id: str = match blk.id {
@@ -217,9 +424,12 @@ pub fn anthropic_parse_response(body: str) -> tardigrade.agent.ModelReply fails 
                 arg: move arg,
             })
         }
-        // thinking, redacted_thinking, and future block types are ignored safely.
     }
-    tardigrade.agent.ModelReply { text: move text, tool_calls: move tool_calls }
+    tardigrade.agent.ModelReply {
+        text: move text,
+        tool_calls: move tool_calls,
+        reasoning: move reasoning,
+    }
 }
 
 priv fn anthropic_error_from_response(resp: http.ClientResponse) -> tardigrade.agent.ModelError {
@@ -256,11 +466,11 @@ pub fn anthropic_complete(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
 ) -> tardigrade.agent.ModelReply
-    needs { http.Client }
+    needs { http.Client, tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/v1/messages")
-    let payload: str = anthropic_build_request(cfg, messages)
+    let payload: str = anthropic_build_request(cfg, messages)?
     let headers: Vec<(str, str)> = [
         ("accept", "application/json"),
         ("anthropic-version", cfg.api_version.clone()),
@@ -294,7 +504,7 @@ pub fn anthropic_complete(
 
 /// AnthropicModel provides tardigrade.agent.Model backed by the Anthropic Messages HTTP API.
 pub layer AnthropicModel(cfg: AnthropicConfig): tardigrade.agent.Model
-    needs { http.Client }
+    needs { http.Client, tardigrade.services.ObjectStorage }
 {
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         anthropic_complete(cfg, messages)?
@@ -308,6 +518,10 @@ pub layer AnthropicModel(cfg: AnthropicConfig): tardigrade.agent.Model
             api_version: cfg.api_version.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
+            thinking_budget_tokens: Option.None,
+            prompt_caching: false,
+            cache_ttl: Option.None,
+            response_format: tardigrade.agent.ResponseFormat.Text,
             tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             summarize_system: cfg.summarize_system.clone(),
@@ -322,6 +536,8 @@ pub layer AnthropicModel(cfg: AnthropicConfig): tardigrade.agent.Model
 priv struct AnthropicStreamDelta {
     @std.Json(default: true) r#type: Option<str>,
     @std.Json(default: true) text: Option<str>,
+    @std.Json(default: true) thinking: Option<str>,
+    @std.Json(default: true) signature: Option<str>,
     @std.Json(default: true) partial_json: Option<str>,
     @std.Json(default: true) stop_reason: Option<str>,
 }
@@ -342,10 +558,18 @@ priv struct AnthropicActiveTool {
     args: str,
 }
 
+priv struct AnthropicActiveThinking {
+    index: u64,
+    text: str,
+    signature: str,
+}
+
 /// AnthropicStreamAcc accumulates Anthropic SSE events into a final ModelReply.
 pub struct AnthropicStreamAcc {
     priv text: str = "",
     priv tools: Vec<AnthropicActiveTool> = Vec.new<AnthropicActiveTool>(),
+    priv thinking: Vec<AnthropicActiveThinking> = Vec.new<AnthropicActiveThinking>(),
+    priv redacted: Vec<str> = Vec.new<str>(),
     priv finish_reason: Option<str> = Option.None,
     priv done_emitted: bool = false,
 }
@@ -358,6 +582,15 @@ pub fn AnthropicStreamAcc.new() -> AnthropicStreamAcc {
 priv fn anthropic_find_tool(tools: Vec<AnthropicActiveTool>, index: u64) -> Option<u64> {
     for i in 0..tools.len() {
         if tools[i].index == index {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn anthropic_find_thinking(blocks: Vec<AnthropicActiveThinking>, index: u64) -> Option<u64> {
+    for i in 0..blocks.len() {
+        if blocks[i].index == index {
             return Option.Some(i)
         }
     }
@@ -457,6 +690,31 @@ pub fn anthropic_stream_step(
                     name: move name,
                     args: "",
                 })
+            } else if blk.r#type == "thinking" {
+                let init_t: str = match blk.thinking {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+                let init_sig: str = match blk.signature {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+                if init_t != "" {
+                    tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Reasoning {
+                        text: init_t.clone(),
+                    })
+                }
+                acc.thinking.push(AnthropicActiveThinking {
+                    index: ev.index,
+                    text: move init_t,
+                    signature: move init_sig,
+                })
+            } else if blk.r#type == "redacted_thinking" {
+                if blk.data is .Some(d) {
+                    if d != "" {
+                        acc.redacted.push(d.clone())
+                    }
+                }
             } else if blk.r#type == "text" {
                 if blk.text is .Some(t) {
                     if t != "" {
@@ -484,6 +742,25 @@ pub fn anthropic_stream_step(
                         tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Text {
                             text: t.clone(),
                         })
+                    }
+                }
+            } else if dtype == "thinking_delta" {
+                if d.thinking is .Some(t) {
+                    if t != "" {
+                        if anthropic_find_thinking(acc.thinking, ev.index) is .Some(slot) {
+                            acc.thinking[slot].text.push(t)
+                        }
+                        tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Reasoning {
+                            text: t.clone(),
+                        })
+                    }
+                }
+            } else if dtype == "signature_delta" {
+                if d.signature is .Some(sig) {
+                    if sig != "" {
+                        if anthropic_find_thinking(acc.thinking, ev.index) is .Some(slot) {
+                            acc.thinking[slot].signature.push(sig)
+                        }
                     }
                 }
             } else if dtype == "input_json_delta" {
@@ -547,9 +824,24 @@ pub fn anthropic_stream_finish(mut acc: AnthropicStreamAcc) -> tardigrade.agent.
             arg: move arg,
         })
     }
+    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+    for i in 0..acc.thinking.len() {
+        let th = acc.thinking[i]
+        let sig: Option<str> = if th.signature != "" { Option.Some(th.signature.clone()) } else { Option.None }
+        reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
+            text: th.text.clone(),
+            signature: move sig,
+        })
+    }
+    for i in 0..acc.redacted.len() {
+        reasoning.push(tardigrade.agent.ReasoningBlock.Redacted {
+            data: acc.redacted[i].clone(),
+        })
+    }
     tardigrade.agent.ModelReply {
         text: acc.text.clone(),
         tool_calls: move tool_calls,
+        reasoning: move reasoning,
     }
 }
 
@@ -558,11 +850,11 @@ pub fn anthropic_complete_stream(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
 ) -> tardigrade.agent.ModelReply
-    needs { http.Client, tardigrade.agent.StreamSink }
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/v1/messages")
-    let payload: str = anthropic_build_stream_request(cfg, messages)
+    let payload: str = anthropic_build_stream_request(cfg, messages)?
     let headers: Vec<(str, str)> = [
         ("accept", "text/event-stream"),
         ("anthropic-version", cfg.api_version.clone()),
@@ -636,7 +928,7 @@ pub fn anthropic_complete_stream(
 
 /// AnthropicStreamModel provides tardigrade.agent.Model using SSE streaming into StreamSink.
 pub layer AnthropicStreamModel(cfg: AnthropicConfig): tardigrade.agent.Model
-    needs { http.Client, tardigrade.agent.StreamSink }
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
 {
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         anthropic_complete_stream(cfg, messages)?
@@ -650,6 +942,10 @@ pub layer AnthropicStreamModel(cfg: AnthropicConfig): tardigrade.agent.Model
             api_version: cfg.api_version.clone(),
             max_tokens: cfg.max_tokens,
             temperature: cfg.temperature,
+            thinking_budget_tokens: Option.None,
+            prompt_caching: false,
+            cache_ttl: Option.None,
+            response_format: tardigrade.agent.ResponseFormat.Text,
             tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             summarize_system: cfg.summarize_system.clone(),

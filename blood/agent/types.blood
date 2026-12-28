@@ -68,12 +68,47 @@ pub struct MessagesIndex {
     pub last_has_tools: bool,
 }
 
+/// ContentPart is one multimodal content block inside a user message.
+/// Binary files (images, PDFs) store only a content-addressed ObjectRef pointer in EventLog.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub enum ContentPart {
+    Text { text: str },
+    ImageUrl { url: str, detail: Option<str> = Option.None },
+    File {
+        media_type: str,
+        filename: Option<str> = Option.None,
+        byte_size: Option<u64> = Option.None,
+        object: tardigrade.services.ObjectRef,
+        detail: Option<str> = Option.None,
+    },
+}
+
+/// ReasoningBlock preserves model reasoning/thinking content and verification signatures across turns.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub enum ReasoningBlock {
+    Thinking { text: str, signature: Option<str> = Option.None },
+    Redacted { data: str },
+}
+
+/// ResponseFormat selects plain text or JSON structured output constraints.
+@derive(Eq, Show)
+pub enum ResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { name: str, schema_json: str, strict: bool = true },
+}
+
 /// Message is one turn in the conversation history.
 @derive(Eq, Show, std.Json, bind.Pack)
 pub enum Message {
     System { text: str },
     User { text: str },
-    Assistant { text: str, tool_calls: Vec<ToolCall> },
+    UserParts { parts: Vec<ContentPart> },
+    Assistant {
+        text: str,
+        tool_calls: Vec<ToolCall>,
+        reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
+    },
     Tool { call_id: str, output: str },
 }
 
@@ -81,7 +116,12 @@ pub enum Message {
 @derive(Eq, Show, bind.Pack)
 pub enum AgentEvent {
     MessageReceived { text: str },
-    ModelReturned { text: str, tool_calls: Vec<ToolCall> },
+    UserPartsReceived { parts: Vec<ContentPart> },
+    ModelReturned {
+        text: str,
+        tool_calls: Vec<ToolCall>,
+        reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
+    },
     ToolReturned { call_id: str, output: str },
     TurnCancelled,
 }
@@ -90,6 +130,7 @@ impl tardigrade.Event for AgentEvent {
     fn name(ev: AgentEvent) -> str {
         match ev {
             .MessageReceived { .. } => "MessageReceived",
+            .UserPartsReceived { .. } => "UserPartsReceived",
             .ModelReturned { .. } => "ModelReturned",
             .ToolReturned { .. } => "ToolReturned",
             .TurnCancelled => "TurnCancelled",
@@ -122,6 +163,7 @@ impl tardigrade.Event for CompactionEvent {
 pub struct ModelReply {
     pub text: str,
     pub tool_calls: Vec<ToolCall>,
+    pub reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
 }
 
 /// ModelErrorKind classifies provider and transport failures for retry and error handling.
@@ -153,6 +195,7 @@ pub struct ModelError {
 @derive(Eq, Show, std.Json)
 pub enum StreamDelta {
     Text { text: str },
+    Reasoning { text: str },
     ToolCallStart { index: u64, id: str, name: str },
     ToolCallArgs { index: u64, delta: str },
     Done { finish_reason: Option<str> },

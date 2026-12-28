@@ -12,7 +12,22 @@ impl tardigrade.Durable<MessagesIndex, AgentEvent> for MessagesIndexReducer {
                 last_text: text.clone(),
                 last_has_tools: false,
             },
-            .ModelReturned { text, tool_calls } => MessagesIndex {
+            .UserPartsReceived { parts } => {
+                let first_text: str = ""
+                for i in 0..parts.len() {
+                    if parts[i] is .Text { text } {
+                        first_text = text.clone()
+                        break
+                    }
+                }
+                MessagesIndex {
+                    count: idx.count + 1,
+                    last_role: MessageRole.User,
+                    last_text: move first_text,
+                    last_has_tools: false,
+                }
+            },
+            .ModelReturned { text, tool_calls, .. } => MessagesIndex {
                 count: idx.count + 1,
                 last_role: MessageRole.Assistant,
                 last_text: text.clone(),
@@ -75,7 +90,11 @@ pub fn decode_message_events(
                     pending_ids = Vec.new<str>()
                     out.push(Message.User { text: move text })
                 },
-                .ModelReturned { text, tool_calls } => {
+                .UserPartsReceived { parts } => {
+                    pending_ids = Vec.new<str>()
+                    out.push(Message.UserParts { parts: move parts })
+                },
+                .ModelReturned { text, tool_calls, reasoning } => {
                     pending_ids = Vec.new<str>()
                     for j in 0..tool_calls.len() {
                         pending_ids.push(tool_calls[j].id.clone())
@@ -83,6 +102,7 @@ pub fn decode_message_events(
                     out.push(Message.Assistant {
                         text: move text,
                         tool_calls: move tool_calls,
+                        reasoning: move reasoning,
                     })
                 },
                 .ToolReturned { call_id, output } => {
@@ -134,15 +154,15 @@ pub fn snap_compaction_boundary(
     // Prefer walking backward to the nearest MessageReceived boundary above `from`.
     let k: u64 = clamped
     while k > from {
-        if k < n && records[k].name == "MessageReceived" {
+        if k < n && (records[k].name == "MessageReceived" || records[k].name == "UserPartsReceived") {
             return k
         }
         k = k - 1
     }
-    // If no boundary existed at or before `target`, walk forward to the next MessageReceived.
+    // If no boundary existed at or before `target`, walk forward to the next user message.
     let f: u64 = clamped + 1
     while f < n {
-        if records[f].name == "MessageReceived" {
+        if records[f].name == "MessageReceived" || records[f].name == "UserPartsReceived" {
             return f
         }
         f = f + 1

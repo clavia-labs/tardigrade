@@ -163,7 +163,25 @@ pub fn build_summarize_messages(
                 transcript.push(text)
                 transcript.push("\n")
             },
-            .Assistant { text, tool_calls } => {
+            .UserParts { parts } => {
+                transcript.push("user: ")
+                for j in 0..parts.len() {
+                    match parts[j] {
+                        .Text { text } => transcript.push(text),
+                        .ImageUrl { .. } => transcript.push("[image]"),
+                        .File { media_type, .. } => {
+                            transcript.push("[file:")
+                            transcript.push(media_type)
+                            transcript.push("]")
+                        },
+                    }
+                    if j + 1 < parts.len() {
+                        transcript.push(" ")
+                    }
+                }
+                transcript.push("\n")
+            },
+            .Assistant { text, tool_calls, .. } => {
                 transcript.push("assistant: ")
                 transcript.push(text)
                 if tool_calls.len() > 0 {
@@ -317,4 +335,165 @@ pub fn open_post_stream(
     } catch {
         err => fail map_transport_error(provider, err),
     }
+}
+
+/// normalize_image_media_type maps wildcard "image/*" to "image/jpeg" (rejected by providers).
+pub fn normalize_image_media_type(media_type: str) -> str {
+    if media_type == "" || media_type == "image/*" {
+        "image/jpeg"
+    } else {
+        media_type.clone()
+    }
+}
+
+/// strip_data_uri_prefix removes a leading "data:...;base64," prefix for Anthropic base64 sources.
+pub fn strip_data_uri_prefix(data: str) -> str {
+    let marker_opt: Option<u64> = try {
+        Option.Some(data.find(";base64,")?)
+    } catch {
+        _ => Option.None,
+    }
+    match marker_opt {
+        .Some(idx) => {
+            let start: u64 = idx + 8
+            if start <= data.len() {
+                data[start..data.len()].clone()
+            } else {
+                data.clone()
+            }
+        },
+        .None => data.clone(),
+    }
+}
+
+/// ensure_data_uri returns data prefixed with "data:<media_type>;base64," when not already a URI.
+pub fn ensure_data_uri(media_type: str, data: str) -> str {
+    let has_data: bool = try { data.find("data:")? == 0u64 } catch { _ => false }
+    if has_data {
+        return data.clone()
+    }
+    "data:${media_type};base64,${data}"
+}
+
+/// strip_json_fences removes surrounding ```json ... ``` markdown fences if present.
+pub fn strip_json_fences(raw: str) -> str {
+    let start: u64 = 0
+    while start < raw.len() {
+        let b: u8 = raw.byte(start)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    let trimmed: str = trim_end_ws(raw[start..raw.len()].clone())
+    if trimmed.len() < 6 {
+        return trimmed
+    }
+    let starts_fence: bool = trimmed.byte(0) == 96u8 && trimmed.byte(1) == 96u8 && trimmed.byte(2) == 96u8
+    let ends_fence: bool = trimmed.byte(trimmed.len() - 1) == 96u8
+        && trimmed.byte(trimmed.len() - 2) == 96u8
+        && trimmed.byte(trimmed.len() - 3) == 96u8
+    if !starts_fence || !ends_fence {
+        return trimmed
+    }
+    let nl: Option<u64> = try { Option.Some(trimmed.find("\n")?) } catch { _ => Option.None }
+    match nl {
+        .Some(idx) => {
+            if idx + 1 <= trimmed.len() - 3 {
+                trim_end_ws(trimmed[(idx + 1)..(trimmed.len() - 3)].clone())
+            } else {
+                trimmed
+            }
+        },
+        .None => trimmed,
+    }
+}
+
+/// decode_structured decodes `reply.text` as typed JSON `T` (stripping markdown fences on fallback).
+pub fn decode_structured<T: std.Json>(
+    reply: tardigrade.agent.ModelReply,
+) -> T fails { tardigrade.agent.ModelError } {
+    let direct: Option<T> = try {
+        Option.Some(std.json.decode<T>(reply.text)?)
+    } catch {
+        _ => Option.None,
+    }
+    if direct is .Some(v) {
+        return move v
+    }
+    let cleaned: str = strip_json_fences(reply.text)
+    try {
+        std.json.decode<T>(cleaned)?
+    } catch {
+        err => fail tardigrade.agent.ModelError {
+            provider: "structured",
+            status: 200,
+            request_id: Option.None,
+            error_type: Option.None,
+            message: "structured output decode failed: $err",
+            kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+        },
+    }
+}
+
+/// ResolvedFile holds either a direct URL or base64-encoded bytes for a ContentPart.File.
+pub enum ResolvedFile {
+    Url { url: str },
+    Base64 { data: str },
+}
+
+/// resolve_file resolves an ObjectRef via ObjectStorage.url (zero-copy) or ObjectStorage.get + base64.
+pub fn resolve_file(
+    provider: str,
+    reference: tardigrade.services.ObjectRef,
+    media_type: str,
+) -> ResolvedFile
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    let url_opt: Option<str> = try {
+        tardigrade.services.ObjectStorage.url(reference, Option.Some(media_type.clone()))?
+    } catch {
+        err => fail tardigrade.agent.ModelError {
+            provider: provider.clone(),
+            status: 0,
+            request_id: Option.None,
+            error_type: Option.None,
+            message: "object url failed: ${err.message}",
+            kind: tardigrade.agent.ModelErrorKind.InvalidRequest,
+        },
+    }
+    if url_opt is .Some(u) {
+        if u != "" {
+            return ResolvedFile.Url { url: move u }
+        }
+    }
+    let bytes: Vec<u8> = try {
+        tardigrade.services.ObjectStorage.get(reference)?
+    } catch {
+        err => fail tardigrade.agent.ModelError {
+            provider: provider.clone(),
+            status: 0,
+            request_id: Option.None,
+            error_type: Option.None,
+            message: "object read failed: ${err.message}",
+            kind: tardigrade.agent.ModelErrorKind.InvalidRequest,
+        },
+    }
+    let b64: str = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    ResolvedFile.Base64 { data: move b64 }
+}
+
+/// starts_with_prefix reports whether s begins with prefix.
+pub fn starts_with_prefix(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
 }
