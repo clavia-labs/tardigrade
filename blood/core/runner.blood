@@ -1,0 +1,101 @@
+namespace tardigrade
+
+/// DEFAULT_MAX_DRAIN_ROUNDS is the default upper bound on effect-settle convergence rounds.
+pub const DEFAULT_MAX_DRAIN_ROUNDS: u64 = 16
+
+/// EffectOutcome describes how one executed PendingEffect settles back into the Actor.
+pub enum EffectOutcome {
+    SettleOnly { pos: EffectPos },
+    SettleEvent {
+        pos: EffectPos,
+        port: str,
+        name: str,
+        payload: buf<u8>,
+    },
+    Ignore,
+}
+
+/// EffectOutcome.only settles a fire-and-forget effect with no domain event.
+pub fn EffectOutcome.only(pos: EffectPos) -> EffectOutcome {
+    EffectOutcome.SettleOnly { pos: pos.clone() }
+}
+
+/// EffectOutcome.event prepares an atomic settle carrying a typed domain event on `port`.
+pub fn EffectOutcome.event<E: Event + bind.Pack>(
+    pos: EffectPos,
+    port: str,
+    ev: E,
+) -> EffectOutcome {
+    EffectOutcome.SettleEvent {
+        pos: pos.clone(),
+        port: port.clone(),
+        name: Event.name<E>(ev),
+        payload: atoms.pack(ev),
+    }
+}
+
+/// DrainReport summarizes how many rounds and effects were settled by Actor.drain.
+@derive(Copy, Eq, Show)
+pub struct DrainReport {
+    pub rounds: u64,
+    pub settled: u64,
+    pub remaining: u64,
+}
+
+/// Actor.port_name returns the stable port name for a typed State handle.
+pub fn Actor.port_name<A, S, E>(a: Actor<A>, state: State<S, E>) -> str {
+    a.graph.subs[state.input.id.to_u64()].port.clone()
+}
+
+/// Actor.drain executes each round's pending effects concurrently via `std.tasks.par_map`,
+/// settles all returned outcomes sequentially into the Actor and EventLog, and repeats until
+/// no effects remain or `max_rounds` is reached.
+pub fn Actor.drain<A>(
+    mut a: Actor<A>,
+    max_rounds: u64,
+    execute: |PendingEffect| -> EffectOutcome from {},
+) -> DrainReport
+    needs { std.tasks.Tasks, tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    let rounds: u64 = 0
+    let settled_count: u64 = 0
+
+    for _round in 0..max_rounds {
+        let pending: Vec<PendingEffect> = a.pending_effects()
+        if pending.len() == 0 {
+            break
+        }
+        rounds = rounds + 1
+
+        let outcomes: Vec<EffectOutcome> = std.tasks.par_map(pending.view_of(), execute)
+
+        let settled_this_round: u64 = 0
+        for outcome in move outcomes {
+            match outcome {
+                .SettleOnly { pos } => {
+                    if a.settle_only(pos)? {
+                        settled_this_round = settled_this_round + 1
+                    }
+                },
+                .SettleEvent { pos, port, name, payload } => {
+                    if a.settle_raw(pos, move port, move name, move payload)? {
+                        settled_this_round = settled_this_round + 1
+                    }
+                },
+                .Ignore => {},
+            }
+        }
+
+        settled_count = settled_count + settled_this_round
+        if settled_this_round == 0 {
+            break
+        }
+    }
+
+    DrainReport {
+        rounds,
+        settled: settled_count,
+        remaining: a.pending_effects().len(),
+    }
+}

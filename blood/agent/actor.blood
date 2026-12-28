@@ -1,0 +1,373 @@
+namespace tardigrade.agent
+
+/// Atoms bundles the O(1) control-plane atoms for a full agent actor.
+pub struct Atoms {
+    pub system: atoms.Atom<str>,
+    pub messages: tardigrade.State<MessagesIndex, Event>,
+    pub compaction: tardigrade.State<CompactionState, CompactionEvent>,
+    pub pending_tools: atoms.Atom<Vec<ToolCall>>,
+    pub needs_compact: atoms.Atom<bool>,
+    pub infer: atoms.Atom<u64>,
+    pub tools: atoms.Atom<u64>,
+    pub tasks: tardigrade.State<Vec<TaskRecord>, TaskEvent>,
+    pub running_tasks: atoms.Atom<u64>,
+}
+
+/// build_agent composes O(1) messages index, tools, compaction, inference, and background tasks.
+pub fn build_agent(mut g: tardigrade.Graph, cfg: Program) -> Atoms {
+    let system = g.constant(cfg.system.clone())
+    let messages = messages_atom(mut g)
+    let (pending_tools, tools) = tools_atoms(mut g)
+    let compact = compact_atoms(mut g, messages, pending_tools, cfg.compaction)
+    let infer = infer_atom(mut g, system, messages, compact.state, pending_tools, compact.needs_compact)
+    let bg = tasks_atoms(mut g)
+    Atoms {
+        system,
+        messages,
+        compaction: compact.state,
+        pending_tools,
+        needs_compact: compact.needs_compact,
+        infer,
+        tools,
+        tasks: bg.tasks,
+        running_tasks: bg.running_tasks,
+    }
+}
+
+impl tardigrade.Program<Atoms> for Program {
+    fn build(program: Program, mut g: tardigrade.Graph) -> Atoms {
+        build_agent(mut g, program)
+    }
+}
+
+/// MessageMethod is the typed external method for sending a user message and observing the reply in O(1).
+pub struct MessageMethod {}
+
+impl tardigrade.Method<Atoms, str, str, TurnError> for MessageMethod {
+    fn on_receive(
+        a: Atoms,
+        mut g: tardigrade.Graph,
+        prompt: str,
+    ) -> Vec<tardigrade.EventRecord> {
+        [g.send(a.messages, Event.MessageReceived { text: prompt.clone() })]
+    }
+
+    fn result(
+        a: Atoms,
+        g: tardigrade.Graph,
+        _prompt: str,
+    ) -> tardigrade.MethodStatus<str, TurnError> fails { atoms.ReadError } {
+        let idx: MessagesIndex = g.read(a.messages)?
+        if idx.last_role is .Assistant && !idx.last_has_tools {
+            return tardigrade.MethodStatus.Completed { output: idx.last_text.clone() }
+        }
+        if idx.last_role is .Cancelled {
+            return tardigrade.MethodStatus.Failed { error: TurnError.Cancelled }
+        }
+        tardigrade.MethodStatus.Pending
+    }
+}
+
+impl tardigrade.CancellableMethod<Atoms, str> for MessageMethod {
+    fn on_cancel(
+        a: Atoms,
+        mut g: tardigrade.Graph,
+        _prompt: str,
+    ) -> Vec<tardigrade.EventRecord> {
+        [g.send(a.messages, Event.TurnCancelled)]
+    }
+}
+
+/// MessageReply holds the assistant's reply text, cancellation flag, and execution report.
+pub struct MessageReply {
+    pub text: str,
+    pub cancelled: bool = false,
+    pub report: tardigrade.DrainReport,
+}
+
+/// cancel emits TurnCancelled via MessageMethod's CancellableMethod implementation.
+pub fn cancel(
+    mut a: tardigrade.Actor<Atoms>,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.cancel_call(MessageMethod {}, "")?
+}
+
+/// start_task schedules an asynchronous background Task without blocking InferEffect.
+pub fn start_task(
+    mut a: tardigrade.Actor<Atoms>,
+    task: Task,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.send(a.atoms.tasks, TaskEvent.TaskStarted { task: task.clone() })?
+}
+
+/// cancel_task retracts a running background Task by id.
+pub fn cancel_task(
+    mut a: tardigrade.Actor<Atoms>,
+    id: str,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.send(a.atoms.tasks, TaskEvent.TaskCancelled { id: id.clone() })?
+}
+
+/// message sends a user message, runs pending effects until idle, and returns the reply.
+pub fn message(
+    mut a: tardigrade.Actor<Atoms>,
+    text: str,
+    max_rounds: u64 = tardigrade.DEFAULT_MAX_DRAIN_ROUNDS,
+) -> MessageReply
+    needs { std.tasks.Tasks, tardigrade.services.EventLog, Model, Tools }
+    fails { tardigrade.services.EventLogError, atoms.ReadError, ModelError }
+{
+    let _init = a.call(MessageMethod {}, text)?
+    let report = run(mut a, max_rounds)?
+    let status = a.observe(MessageMethod {}, text)?
+    match status {
+        .Completed { output } => MessageReply { text: move output, cancelled: false, report },
+        .Failed { error: _ } => MessageReply { text: "", cancelled: true, report },
+        .Pending => MessageReply { text: "", cancelled: false, report },
+    }
+}
+
+/// run executes all pending compact, model, and parallel tool effects until convergence.
+/// Message bodies are loaded from EventLog once per Model/Compact call, keeping Graph O(1).
+pub fn run(
+    mut a: tardigrade.Actor<Atoms>,
+    max_rounds: u64 = tardigrade.DEFAULT_MAX_DRAIN_ROUNDS,
+) -> tardigrade.DrainReport
+    needs { std.tasks.Tasks, tardigrade.services.EventLog, Model, Tools }
+    fails { tardigrade.services.EventLogError, ModelError }
+{
+    let msg_port: str = a.port_name(a.atoms.messages)
+    let comp_port: str = a.port_name(a.atoms.compaction)
+
+    let rounds: u64 = 0
+    let settled_count: u64 = 0
+
+    for _round in 0..max_rounds {
+        let pending: Vec<tardigrade.PendingEffect> = a.pending_effects()
+        if pending.len() == 0 {
+            break
+        }
+        rounds = rounds + 1
+
+        // Separate parallel tool effects from EventLog-reading model/compact effects
+        let tool_pending: Vec<tardigrade.PendingEffect> = Vec.new<tardigrade.PendingEffect>()
+        let settled_this_round: u64 = 0
+
+        for i in 0..pending.len() {
+            let p = pending[i]
+            if p.name == "tool" {
+                tool_pending.push(tardigrade.PendingEffect {
+                    pos: p.pos.clone(),
+                    name: p.name.clone(),
+                    payload: p.payload.clone(),
+                })
+            } else if p.name == "compact" {
+                let req_opt: Option<CompactRequest> = try {
+                    let r = bind.reader(p.payload.view_of())?
+                    Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+                } catch {
+                    bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+                }
+                if req_opt is .Some(cr) {
+                    let all_recs = tardigrade.services.EventLog.load_port("messages")?
+                    let up_to: u64 = snap_compaction_boundary(all_recs.view_of(), cr.from, cr.up_to)
+                    let slice = decode_message_events(all_recs.view_of(), cr.from, up_to)
+                    let summary = Model.summarize(cr.prior_summary, slice)?
+                    if a.settle(
+                        p.pos,
+                        a.atoms.compaction,
+                        CompactionEvent.Compacted { up_to, summary: move summary },
+                    )? {
+                        settled_this_round = settled_this_round + 1
+                    }
+                }
+            } else if p.name == "model" {
+                let req_opt: Option<ModelRequest> = try {
+                    let r = bind.reader(p.payload.view_of())?
+                    Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+                } catch {
+                    bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+                }
+                if req_opt is .Some(mr) {
+                    let ctx = load_context(mr.system, mr.compaction)?
+                    let reply = Model.complete(ctx)?
+                    if a.settle(
+                        p.pos,
+                        a.atoms.messages,
+                        Event.ModelReturned {
+                            text: move reply.text,
+                            tool_calls: move reply.tool_calls,
+                            reasoning: move reply.reasoning,
+                        },
+                    )? {
+                        settled_this_round = settled_this_round + 1
+                    }
+                }
+            }
+        }
+
+        if tool_pending.len() > 0 {
+            let outcomes: Vec<tardigrade.EffectOutcome> = std.tasks.par_map(tool_pending.view_of(), { p =>
+                let req_opt: Option<ToolRequest> = try {
+                    let r = bind.reader(p.payload.view_of())?
+                    Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+                } catch {
+                    bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+                }
+                match req_opt {
+                    .Some(tr) => {
+                        let output = Tools.run(tr.call)
+                        tardigrade.EffectOutcome.event(
+                            p.pos,
+                            msg_port,
+                            Event.ToolReturned {
+                                call_id: tr.call.id.clone(),
+                                output: move output,
+                            },
+                        )
+                    },
+                    .None => tardigrade.EffectOutcome.Ignore,
+                }
+            })
+            for outcome in move outcomes {
+                if outcome is .SettleEvent { pos, port, name, payload } {
+                    if a.settle_raw(pos, move port, move name, move payload)? {
+                        settled_this_round = settled_this_round + 1
+                    }
+                }
+            }
+        }
+
+        settled_count = settled_count + settled_this_round
+        if settled_this_round == 0 {
+            break
+        }
+    }
+
+    tardigrade.DrainReport {
+        rounds,
+        settled: settled_count,
+        remaining: a.pending_effects().len(),
+    }
+}
+
+/// Effects implements `tardigrade.Effects` for all agent effect tags ("model", "tool",
+/// "compact", "task") so an agent actor can run directly on `Actor.run_loop`.
+pub layer Effects: tardigrade.Effects
+    needs { tardigrade.services.EventLog, Model, Tools }
+{
+    fn run(p: tardigrade.PendingEffect) -> tardigrade.EffectOutcome {
+        if p.name == "tool" {
+            let req_opt: Option<ToolRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            return match req_opt {
+                .Some(tr) => {
+                    let output = Tools.run(tr.call)
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "messages",
+                        Event.ToolReturned {
+                            call_id: tr.call.id.clone(),
+                            output: move output,
+                        },
+                    )
+                },
+                .None => tardigrade.EffectOutcome.Ignore,
+            }
+        }
+
+        if p.name == "task" {
+            let req_opt: Option<TaskRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            return match req_opt {
+                .Some(tr) => {
+                    let output = Tools.run(ToolCall {
+                        id: tr.task.id.clone(),
+                        name: tr.task.name.clone(),
+                        arg: tr.task.arg.clone(),
+                    })
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "tasks",
+                        TaskEvent.TaskCompleted {
+                            id: tr.task.id.clone(),
+                            output: move output,
+                        },
+                    )
+                },
+                .None => tardigrade.EffectOutcome.Ignore,
+            }
+        }
+
+        if p.name == "compact" {
+            let req_opt: Option<CompactRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            if req_opt is .Some(cr) {
+                return try {
+                    let all_recs = tardigrade.services.EventLog.load_port("messages")?
+                    let up_to: u64 = snap_compaction_boundary(all_recs.view_of(), cr.from, cr.up_to)
+                    let slice = decode_message_events(all_recs.view_of(), cr.from, up_to)
+                    let summary = Model.summarize(cr.prior_summary, slice)?
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "compaction",
+                        CompactionEvent.Compacted { up_to, summary: move summary },
+                    )
+                } catch {
+                    _ => tardigrade.EffectOutcome.Ignore,
+                }
+            }
+            return tardigrade.EffectOutcome.Ignore
+        }
+
+        if p.name == "model" {
+            let req_opt: Option<ModelRequest> = try {
+                let r = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            if req_opt is .Some(mr) {
+                return try {
+                    let ctx = load_context(mr.system, mr.compaction)?
+                    let reply = Model.complete(ctx)?
+                    tardigrade.EffectOutcome.event(
+                        p.pos,
+                        "messages",
+                        Event.ModelReturned {
+                            text: move reply.text,
+                            tool_calls: move reply.tool_calls,
+                            reasoning: move reply.reasoning,
+                        },
+                    )
+                } catch {
+                    _ => tardigrade.EffectOutcome.Ignore,
+                }
+            }
+            return tardigrade.EffectOutcome.Ignore
+        }
+
+        tardigrade.EffectOutcome.Ignore
+    }
+}

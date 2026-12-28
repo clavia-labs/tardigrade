@@ -1,0 +1,149 @@
+namespace counter
+
+// 1. Events
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum CounterEvent {
+    Incremented,
+    Decremented,
+}
+
+impl tardigrade.Event for CounterEvent {
+    fn name(ev: CounterEvent) -> str {
+        match ev {
+            .Incremented => "Incremented",
+            .Decremented => "Decremented",
+        }
+    }
+}
+
+// 2. Durable reducer
+pub struct Count {}
+
+impl tardigrade.Reduce<i64, CounterEvent> for Count {
+    fn reduce(count: i64, ev: CounterEvent) -> i64 {
+        match ev {
+            .Incremented => count + 1,
+            .Decremented => count - 1,
+        }
+    }
+}
+
+// 3. Effect input + Blood service & live layer
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct NotifyPayload {
+    pub count: i64,
+}
+
+impl tardigrade.Command for NotifyPayload {
+    fn name() -> str { "notify" }
+}
+
+pub service Notify {
+    fn send(count: i64) -> ()
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? } catch { _ => () }
+}
+
+pub layer NotifyLive: Notify needs { std.sys.Stdio } {
+    fn send(count: i64) -> () {
+        println("  [IO] Notify.send: $count is even!")
+    }
+}
+
+// 4. Effect atom: proposes Notify on port "notify" when count is positive and even
+pub struct EvenNotify {}
+
+impl tardigrade.Effect<i64, i64> for EvenNotify {
+    fn compute(count: i64) -> tardigrade.Output<i64> {
+        if count > 0 && count % 2 == 0 {
+            tardigrade.Output.command(move count, "notify", NotifyPayload { count })
+        } else {
+            tardigrade.Output.view(move count)
+        }
+    }
+}
+
+// 5. Actor program
+pub struct CounterAtoms {
+    pub count: tardigrade.State<i64, CounterEvent>,
+}
+
+pub struct Counter {}
+
+impl tardigrade.Program<CounterAtoms> for Counter {
+    fn build(_program: Counter, mut g: tardigrade.Graph) -> CounterAtoms {
+        let count = g.reduce("count", 0, Count {})
+        let _ = g.effect("notify", count, EvenNotify {})
+        CounterAtoms { count }
+    }
+}
+
+// 6. Actor methods
+pub fn increment(mut counter: tardigrade.Actor<CounterAtoms>) -> i64
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError, atoms.ReadError }
+{
+    counter.send(counter.atoms.count, CounterEvent.Incremented)?
+    counter.read(counter.atoms.count)?
+}
+
+pub fn decrement(mut counter: tardigrade.Actor<CounterAtoms>) -> i64
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError, atoms.ReadError }
+{
+    counter.send(counter.atoms.count, CounterEvent.Decremented)?
+    counter.read(counter.atoms.count)?
+}
+
+pub fn get_count(counter: tardigrade.Actor<CounterAtoms>) -> i64
+    fails { atoms.ReadError }
+{
+    counter.read(counter.atoms.count)?
+}
+
+priv fn drain_effects(
+    mut actor: tardigrade.Actor<CounterAtoms>,
+) -> () needs { Notify, tardigrade.services.EventLog, std.sys.Stdio } {
+    let pending = actor.pending_effects()
+    for i in 0..pending.len() {
+        let p = pending[i]
+        if p.name == "notify" {
+            let r_opt: Option<NotifyPayload> = try {
+                let reader = bind.reader(p.payload.view_of())?
+                Option.Some(bind.Pack.unpack(p.payload.view_of(), mut reader)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+            if r_opt is .Some(np) {
+                println("  executing effect (seq=${p.pos.seq}, atom=${p.pos.atom}, port=${p.pos.port})")
+                Notify.send(np.count)
+                let _ = try { let _ = actor.settle_only(p.pos)? } catch { _ => () }
+            }
+        }
+    }
+}
+
+pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { tardigrade.services.EventLogError } {
+    let db_path: str = std.sys.Env.var("COUNTER_DB") ?? "/tmp/tardigrade_counter.db"
+    provide { NotifyLive, tardigrade.platform.native.SqliteEventLog(db_path) } {
+        let actor_res = try { tardigrade.Actor.wake(Counter {})? }
+        let .Ok(actor) = move actor_res else {
+            println("failed to wake actor")
+            return
+        }
+
+        let before = try { get_count(actor)? } catch { _ => -1 }
+        println("woke actor at seq=${actor.log_seq()} -> count=$before, pending=${actor.pending_effects().len()}")
+
+        let after = try { increment(mut actor)? } catch { _ => -1 }
+        drain_effects(mut actor)
+
+        if after % 2 == 0 {
+            let _ = try { actor.checkpoint()? } catch { _ => () }
+            println("saved checkpoint at seq=${actor.log_seq()}")
+        }
+        println("after increment -> count=$after, log_seq=${actor.log_seq()}, pending=${actor.pending_effects().len()}")
+    }
+}

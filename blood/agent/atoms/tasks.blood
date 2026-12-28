@@ -1,0 +1,101 @@
+namespace tardigrade.agent
+
+/// TaskRequest is the effect payload for one asynchronous background Task.
+@derive(bind.Pack)
+pub struct TaskRequest {
+    pub task: Task,
+}
+
+impl tardigrade.Command for TaskRequest {
+    fn name() -> str { "task" }
+}
+
+/// TasksReducer maintains durable TaskRecord entries on port "tasks".
+pub struct TasksReducer {}
+
+impl tardigrade.Reduce<Vec<TaskRecord>, TaskEvent> for TasksReducer {
+    fn reduce(records: Vec<TaskRecord>, ev: TaskEvent) -> Vec<TaskRecord> {
+        let out: Vec<TaskRecord> = Vec.new<TaskRecord>()
+        match ev {
+            .TaskStarted { task } => {
+                let replaced: bool = false
+                for i in 0..records.len() {
+                    if records[i].task.id == task.id {
+                        out.push(TaskRecord {
+                            task: task.clone(),
+                            status: TaskStatus.Running,
+                        })
+                        replaced = true
+                    } else {
+                        out.push(records[i].clone())
+                    }
+                }
+                if !replaced {
+                    out.push(TaskRecord {
+                        task: task.clone(),
+                        status: TaskStatus.Running,
+                    })
+                }
+            },
+            .TaskCompleted { id, output } => {
+                for i in 0..records.len() {
+                    if records[i].task.id == id {
+                        out.push(TaskRecord {
+                            task: records[i].task.clone(),
+                            status: TaskStatus.Completed { output: output.clone() },
+                        })
+                    } else {
+                        out.push(records[i].clone())
+                    }
+                }
+            },
+            .TaskCancelled { id } => {
+                for i in 0..records.len() {
+                    if records[i].task.id == id {
+                        out.push(TaskRecord {
+                            task: records[i].task.clone(),
+                            status: TaskStatus.Cancelled,
+                        })
+                    } else {
+                        out.push(records[i].clone())
+                    }
+                }
+            },
+        }
+        out
+    }
+}
+
+/// TasksEffect proposes one background effect per Running task, keyed by `task.id`.
+/// Background tasks do not gate InferEffect, so the foreground turn continues immediately.
+pub struct TasksEffect {}
+
+impl tardigrade.Effect<Vec<TaskRecord>, u64> for TasksEffect {
+    fn compute(records: Vec<TaskRecord>) -> tardigrade.Output<u64> {
+        let specs: Vec<tardigrade.Cmd> = Vec.new<tardigrade.Cmd>()
+        let running: u64 = 0
+        for i in 0..records.len() {
+            if records[i].status is .Running {
+                let port: str = records[i].task.id.clone()
+                specs.push(tardigrade.Cmd.of(port, TaskRequest {
+                    task: records[i].task.clone(),
+                }))
+                running = running + 1
+            }
+        }
+        tardigrade.Output.commands(running, move specs)
+    }
+}
+
+/// TaskAtoms bundles the background tasks reducer state and running count.
+pub struct TaskAtoms {
+    pub tasks: tardigrade.State<Vec<TaskRecord>, TaskEvent>,
+    pub running_tasks: atoms.Atom<u64>,
+}
+
+/// tasks_atoms registers the background tasks reducer and its TasksEffect atom.
+pub fn tasks_atoms(mut g: tardigrade.Graph) -> TaskAtoms {
+    let tasks = g.reduce("tasks", Vec.new<TaskRecord>(), TasksReducer {})
+    let running_tasks = g.effect("tasks", tasks, TasksEffect {})
+    TaskAtoms { tasks, running_tasks }
+}

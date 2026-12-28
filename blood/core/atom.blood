@@ -1,0 +1,68 @@
+namespace tardigrade
+
+/// Graph layers durable event ports, effect atoms, and checkpoints onto atoms.Store.
+pub struct Graph {
+    store: atoms.Store,
+    subs: Vec<Subscription>,
+    effects: Vec<EffectSlot>,
+    log_seq: u64,
+}
+
+/// Graph.new creates an empty durable reactive graph.
+pub fn Graph.new() -> Graph {
+    Graph {
+        store: atoms.Store.new(),
+        subs: Vec.new<Subscription>(),
+        effects: Vec.new<EffectSlot>(),
+        log_seq: 0,
+    }
+}
+
+/// Graph.len returns the number of atom nodes registered in the graph.
+pub fn Graph.len(g: Graph) -> u64 {
+    g.store.len()
+}
+
+/// Graph.constant registers a root atom with an initial packed value.
+pub fn Graph.constant<T: bind.Pack>(mut g: Graph, value: T) -> atoms.Atom<T> {
+    g.store.constant(value)
+}
+
+/// Graph.read unpacks and returns the current value stored for an atom, state, or tuple of inputs.
+pub fn Graph.read<I: atoms.Inputs<T>, T>(g: Graph, target: I) -> T fails { atoms.ReadError } {
+    let ids: Vec<u32> = Vec.new<u32>()
+    atoms.Inputs.collect_ids<I>(target, mut ids)
+    let at: u64 = 0
+    atoms.Inputs.read<I>(g.store, ids.view_of(), mut at)?
+}
+
+/// Graph.set updates a root atom and propagates changes across derived and effect atoms.
+pub fn Graph.set<T: bind.Pack>(mut g: Graph, atom: atoms.Atom<T>, value: T) -> bool {
+    let packed: buf<u8> = atoms.pack(value)
+    if !g.store.set_raw(atom.id, move packed) {
+        return false
+    }
+    let n: u64 = g.store.len()
+    let dirty: Vec<bool> = Vec.new<bool>()
+    for _i in 0..n { dirty.push(false) }
+    let idx: u64 = atom.id.to_u64()
+    dirty[idx] = true
+    propagate_graph(mut g, mut dirty, idx + 1)
+    true
+}
+
+/// Graph.derive registers a derived atom computed from one or more upstream atoms.
+pub fn Graph.derive<I: atoms.Inputs<In>, In, Out: bind.Pack, D: atoms.Derive<In, Out>>(
+    mut g: Graph,
+    inputs: I,
+    _derive: D,
+) -> atoms.Atom<Out> {
+    g.store.derive<I, In, Out, D>(inputs)
+}
+
+priv fn propagate_graph(mut g: Graph, mut dirty: Vec<bool>, start: u64) {
+    let log_seq: u64 = g.log_seq
+    g.store.propagate_with(mut dirty, start, |mut st: atoms.Store, nid: u32| -> bool {
+        eval_effect_slot(mut st, mut g.effects, nid, log_seq)
+    })
+}

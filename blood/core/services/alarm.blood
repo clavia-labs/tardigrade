@@ -1,0 +1,52 @@
+namespace tardigrade.services
+
+/// AlarmError reports a failure from an Alarm host layer.
+@derive(Eq, Show)
+pub struct AlarmError {
+    pub message: str,
+}
+
+/// Alarm is the shareable single-slot multiplexed alarm capability.
+/// Hosts back this with a native timer, virtual test clock, or Cloudflare DO `setAlarm`.
+pub shareable service Alarm {
+    fn set(fire_at_ms: u64) -> () fails { AlarmError }
+    fn clear() -> () fails { AlarmError }
+    fn scheduled() -> Option<u64> fails { AlarmError }
+}
+
+priv struct MemoryAlarmState {
+    fire_at_ms: Option<u64>,
+}
+
+priv fn release_alarm_state(
+    move s: std.sync.Shared<std.sync.Mutex<MemoryAlarmState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// MemoryAlarm is an in-memory single-slot Alarm layer for tests and model checking.
+pub layer MemoryAlarm: Alarm {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryAlarmState>> =
+        std.sync.Shared.new_mutex<MemoryAlarmState>(MemoryAlarmState {
+            fire_at_ms: Option.None,
+        })
+    defer release_alarm_state(move state)
+
+    fn set(fire_at_ms: u64) -> () {
+        state.with_mutex(|mut st: MemoryAlarmState| {
+            st.fire_at_ms = Option.Some(fire_at_ms)
+        })
+    }
+
+    fn clear() -> () {
+        state.with_mutex(|mut st: MemoryAlarmState| {
+            st.fire_at_ms = Option.None
+        })
+    }
+
+    fn scheduled() -> Option<u64> {
+        state.with_mutex(|mut st: MemoryAlarmState| -> Option<u64> {
+            st.fire_at_ms
+        })
+    }
+}

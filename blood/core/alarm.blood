@@ -1,0 +1,101 @@
+namespace tardigrade
+
+/// DEFAULT_WATCHDOG_LEASE_MS is the default liveness watchdog lease duration in milliseconds (1 minute).
+pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
+
+/// AlarmRequest is the effect payload for a durable timer firing at absolute epoch `fire_at_ms`.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct AlarmRequest {
+    pub fire_at_ms: u64,
+}
+
+impl Command for AlarmRequest {
+    fn name() -> str { "alarm" }
+}
+
+priv fn decode_alarm_ms(payload: [u8]) -> Option<u64> {
+    let req_opt: Option<AlarmRequest> = try {
+        let r: bind.Reader = bind.reader(payload)?
+        Option.Some(bind.Pack.unpack(payload, mut r)?)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+    match req_opt {
+        .Some(req) => Option.Some(req.fire_at_ms),
+        .None => Option.None,
+    }
+}
+
+/// Graph.next_alarm_ms returns the earliest `fire_at_ms` across all unsettled active "alarm" effects.
+pub fn Graph.next_alarm_ms(g: Graph) -> Option<u64> {
+    let earliest: Option<u64> = Option.None
+    for i in 0..g.effects.len() {
+        for j in 0..g.effects[i].active.len() {
+            let eff = g.effects[i].active[j]
+            if !eff.settled && eff.name == "alarm" {
+                if decode_alarm_ms(eff.payload.view_of()) is .Some(ms) {
+                    earliest = match earliest {
+                        .Some(cur) => if ms < cur { Option.Some(ms) } else { Option.Some(cur) },
+                        .None => Option.Some(ms),
+                    }
+                }
+            }
+        }
+    }
+    earliest
+}
+
+/// Graph.due_alarms returns all unsettled active "alarm" effects with `fire_at_ms <= now_ms`.
+pub fn Graph.due_alarms(g: Graph, now_ms: u64) -> Vec<PendingEffect> {
+    let out: Vec<PendingEffect> = Vec.new<PendingEffect>()
+    for i in 0..g.effects.len() {
+        for j in 0..g.effects[i].active.len() {
+            let eff = g.effects[i].active[j]
+            if !eff.settled && eff.name == "alarm" {
+                if decode_alarm_ms(eff.payload.view_of()) is .Some(ms) {
+                    if ms <= now_ms {
+                        out.push(PendingEffect {
+                            pos: eff.pos.clone(),
+                            name: eff.name.clone(),
+                            payload: eff.payload.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Actor.next_alarm_ms returns the earliest `fire_at_ms` across all unsettled active "alarm" effects.
+pub fn Actor.next_alarm_ms<A>(a: Actor<A>) -> Option<u64> {
+    a.graph.next_alarm_ms()
+}
+
+/// Actor.due_alarms returns all unsettled active "alarm" effects with `fire_at_ms <= now_ms`.
+pub fn Actor.due_alarms<A>(a: Actor<A>, now_ms: u64) -> Vec<PendingEffect> {
+    a.graph.due_alarms(now_ms)
+}
+
+/// Actor.sync_alarm multiplexes `watchdog_ms` and `a.next_alarm_ms()` into the single host Alarm slot.
+/// Sets the host alarm to the earliest deadline, or clears it when neither is present.
+pub fn Actor.sync_alarm<A>(
+    a: Actor<A>,
+    watchdog_ms: Option<u64>,
+) -> Option<u64>
+    needs { tardigrade.services.Alarm }
+    fails { tardigrade.services.AlarmError }
+{
+    let domain_ms: Option<u64> = a.next_alarm_ms()
+    let target: Option<u64> = match (watchdog_ms, domain_ms) {
+        (.Some(w), .Some(d)) => Option.Some(if w < d { w } else { d }),
+        (.Some(w), .None) => Option.Some(w),
+        (.None, .Some(d)) => Option.Some(d),
+        (.None, .None) => Option.None,
+    }
+    match target {
+        .Some(ms) => tardigrade.services.Alarm.set(ms)?,
+        .None => tardigrade.services.Alarm.clear()?,
+    }
+    target
+}

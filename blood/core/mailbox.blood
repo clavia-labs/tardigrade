@@ -1,0 +1,201 @@
+namespace tardigrade
+
+/// Inbox carries external commands, alarm wake-ups, and completed effect outcomes into a live Actor loop.
+pub enum Inbox<M> {
+    Command { cmd: M },
+    EffectDone { pos: EffectPos, outcome: EffectOutcome },
+    AlarmDue,
+    Stop,
+}
+
+/// LoopConfig controls runtime policies for `Actor.run_loop`.
+@derive(Copy, Eq, Show)
+pub struct LoopConfig {
+    pub checkpoint_on_idle: bool = true,
+    pub watchdog_lease_ms: u64 = DEFAULT_WATCHDOG_LEASE_MS,
+    pub effect_timeout_ms: u64 = 0,
+}
+
+priv linear struct WorkItem {
+    pending: PendingEffect,
+    source: std.tasks.CancelSource,
+    timeout_ms: u64,
+}
+
+priv linear struct WorkerEntry {
+    pos: EffectPos,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv fn drop_work_item(move item: WorkItem) {
+    let WorkItem { pending: _, source, timeout_ms: _ } = move item
+    std.tasks.CancelSource.close(move source)
+}
+
+priv fn release_work_ch(move ch: std.sync.Channel<WorkItem>) {
+    ch.close_drain(|move item: WorkItem| {
+        let WorkItem { pending: _, source, timeout_ms: _ } = move item
+        std.tasks.CancelSource.close(move source)
+    })
+}
+
+priv fn join_worker(move workers: Vec<WorkerEntry>, pos: EffectPos) -> Vec<WorkerEntry> needs { std.tasks.Tasks } {
+    let kept: Vec<WorkerEntry> = Vec.new_linear<WorkerEntry>()
+    loop {
+        let popped = try { workers.pop_linear()? }
+        match move popped {
+            .Ok(w) => {
+                let WorkerEntry { pos: wpos, task } = move w
+                if wpos == pos {
+                    task.join_ok()
+                } else {
+                    kept.push_linear(WorkerEntry { pos: move wpos, task: move task })
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    Vec.drain_with<WorkerEntry>(move workers, |move w: WorkerEntry| {
+        let WorkerEntry { pos: _, task } = move w
+        task.join_ok()
+    })
+    kept
+}
+
+priv fn join_all_workers(move workers: Vec<WorkerEntry>) needs { std.tasks.Tasks } {
+    Vec.drain_with<WorkerEntry>(move workers, |move w: WorkerEntry| {
+        let WorkerEntry { pos: _, task } = move w
+        task.join_ok()
+    })
+}
+
+/// Effects is the shareable service invoked by `Actor.run_loop` inside forked tasks.
+/// Implement a layer for your actor (e.g. dispatching `Model`, `Tools`, or `http.Client`).
+pub shareable service Effects {
+    fn run(p: PendingEffect) -> EffectOutcome
+}
+
+priv fn run_one_effect<M: std.Portable + std.Shareable>(
+    work_ch: std.sync.Channel<WorkItem>,
+    inbox: std.sync.Channel<Inbox<M>>,
+) needs { std.tasks.Tasks, Effects } {
+    let item_res = try { work_ch.recv()? }
+    if move item_res is .Ok(item) {
+        let WorkItem { pending, source, timeout_ms } = move item
+        let done_pos: EffectPos = pending.pos.clone()
+        let outcome: EffectOutcome = run_under_cancel_timeout(move source, timeout_ms, || {
+            Effects.run(pending)
+        })
+        let _ = inbox.send(Inbox.EffectDone {
+            pos: move done_pos,
+            outcome: move outcome,
+        })
+    }
+}
+
+/// Actor.run_loop runs a non-blocking single-owner mailbox loop over `inbox`.
+///
+/// The loop owns `a` and `InFlight` exclusively (no locks around `Graph` or `EventLog`):
+/// 1. Dispatches any pending effects not yet in flight as forked tasks under `run_under_cancel`.
+/// 2. Receives external commands (`Inbox.Command`) and completed effects (`Inbox.EffectDone`).
+/// 3. After every command or settle, calls `in_flight.reconcile_actor(a)` to abort retracted work.
+/// 4. On `Inbox.Stop` or channel close, cancels and joins all remaining workers cleanly.
+pub fn Actor.run_loop<A, M: std.Portable + std.Shareable>(
+    mut a: Actor<A>,
+    inbox: std.sync.Channel<Inbox<M>>,
+    cfg: LoopConfig,
+    on_cmd: |mut Actor<A>, move M| -> (),
+    on_step: |Actor<A>| -> (),
+) -> ()
+    needs { std.tasks.Tasks, tardigrade.services.EventLog, tardigrade.services.Clock, tardigrade.services.Alarm, Effects }
+    fails { tardigrade.services.EventLogError, tardigrade.services.AlarmError }
+{
+    let work_ch: std.sync.Channel<WorkItem> = std.sync.Channel.unbounded<WorkItem>()
+    defer release_work_ch(move work_ch)
+
+    scope {
+        let in_flight: InFlight = InFlight.new()
+        let workers: Vec<WorkerEntry> = Vec.new_linear<WorkerEntry>()
+        defer {
+            work_ch.close()
+            in_flight.close_all()
+            join_all_workers(move workers)
+        }
+        let first_pass: bool = true
+
+        loop {
+            let pending: Vec<PendingEffect> = a.pending_effects()
+            for i in 0..pending.len() {
+                let p = pending[i]
+                if !in_flight.contains(p.pos) {
+                    let p_pos: EffectPos = p.pos.clone()
+                    let worker_src: std.tasks.CancelSource = in_flight.start(p_pos)
+                    let sent = work_ch.send(WorkItem {
+                        pending: PendingEffect {
+                            pos: p.pos.clone(),
+                            name: p.name.clone(),
+                            payload: p.payload.clone(),
+                        },
+                        source: move worker_src,
+                        timeout_ms: cfg.effect_timeout_ms,
+                    })
+                    match move sent {
+                        .Ok => {
+                            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                run_one_effect<M>(work_ch, inbox)
+                            }
+                            workers.push_linear(WorkerEntry { pos: move p_pos, task: move t })
+                        },
+                        .Err(err) => {
+                            match move err {
+                                .Full { item } | .Closed { item } => drop_work_item(move item),
+                            }
+                            in_flight.finish(p_pos)
+                        },
+                    }
+                }
+            }
+
+            let watchdog_ms: Option<u64> = if cfg.watchdog_lease_ms > 0 && (pending.len() > 0 || in_flight.len() > 0) {
+                Option.Some(tardigrade.services.Clock.now_ms() + cfg.watchdog_lease_ms)
+            } else {
+                Option.None
+            }
+            let _ = a.sync_alarm(watchdog_ms)?
+
+            if !first_pass {
+                if cfg.checkpoint_on_idle && pending.len() == 0 && in_flight.len() == 0 {
+                    a.checkpoint()?
+                }
+                on_step(a)
+            }
+            first_pass = false
+
+            let msg_res = try { inbox.recv()? }
+            let .Ok(msg) = move msg_res else { break }
+
+            match move msg {
+                .Stop => break,
+                .AlarmDue => {},
+                .Command { cmd } => {
+                    on_cmd(mut a, move cmd)
+                },
+                .EffectDone { pos, outcome } => {
+                    in_flight.finish(pos)
+                    workers = join_worker(move workers, pos)
+                    match move outcome {
+                        .SettleOnly { pos: spos } => {
+                            let _ = a.settle_only(spos)?
+                        },
+                        .SettleEvent { pos: spos, port, name, payload } => {
+                            let _ = a.settle_raw(spos, move port, move name, move payload)?
+                        },
+                        .Ignore => {},
+                    }
+                },
+            }
+
+            let _ = in_flight.reconcile_actor(a)
+        }
+    }
+}

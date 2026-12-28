@@ -1,0 +1,58 @@
+namespace tardigrade.agent
+
+/// ToolRequest is the effect payload for one parallel tool invocation.
+@derive(bind.Pack)
+pub struct ToolRequest {
+    pub call: ToolCall,
+}
+
+impl tardigrade.Command for ToolRequest {
+    fn name() -> str { "tool" }
+}
+
+/// PendingToolsReducer tracks unsettled tool calls directly from the "messages" event stream in O(1).
+pub struct PendingToolsReducer {}
+
+impl tardigrade.Reduce<Vec<ToolCall>, Event> for PendingToolsReducer {
+    fn reduce(pending: Vec<ToolCall>, ev: Event) -> Vec<ToolCall> {
+        match ev {
+            .MessageReceived { .. } | .UserPartsReceived { .. } => Vec.new<ToolCall>(),
+            .ModelReturned { tool_calls, .. } => tool_calls.clone(),
+            .ToolReturned { call_id, .. } => {
+                let out: Vec<ToolCall> = Vec.new<ToolCall>()
+                for i in 0..pending.len() {
+                    if pending[i].id != call_id {
+                        out.push(pending[i].clone())
+                    }
+                }
+                out
+            },
+            .TurnCancelled => Vec.new<ToolCall>(),
+        }
+    }
+}
+
+/// ToolsEffect proposes one concurrent effect per pending tool call, keyed by `call.id`.
+pub struct ToolsEffect {}
+
+impl tardigrade.Effect<Vec<ToolCall>, u64> for ToolsEffect {
+    fn compute(calls: Vec<ToolCall>) -> tardigrade.Output<u64> {
+        let count: u64 = calls.len()
+        let specs: Vec<tardigrade.Cmd> = Vec.new<tardigrade.Cmd>()
+        for i in 0..count {
+            let port: str = calls[i].id.clone()
+            specs.push(tardigrade.Cmd.of(port, ToolRequest { call: calls[i].clone() }))
+        }
+        tardigrade.Output.commands(count, move specs)
+    }
+}
+
+/// tools_atoms registers the pending_tools projection on port "messages"
+/// and the parallel tools effect atom reading it.
+pub fn tools_atoms(
+    mut g: tardigrade.Graph,
+) -> (atoms.Atom<Vec<ToolCall>>, atoms.Atom<u64>) {
+    let pending = g.reduce("messages", Vec.new<ToolCall>(), PendingToolsReducer {})
+    let effect_atom = g.effect("tools", pending, ToolsEffect {})
+    (pending.atom, effect_atom)
+}

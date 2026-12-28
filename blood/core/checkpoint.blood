@@ -1,0 +1,89 @@
+namespace tardigrade
+
+/// CheckpointEffect is a single active effect stored inside a Checkpoint.
+@derive(bind.Pack)
+pub struct CheckpointEffect {
+    pub pos: EffectPos,
+    pub name: str,
+    pub payload: buf<u8>,
+    pub settled: bool,
+}
+
+/// CheckpointSlot stores the active effects for one effect atom at a checkpoint.
+@derive(bind.Pack)
+pub struct CheckpointSlot {
+    pub atom: str,
+    pub active: Vec<CheckpointEffect>,
+}
+
+/// Checkpoint is a serializable O(active effects) snapshot of Graph state at a specific `seq`.
+@derive(bind.Pack)
+pub struct Checkpoint {
+    pub seq: u64,
+    pub values: Vec<buf<u8>>,
+    pub effects: Vec<CheckpointSlot>,
+}
+
+/// Graph.checkpoint captures a canonical snapshot of all nodes and active effects.
+pub fn Graph.checkpoint(g: Graph) -> Checkpoint {
+    let values: Vec<buf<u8>> = g.store.snapshot()
+
+    let effects: Vec<CheckpointSlot> = Vec.new<CheckpointSlot>()
+    for i in 0..g.effects.len() {
+        let active: Vec<CheckpointEffect> = Vec.new<CheckpointEffect>()
+        for j in 0..g.effects[i].active.len() {
+            active.push(CheckpointEffect {
+                pos: g.effects[i].active[j].pos.clone(),
+                name: g.effects[i].active[j].name.clone(),
+                payload: g.effects[i].active[j].payload.clone(),
+                settled: g.effects[i].active[j].settled,
+            })
+        }
+        effects.push(CheckpointSlot {
+            atom: g.effects[i].atom.clone(),
+            active: move active,
+        })
+    }
+
+    Checkpoint {
+        seq: g.log_seq,
+        values: move values,
+        effects: move effects,
+    }
+}
+
+/// Graph.restore hydrates `g` from `cp` when the graph shape matches, returning `false`
+/// if the actor layout changed so the caller can fall back to full event-log replay.
+pub fn Graph.restore(mut g: Graph, cp: Checkpoint) -> bool {
+    if cp.values.len() != g.store.len() {
+        return false
+    }
+    if cp.effects.len() != g.effects.len() {
+        return false
+    }
+    for i in 0..g.effects.len() {
+        if cp.effects[i].atom != g.effects[i].atom {
+            return false
+        }
+    }
+
+    if !g.store.restore(cp.values.view_of()) {
+        return false
+    }
+
+    for i in 0..g.effects.len() {
+        let active: Vec<ActiveEffect> = Vec.new<ActiveEffect>()
+        for j in 0..cp.effects[i].active.len() {
+            active.push(ActiveEffect {
+                pos: cp.effects[i].active[j].pos.clone(),
+                name: cp.effects[i].active[j].name.clone(),
+                payload: cp.effects[i].active[j].payload.clone(),
+                settled: cp.effects[i].active[j].settled,
+            })
+        }
+        g.effects[i].active = move active
+    }
+
+    g.log_seq = cp.seq
+    true
+}

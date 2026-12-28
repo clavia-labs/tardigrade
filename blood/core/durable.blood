@@ -1,0 +1,165 @@
+namespace tardigrade
+
+/// Event supplies a human-readable domain event name for log records.
+pub trait Event {
+    fn name(ev: Self) -> str
+}
+
+/// Input is a typed handle referencing a named input port on a Graph.
+@derive(Copy, Eq)
+pub struct Input<E> {
+    pub id: u32,
+}
+
+/// EventRecord is a single serialized entry in the append-only event log.
+@derive(bind.Pack)
+pub struct EventRecord {
+    pub port: str,
+    pub name: str,
+    pub payload: buf<u8>,
+    pub settles: Option<EffectPos>,
+}
+
+/// Reduce folds incoming events of type `E` into persistent atom state.
+pub trait Reduce<State, E> {
+    fn reduce(state: State, event: E) -> State
+}
+
+priv struct Subscription {
+    node_id: u32,
+    port: str,
+    apply: fn(mut atoms.Store, u32, [u8]) -> bool,
+}
+
+priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Reduce<State, E>>(
+    mut s: atoms.Store,
+    node_id: u32,
+    payload: [u8],
+) -> bool {
+    let maybe_state: Option<State> = try {
+        Option.Some(s.read_id<State>(node_id)?)
+    } catch {
+        atoms.ReadError.TooLarge { .. } | atoms.ReadError.Malformed { .. } => Option.None,
+    }
+    let .Some(state) = maybe_state else { return false }
+
+    let maybe_event: Option<E> = try {
+        Option.Some(atoms.unpack<E>(payload)?)
+    } catch {
+        atoms.ReadError.TooLarge { .. } | atoms.ReadError.Malformed { .. } => Option.None,
+    }
+    let .Some(event) = maybe_event else { return false }
+
+    let next: State = Reduce.reduce<R>(state, event)
+    let packed: buf<u8> = atoms.pack(next)
+    s.set_raw(node_id, move packed)
+}
+
+/// State pairs a reducer's readout Atom and typed event Input into one handle.
+@derive(Copy, Eq)
+pub struct State<S, E> {
+    pub atom: atoms.Atom<S>,
+    pub input: Input<E>,
+}
+
+impl<S: bind.Pack, E> atoms.Inputs<S> for State<S, E> {
+    fn collect_ids(s: State<S, E>, mut out: Vec<u32>) {
+        out.push(s.atom.id)
+    }
+
+    fn read(st: atoms.Store, ids: [u32], mut at: u64) -> S fails { atoms.ReadError } {
+        atoms.Inputs.read<atoms.Atom<S>>(st, ids, mut at)?
+    }
+}
+
+/// Graph.reduce registers a reducer on input `port` initialized to `initial`,
+/// returning its combined `State<S, E>` handle.
+pub fn Graph.reduce<S: bind.Pack, E: bind.Pack, R: Reduce<S, E>>(
+    mut g: Graph,
+    port: str,
+    initial: S,
+    _reducer: R,
+) -> State<S, E> {
+    let handle: atoms.Atom<S> = g.store.source(initial)
+    let node_id: u32 = handle.id
+    let sub_id: u32 = g.subs.len().to_u32()
+    g.subs.push(Subscription {
+        node_id,
+        port: port.clone(),
+        apply: { (mut st: atoms.Store, nid: u32, bytes: [u8]) -> bool =>
+            apply_durable<S, E, R>(mut st, nid, bytes)
+        },
+    })
+    State { atom: handle, input: Input { id: sub_id } }
+}
+
+/// Graph.apply delivers one raw event (and optional settle receipt) atomically,
+/// advancing `log_seq` by 1 and propagating changes in a single topological pass.
+pub fn Graph.apply(
+    mut g: Graph,
+    port: str,
+    payload: [u8],
+    settles: Option<EffectPos>,
+) -> bool {
+    g.log_seq = g.log_seq + 1
+    if settles is .Some(pos) {
+        if !mark_settled(mut g, pos) {
+            return false
+        }
+    }
+    if port == "" {
+        return false
+    }
+
+    let node_count: u64 = g.store.len()
+    let dirty: Vec<bool> = Vec.new<bool>()
+    for _i in 0..node_count { dirty.push(false) }
+
+    let changed: bool = false
+    let first_changed: u64 = node_count
+    let sub_count: u64 = g.subs.len()
+    for i in 0..sub_count {
+        if g.subs[i].port == port {
+            let nid: u32 = g.subs[i].node_id
+            let apply_fn: fn(mut atoms.Store, u32, [u8]) -> bool = g.subs[i].apply
+            if apply_fn(mut g.store, nid, payload) {
+                let idx: u64 = nid.to_u64()
+                dirty[idx] = true
+                if idx < first_changed {
+                    first_changed = idx
+                }
+                changed = true
+            }
+        }
+    }
+
+    if changed {
+        propagate_graph(mut g, mut dirty, first_changed + 1)
+    }
+    changed
+}
+
+/// Graph.send packs a domain event, delivers it to `state`, and returns its EventRecord.
+pub fn Graph.send<S, E: Event + bind.Pack>(mut g: Graph, state: State<S, E>, event: E) -> EventRecord {
+    let port: str = g.subs[state.input.id.to_u64()].port.clone()
+    let name: str = Event.name<E>(event)
+    let payload: buf<u8> = atoms.pack(event)
+    let _ = g.apply(port, payload.view_of(), Option.None)
+    EventRecord {
+        port: move port,
+        name: move name,
+        payload: move payload,
+        settles: Option.None,
+    }
+}
+
+/// Graph.replay rebuilds state and settled effects by applying a slice of EventRecords in order.
+pub fn Graph.replay(mut g: Graph, records: [EventRecord]) {
+    for i in 0..records.len() {
+        let _ = g.apply(
+            records[i].port,
+            records[i].payload.view_of(),
+            records[i].settles.clone(),
+        )
+    }
+}

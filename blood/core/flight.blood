@@ -1,0 +1,145 @@
+namespace tardigrade
+
+/// FlightEntry pairs one in-flight EffectPos with its native Blood CancelSource.
+priv linear struct FlightEntry {
+    pos: EffectPos,
+    source: std.tasks.CancelSource,
+}
+
+/// InFlight tracks currently executing effects and their type-erased cancellation handles.
+/// Ephemeral (never checkpointed): live tasks and sockets die with the process.
+pub linear struct InFlight {
+    entries: Vec<FlightEntry>,
+}
+
+/// InFlight.new creates an empty in-flight effect registry.
+pub fn InFlight.new() -> InFlight {
+    InFlight { entries: Vec.new_linear<FlightEntry>() }
+}
+
+/// InFlight.len returns the number of currently tracked in-flight effects.
+pub fn InFlight.len(f: InFlight) -> u64 {
+    f.entries.len()
+}
+
+/// InFlight.contains reports whether `pos` is currently tracked as in flight.
+pub fn InFlight.contains(f: InFlight, pos: EffectPos) -> bool {
+    for i in 0..f.entries.len() {
+        if f.entries[i].pos == pos {
+            return true
+        }
+    }
+    false
+}
+
+/// InFlight.start registers `pos` with a fresh CancelSource and returns a shared handle
+/// for the worker task to bind to its scope via `run_under_cancel`.
+pub fn InFlight.start(mut f: InFlight, pos: EffectPos) -> std.tasks.CancelSource {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let worker_src: std.tasks.CancelSource = src.share()
+    f.entries.push_linear(FlightEntry { pos: pos.clone(), source: move src })
+    move worker_src
+}
+
+/// InFlight.reconcile cancels and removes every in-flight effect that is no longer active
+/// in `g`, returning the number of cancelled effects.
+pub fn InFlight.reconcile(mut f: InFlight, g: Graph) -> u64 {
+    let cancelled: u64 = 0
+    let kept: Vec<FlightEntry> = Vec.new_linear<FlightEntry>()
+    let old: Vec<FlightEntry> = std.mem.replace<Vec<FlightEntry>>(
+        mut f.entries,
+        Vec.new_linear<FlightEntry>(),
+    )
+    Vec.drain_with<FlightEntry>(move old, |move entry: FlightEntry| {
+        let FlightEntry { pos, source } = move entry
+        if g.is_active(pos) {
+            kept.push_linear(FlightEntry { pos: move pos, source: move source })
+        } else {
+            source.cancel()
+            std.tasks.CancelSource.close(move source)
+            cancelled = cancelled + 1
+        }
+    })
+    let empty: Vec<FlightEntry> = std.mem.replace<Vec<FlightEntry>>(mut f.entries, move kept)
+    Vec.drain_with<FlightEntry>(move empty, |move entry: FlightEntry| {
+        let FlightEntry { pos: _, source } = move entry
+        std.tasks.CancelSource.close(move source)
+    })
+    cancelled
+}
+
+/// InFlight.reconcile_actor cancels and removes every in-flight effect no longer active in `a`.
+pub fn InFlight.reconcile_actor<A>(mut f: InFlight, a: Actor<A>) -> u64 {
+    f.reconcile(a.graph)
+}
+
+/// InFlight.finish removes and closes the cancellation handle for a completed effect `pos`.
+pub fn InFlight.finish(mut f: InFlight, pos: EffectPos) {
+    let kept: Vec<FlightEntry> = Vec.new_linear<FlightEntry>()
+    let old: Vec<FlightEntry> = std.mem.replace<Vec<FlightEntry>>(
+        mut f.entries,
+        Vec.new_linear<FlightEntry>(),
+    )
+    Vec.drain_with<FlightEntry>(move old, |move entry: FlightEntry| {
+        let FlightEntry { pos: epos, source } = move entry
+        if epos == pos {
+            std.tasks.CancelSource.close(move source)
+        } else {
+            kept.push_linear(FlightEntry { pos: move epos, source: move source })
+        }
+    })
+    let empty: Vec<FlightEntry> = std.mem.replace<Vec<FlightEntry>>(mut f.entries, move kept)
+    Vec.drain_with<FlightEntry>(move empty, |move entry: FlightEntry| {
+        let FlightEntry { pos: _, source } = move entry
+        std.tasks.CancelSource.close(move source)
+    })
+}
+
+/// InFlight.close_all cancels and closes every remaining in-flight handle on shutdown.
+pub fn InFlight.close_all(move f: InFlight) {
+    let InFlight { entries } = move f
+    Vec.drain_with<FlightEntry>(move entries, |move entry: FlightEntry| {
+        let FlightEntry { pos: _, source } = move entry
+        source.cancel()
+        std.tasks.CancelSource.close(move source)
+    })
+}
+
+/// run_under_cancel executes `body` inside a Blood task scope wired to `source`.
+/// When `source.cancel()` fires, the scope (including `http.Client` calls, `std.tasks.sleep`,
+/// `scope_cancelled()`, and any forked child tool tasks) is cancelled immediately.
+@inline
+pub fn run_under_cancel<R>(
+    move source: std.tasks.CancelSource,
+    body: || -> R,
+) -> R needs { std.tasks.Tasks } {
+    run_under_cancel_timeout(move source, 0u64, body)
+}
+
+/// run_under_cancel_timeout executes `body` inside a Blood task scope wired to `source` and an
+/// optional in-memory deadline `timeout_ms` (`0` disables the timeout). One watcher task parks
+/// with zero CPU until either `source.cancel()` fires or `timeout_ms` elapses.
+@inline
+pub fn run_under_cancel_timeout<R>(
+    move source: std.tasks.CancelSource,
+    timeout_ms: u64,
+    body: || -> R,
+) -> R needs { std.tasks.Tasks } {
+    defer std.tasks.CancelSource.close(move source)
+    scope {
+        let scope_tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let watcher = fork {
+            let src_tok: std.tasks.CancelToken = source.token()
+            if timeout_ms > 0u64 {
+                let _ = src_tok.wait_timeout(timeout_ms * 1_000_000u64)
+            } else {
+                src_tok.wait()
+            }
+            scope_tok.cancel()
+        }
+        let res: R = body()
+        source.cancel()
+        watcher.join_ok()
+        res
+    }
+}

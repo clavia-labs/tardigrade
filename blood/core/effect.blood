@@ -1,0 +1,283 @@
+namespace tardigrade
+
+/// EffectPos is the 3D coordinate `(seq, atom, port)` uniquely locating one IO across time.
+@derive(Eq, bind.Pack)
+pub struct EffectPos {
+    pub seq: u64,
+    pub atom: str,
+    pub port: str,
+}
+
+/// Command identifies a serializable effect command type by its name.
+pub trait Command {
+    fn name() -> str
+}
+
+/// Cmd is a packed Command proposed by an effect atom before stamping its EffectPos.
+@derive(bind.Pack)
+pub struct Cmd {
+    pub port: str,
+    pub name: str,
+    pub payload: buf<u8>,
+}
+
+/// Cmd.of packs a Command value into a Cmd on `port`.
+pub fn Cmd.of<C: Command + bind.Pack>(port: str, cmd: C) -> Cmd {
+    Cmd {
+        port: port.clone(),
+        name: Command.name<C>(),
+        payload: atoms.pack(cmd),
+    }
+}
+
+/// Output is the pure output of an effect atom: its view value and proposed commands.
+pub struct Output<View> {
+    pub view: View,
+    pub commands: Vec<Cmd>,
+}
+
+/// Output.view returns a view with no proposed commands.
+pub fn Output.view<View>(move v: View) -> Output<View> {
+    Output { view: move v, commands: Vec.new<Cmd>() }
+}
+
+/// Output.command returns a view with one proposed Command on `port`.
+pub fn Output.command<View, C: Command + bind.Pack>(
+    move v: View,
+    port: str,
+    cmd: C,
+) -> Output<View> {
+    let list: Vec<Cmd> = Vec.new<Cmd>()
+    list.push(Cmd.of(port, cmd))
+    Output { view: move v, commands: move list }
+}
+
+/// Output.commands returns a view with a list of proposed Cmds.
+pub fn Output.commands<View>(move v: View, move cmds: Vec<Cmd>) -> Output<View> {
+    Output { view: move v, commands: move cmds }
+}
+
+/// Effect computes a view value and desired effects from upstream atom inputs.
+pub trait Effect<In, View> {
+    fn compute(input: In) -> Output<View>
+}
+
+/// PendingEffect is a stamped, unsettled IO waiting to be executed by the runtime.
+pub struct PendingEffect {
+    pub pos: EffectPos,
+    pub name: str,
+    pub payload: buf<u8>,
+}
+
+priv struct ActiveEffect {
+    pos: EffectPos,
+    name: str,
+    payload: buf<u8>,
+    settled: bool,
+}
+
+priv struct EffectSlot {
+    node_id: u32,
+    atom: str,
+    eval: fn(mut atoms.Store, mut EffectSlot, u64) -> bool,
+    active: Vec<ActiveEffect>,
+}
+
+priv fn find_effect_slot(effects: [EffectSlot], node_id: u32) -> Option<u64> {
+    for i in 0..effects.len() {
+        if effects[i].node_id == node_id {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn eval_effect_slot(
+    mut st: atoms.Store,
+    mut effects: Vec<EffectSlot>,
+    node_id: u32,
+    log_seq: u64,
+) -> bool {
+    if find_effect_slot(effects.view_of(), node_id) is .Some(slot_idx) {
+        let eval_fn: fn(mut atoms.Store, mut EffectSlot, u64) -> bool = effects[slot_idx].eval
+        return eval_fn(mut st, mut effects[slot_idx], log_seq)
+    }
+    false
+}
+
+/// Graph.is_active reports whether `pos` is currently in an active slot and unsettled.
+pub fn Graph.is_active(g: Graph, pos: EffectPos) -> bool {
+    for i in 0..g.effects.len() {
+        for j in 0..g.effects[i].active.len() {
+            if g.effects[i].active[j].pos == pos {
+                return !g.effects[i].active[j].settled
+            }
+        }
+    }
+    false
+}
+
+priv fn mark_settled(mut g: Graph, pos: EffectPos) -> bool {
+    for i in 0..g.effects.len() {
+        for j in 0..g.effects[i].active.len() {
+            if g.effects[i].active[j].pos == pos {
+                if g.effects[i].active[j].settled {
+                    return false
+                }
+                g.effects[i].active[j].settled = true
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn reconcile_active(
+    prev: [ActiveEffect],
+    move next: Vec<Cmd>,
+    atom: str,
+    log_seq: u64,
+) -> Vec<ActiveEffect> {
+    let out: Vec<ActiveEffect> = Vec.new<ActiveEffect>()
+    for spec in move next {
+        let kept_seq: Option<u64> = Option.None
+        let kept_settled: bool = false
+        for i in 0..prev.len() {
+            if prev[i].pos.port == spec.port
+                && prev[i].name == spec.name
+                && atoms.bytes_eq(prev[i].payload.view_of(), spec.payload.view_of())
+            {
+                kept_seq = Option.Some(prev[i].pos.seq)
+                kept_settled = prev[i].settled
+            }
+        }
+        let seq: u64 = match kept_seq {
+            .Some(s) => s,
+            .None => log_seq,
+        }
+        out.push(ActiveEffect {
+            pos: EffectPos { seq, atom: atom.clone(), port: move spec.port },
+            name: move spec.name,
+            payload: move spec.payload,
+            settled: kept_settled,
+        })
+    }
+    out
+}
+
+priv fn eval_effect<I: atoms.Inputs<In>, In, View: bind.Pack, E: Effect<In, View>>(
+    mut st: atoms.Store,
+    mut slot: EffectSlot,
+    log_seq: u64,
+) -> bool {
+    let inputs: Vec<u32> = st.inputs_of(slot.node_id)
+    let maybe_in: Option<In> = try {
+        let at: u64 = 0
+        Option.Some(atoms.Inputs.read<I>(st, inputs.view_of(), mut at)?)
+    } catch {
+        atoms.ReadError.TooLarge { .. } | atoms.ReadError.Malformed { .. } => Option.None,
+    }
+    let .Some(input) = maybe_in else { return false }
+
+    let out: Output<View> = Effect.compute<E>(input)
+    let Output { view, commands } = move out
+
+    let next_active: Vec<ActiveEffect> = reconcile_active(
+        slot.active.view_of(),
+        move commands,
+        slot.atom,
+        log_seq,
+    )
+    slot.active = move next_active
+
+    let packed: buf<u8> = atoms.pack(view)
+    st.set_raw(slot.node_id, move packed)
+}
+
+priv fn has_effect_atom(g: Graph, atom: str) -> bool {
+    for i in 0..g.effects.len() {
+        if g.effects[i].atom == atom {
+            return true
+        }
+    }
+    false
+}
+
+/// Graph.effect registers an effect atom with unique coordinate `atom` reading `inputs`.
+/// Duplicate `atom` names trap at construction.
+pub fn Graph.effect<I: atoms.Inputs<In>, In, View: bind.Pack, E: Effect<In, View>>(
+    mut g: Graph,
+    atom: str,
+    inputs: I,
+    _effect: E,
+) -> atoms.Atom<View> {
+    assert !has_effect_atom(g, atom)
+    let input_ids: Vec<u32> = Vec.new<u32>()
+    atoms.Inputs.collect_ids<I>(inputs, mut input_ids)
+    let node_id: u32 = g.store.add_custom(move input_ids)
+    let slot_idx: u64 = g.effects.len()
+    g.effects.push(EffectSlot {
+        node_id,
+        atom: atom.clone(),
+        eval: { (mut st: atoms.Store, mut sl: EffectSlot, seq: u64) -> bool =>
+            eval_effect<I, In, View, E>(mut st, mut sl, seq)
+        },
+        active: Vec.new<ActiveEffect>(),
+    })
+    let _ = eval_effect<I, In, View, E>(mut g.store, mut g.effects[slot_idx], g.log_seq)
+    atoms.Atom { id: node_id }
+}
+
+/// Graph.log_seq returns the current immutable event-log sequence number.
+pub fn Graph.log_seq(g: Graph) -> u64 {
+    g.log_seq
+}
+
+/// Graph.settle atomically marks `pos` settled and delivers a domain event to `state`.
+pub fn Graph.settle<S, E: Event + bind.Pack>(
+    mut g: Graph,
+    pos: EffectPos,
+    state: State<S, E>,
+    event: E,
+) -> EventRecord {
+    let port: str = g.subs[state.input.id.to_u64()].port.clone()
+    let name: str = Event.name<E>(event)
+    let payload: buf<u8> = atoms.pack(event)
+    let _ = g.apply(port, payload.view_of(), Option.Some(pos.clone()))
+    EventRecord {
+        port: move port,
+        name: move name,
+        payload: move payload,
+        settles: Option.Some(pos.clone()),
+    }
+}
+
+/// Graph.settle_only marks a fire-and-forget effect `pos` settled without emitting a domain event.
+pub fn Graph.settle_only(mut g: Graph, pos: EffectPos) -> EventRecord {
+    let empty: buf<u8> = std.buf.new<u8>()
+    let _ = g.apply("", empty.view_of(), Option.Some(pos.clone()))
+    EventRecord {
+        port: "",
+        name: "Settled",
+        payload: move empty,
+        settles: Option.Some(pos.clone()),
+    }
+}
+
+/// Graph.pending_effects returns all currently proposed effects that have not yet settled.
+pub fn Graph.pending_effects(g: Graph) -> Vec<PendingEffect> {
+    let out: Vec<PendingEffect> = Vec.new<PendingEffect>()
+    for i in 0..g.effects.len() {
+        let active_len: u64 = g.effects[i].active.len()
+        for j in 0..active_len {
+            if !g.effects[i].active[j].settled {
+                out.push(PendingEffect {
+                    pos: g.effects[i].active[j].pos.clone(),
+                    name: g.effects[i].active[j].name.clone(),
+                    payload: g.effects[i].active[j].payload.clone(),
+                })
+            }
+        }
+    }
+    out
+}

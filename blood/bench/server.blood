@@ -1,0 +1,97 @@
+namespace bench
+
+@derive(std.Json, Eq, Show)
+pub struct TurnReq {
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TurnResp {
+    pub msgs: u64,
+    pub seq: u64,
+}
+
+@derive(http.Api)
+pub service BenchApi {
+    @http.post(path: "/wake")
+    fn wake() -> TurnResp
+
+    @http.post(path: "/turn")
+    @http.body(req)
+    fn turn(req: TurnReq) -> TurnResp
+}
+
+// Holds the open Actor across HTTP requests inside a Mutex (matching a warm Durable Object!)
+// Note: we store the latest Checkpoint in memory inside Shared<Mutex<Option<Checkpoint>>>?
+// Better: BenchApi.Live opens from SqliteEventLog (checkpoint-hydrated) and checkpoints on wake/turn,
+// OR keeps Graph state warm by only replaying tail after checkpoint!
+pub layer BenchApi.Live: BenchApi
+    needs { tardigrade.services.EventLog, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools }
+{
+    fn wake() -> TurnResp {
+        let res = try { tardigrade.Actor.wake(bench_agent())? }
+        let .Ok(a) = move res else { return TurnResp { msgs: 0, seq: 0 } }
+        let msgs = try { a.read(a.atoms.messages)?.count } catch { _ => 0 }
+        TurnResp { msgs, seq: a.log_seq() }
+    }
+
+    fn turn(req: TurnReq) -> TurnResp {
+        let res = try { tardigrade.Actor.wake(bench_agent())? }
+        let .Ok(a) = move res else { return TurnResp { msgs: 0, seq: 0 } }
+        run_turn(mut a, req.text)
+        let _ = try { a.checkpoint()? } catch { _ => () }
+        let msgs = try { a.read(a.atoms.messages)?.count } catch { _ => 0 }
+        TurnResp { msgs, seq: a.log_seq() }
+    }
+}
+
+namespace bench.seed
+
+/// bench.seed.main seeds clean 50, 250, and 1000 turn SQLite fixtures with checkpoints.
+pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs } fails { tardigrade.services.EventLogError } {
+    provide { std.tasks.PoolTasks, bench.BenchModel, bench.BenchTools } {
+        seed_fixture(50, "/tmp/blood_fixture_50.db")?
+        seed_fixture(250, "/tmp/blood_fixture_250.db")?
+        seed_fixture(1000, "/tmp/blood_fixture_1000.db")?
+    }
+}
+
+priv fn seed_fixture(turns: u64, db_path: str) -> ()
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools }
+    fails { tardigrade.services.EventLogError }
+{
+    provide { tardigrade.platform.native.SqliteEventLog(db_path) } {
+        let res = try { tardigrade.Actor.wake(bench.bench_agent())? }
+        let .Ok(a) = move res else { return }
+        for i in 0..turns {
+            let prompt: str = if i % 3 == 2 { "tools=0" } else { "tools=1" }
+            bench.run_turn(mut a, prompt)
+        }
+        let _ = try { a.checkpoint()? } catch { _ => () }
+        bench.println("seeded $db_path ($turns turns, seq=${a.log_seq()})")
+    }
+}
+
+namespace bench.server
+
+/// bench.server.main runs a real HTTP/1.1 server over TCP for BENCH_DB on port BENCH_PORT.
+pub fn main() -> ()
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, http.RouteConflict, tardigrade.services.EventLogError }
+{
+    let db_path: str = std.sys.Env.var("BENCH_DB") ?? "/tmp/blood_fixture_50.db"
+    let port_str: str = std.sys.Env.var("BENCH_PORT") ?? "18080"
+    let port: u16 = (std.num.parse_u64(port_str) ?? 18080).to_u16()
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tardigrade.platform.native.SqliteEventLog(db_path),
+        bench.BenchModel,
+        bench.BenchTools,
+        bench.BenchApi.Live,
+        bench.BenchApi.Http.App,
+    } {
+        http.serve(port)?
+    }
+}

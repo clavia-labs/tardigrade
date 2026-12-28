@@ -1,0 +1,64 @@
+namespace tardigrade
+
+/// MethodStatus is the external state-machine status of an actor method call.
+@derive(Eq, bind.Pack)
+pub enum MethodStatus<Out, Err> {
+    Pending,
+    Completed { output: Out },
+    Failed { error: Err },
+}
+
+/// Method defines one pure external interaction on an Actor: how a call enters the
+/// reactive graph (`on_receive`) and how its status is derived from atom state (`result`).
+pub trait Method<Atoms, In, Out, Err> {
+    fn on_receive(atoms: Atoms, mut g: Graph, input: In) -> Vec<EventRecord>
+    fn result(atoms: Atoms, g: Graph, input: In) -> MethodStatus<Out, Err> fails { atoms.ReadError }
+}
+
+/// Actor.call invokes a Method (`on_receive` -> persist to EventLog -> `result`) on the actor.
+pub fn Actor.call<Atoms, In, Out, Err, M: Method<Atoms, In, Out, Err>>(
+    mut a: Actor<Atoms>,
+    _method: M,
+    input: In,
+) -> MethodStatus<Out, Err>
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError, atoms.ReadError }
+{
+    let records: Vec<EventRecord> = Method.on_receive<M>(a.atoms, mut a.graph, input)
+    for i in 0..records.len() {
+        tardigrade.services.EventLog.append(records[i])?
+    }
+    Method.result<M>(a.atoms, a.graph, input)?
+}
+
+/// Actor.observe evaluates a Method's `result` without emitting new events.
+pub fn Actor.observe<Atoms, In, Out, Err, M: Method<Atoms, In, Out, Err>>(
+    a: Actor<Atoms>,
+    _method: M,
+    input: In,
+) -> MethodStatus<Out, Err>
+    fails { atoms.ReadError }
+{
+    Method.result<M>(a.atoms, a.graph, input)?
+}
+
+/// CancellableMethod declares how cancelling an in-flight Method call enters the reactive graph.
+pub trait CancellableMethod<Atoms, In> {
+    fn on_cancel(atoms: Atoms, mut g: Graph, input: In) -> Vec<EventRecord>
+}
+
+/// Actor.cancel_call invokes a CancellableMethod's `on_cancel` and persists its EventRecords.
+/// Callers running live effects follow up with `InFlight.reconcile_actor` to abort retracted work.
+pub fn Actor.cancel_call<Atoms, In, M: CancellableMethod<Atoms, In>>(
+    mut a: Actor<Atoms>,
+    _method: M,
+    input: In,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    let records: Vec<EventRecord> = CancellableMethod.on_cancel<M>(a.atoms, mut a.graph, input)
+    for i in 0..records.len() {
+        tardigrade.services.EventLog.append(records[i])?
+    }
+}

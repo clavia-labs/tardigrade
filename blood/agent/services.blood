@@ -1,0 +1,23 @@
+namespace tardigrade.agent
+
+/// Model is the shareable LLM capability used by infer and compact effects.
+pub shareable service Model {
+    fn complete(messages: Vec<Message>) -> ModelReply fails { ModelError }
+    fn summarize(prior_summary: str, messages: Vec<Message>) -> str fails { ModelError }
+}
+
+/// Tools is the shareable tool execution capability used by parallel tool effects.
+pub shareable service Tools {
+    fn run(call: ToolCall) -> str
+}
+
+/// StreamSink receives incremental model deltas during streaming completions.
+/// Provide StreamSink.Noop for buffered runs, a live UI/SSE sink, or a durable stream layer.
+pub shareable service StreamSink {
+    fn emit(delta: StreamDelta)
+}
+
+/// StreamSink.Noop discards all streaming deltas.
+pub layer StreamSink.Noop: StreamSink {
+    fn emit(_delta: StreamDelta) {}
+}

@@ -1,0 +1,311 @@
+namespace tardigrade.services
+
+/// DEFAULT_MAX_CACHED_OBJECT_BYTES is the default single-object admission limit for ObjectCache (1.5 MB).
+pub const DEFAULT_MAX_CACHED_OBJECT_BYTES: u64 = 1_500_000
+
+/// DEFAULT_MAX_OBJECT_CACHE_BYTES is the default total byte budget for ObjectCache (32 MB).
+pub const DEFAULT_MAX_OBJECT_CACHE_BYTES: u64 = 32_000_000
+
+/// ObjectRef identifies raw bytes by their content hash (SHA-256 hex digest).
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct ObjectRef {
+    pub algorithm: str = "sha256",
+    pub digest: str,
+}
+
+/// object_ref_of computes the content-addressed SHA-256 ObjectRef for raw bytes.
+pub fn object_ref_of(bytes: [u8]) -> ObjectRef {
+    let hash: [u8; 32] = std.crypto.sha256(bytes)
+    ObjectRef {
+        algorithm: "sha256",
+        digest: std.enc.hex_32(hash),
+    }
+}
+
+/// object_key_of formats the storage key `<algorithm>:<digest>`.
+pub fn object_key_of(reference: ObjectRef) -> str {
+    "${reference.algorithm}:${reference.digest}"
+}
+
+/// verify_object reports whether `bytes` matches `reference`'s SHA-256 digest.
+pub fn verify_object(reference: ObjectRef, bytes: [u8]) -> bool {
+    if reference.algorithm != "sha256" {
+        return false
+    }
+    let actual: ObjectRef = object_ref_of(bytes)
+    actual == reference
+}
+
+/// ObjectStorageErrorKind classifies object storage failures.
+@derive(Copy, Eq, Show)
+pub enum ObjectStorageErrorKind {
+    Missing,
+    Integrity,
+    Read,
+    Write,
+}
+
+/// ObjectStorageError reports a read, write, missing-object, or integrity failure.
+@derive(Eq, Show)
+pub struct ObjectStorageError {
+    pub kind: ObjectStorageErrorKind,
+    pub reference: Option<ObjectRef>,
+    pub message: str,
+}
+
+/// ObjectCachePolicy bounds single-object admission and total LRU cache size.
+@derive(Copy, Eq, Show)
+pub struct ObjectCachePolicy {
+    pub max_cached_object_bytes: u64 = DEFAULT_MAX_CACHED_OBJECT_BYTES,
+    pub max_cache_bytes: u64 = DEFAULT_MAX_OBJECT_CACHE_BYTES,
+}
+
+/// ObjectStorage stores immutable bytes by content identity with verified reads.
+/// Optional `url` lets backing stores (e.g. R2/S3) expose a URL without loading bytes.
+pub shareable service ObjectStorage {
+    fn put(bytes: [u8]) -> ObjectRef fails { ObjectStorageError }
+    fn get(reference: ObjectRef) -> Vec<u8> fails { ObjectStorageError }
+    fn url(reference: ObjectRef, media_type: Option<str>) -> Option<str> fails { ObjectStorageError }
+}
+
+/// ObjectBacking is the raw key-value backing store behind CachedObjectStorage (e.g. R2, S3, Fs).
+pub shareable service ObjectBacking {
+    fn read(key: str) -> Option<Vec<u8>> fails { ObjectStorageError }
+    fn write(key: str, bytes: [u8]) -> () fails { ObjectStorageError }
+    fn url(key: str, media_type: Option<str>) -> Option<str> fails { ObjectStorageError }
+}
+
+/// ObjectCache is a bounded LRU byte cache layered in front of ObjectBacking.
+pub shareable service ObjectCache {
+    fn policy() -> ObjectCachePolicy
+    fn get(reference: ObjectRef) -> Option<Vec<u8>> fails { ObjectStorageError }
+    fn put(reference: ObjectRef, bytes: [u8]) -> () fails { ObjectStorageError }
+    fn remove(reference: ObjectRef) -> () fails { ObjectStorageError }
+}
+
+priv struct StoredEntry {
+    key: str,
+    bytes: Vec<u8>,
+}
+
+priv struct MemoryStoreState {
+    entries: Vec<StoredEntry>,
+}
+
+priv fn release_memory_store(
+    move s: std.sync.Shared<std.sync.Mutex<MemoryStoreState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// MemoryObjectStorage is an in-memory content-addressed ObjectStorage layer.
+pub layer MemoryObjectStorage: ObjectStorage {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryStoreState>> =
+        std.sync.Shared.new_mutex<MemoryStoreState>(MemoryStoreState {
+            entries: Vec.new<StoredEntry>(),
+        })
+    defer release_memory_store(move state)
+
+    fn put(bytes: [u8]) -> ObjectRef fails { ObjectStorageError } {
+        let reference: ObjectRef = object_ref_of(bytes)
+        let key: str = object_key_of(reference)
+        let copy: Vec<u8> = bytes.to_vec()
+        state.with_mutex(|mut st: MemoryStoreState| {
+            for i in 0..st.entries.len() {
+                if st.entries[i].key == key {
+                    return
+                }
+            }
+            st.entries.push(StoredEntry { key: key.clone(), bytes: copy.clone() })
+        })
+        reference
+    }
+
+    fn get(reference: ObjectRef) -> Vec<u8> fails { ObjectStorageError } {
+        let key: str = object_key_of(reference)
+        let found: Option<Vec<u8>> = state.with_mutex(|mut st: MemoryStoreState| -> Option<Vec<u8>> {
+            for i in 0..st.entries.len() {
+                if st.entries[i].key == key {
+                    return Option.Some(st.entries[i].bytes.clone())
+                }
+            }
+            Option.None
+        })
+        let .Some(bytes) = move found else {
+            fail ObjectStorageError {
+                kind: ObjectStorageErrorKind.Missing,
+                reference: Option.Some(reference.clone()),
+                message: "object not found: $key",
+            }
+        }
+        if !verify_object(reference, bytes.view_of()) {
+            fail ObjectStorageError {
+                kind: ObjectStorageErrorKind.Integrity,
+                reference: Option.Some(reference.clone()),
+                message: "object digest mismatch: $key",
+            }
+        }
+        bytes
+    }
+
+    fn url(_reference: ObjectRef, _media_type: Option<str>) -> Option<str> fails { ObjectStorageError } {
+        Option.None
+    }
+}
+
+priv struct LruCacheState {
+    entries: Vec<StoredEntry>,
+    total_bytes: u64,
+}
+
+priv fn new_lru_cache_state() -> std.sync.Shared<std.sync.Mutex<LruCacheState>> {
+    std.sync.Shared.new_mutex<LruCacheState>(LruCacheState {
+        entries: Vec.new<StoredEntry>(),
+        total_bytes: 0,
+    })
+}
+
+priv fn release_lru_cache(
+    move s: std.sync.Shared<std.sync.Mutex<LruCacheState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn remove_lru_key(mut st: LruCacheState, key: str) {
+    let kept: Vec<StoredEntry> = Vec.new<StoredEntry>()
+    let total: u64 = 0
+    for i in 0..st.entries.len() {
+        if st.entries[i].key != key {
+            total = total + st.entries[i].bytes.len()
+            kept.push(st.entries[i].clone())
+        }
+    }
+    st.entries = move kept
+    st.total_bytes = total
+}
+
+/// MemoryObjectCache is a bounded in-memory LRU ObjectCache layer.
+pub layer MemoryObjectCache(cache_policy: ObjectCachePolicy): ObjectCache {
+    let state: std.sync.Shared<std.sync.Mutex<LruCacheState>> = new_lru_cache_state()
+    defer release_lru_cache(move state)
+
+    fn policy() -> ObjectCachePolicy {
+        cache_policy
+    }
+
+    fn get(reference: ObjectRef) -> Option<Vec<u8>> fails { ObjectStorageError } {
+        let key: str = object_key_of(reference)
+        state.with_mutex(|mut st: LruCacheState| -> Option<Vec<u8>> {
+            let hit: Option<Vec<u8>> = Option.None
+            for i in 0..st.entries.len() {
+                if st.entries[i].key == key {
+                    hit = Option.Some(st.entries[i].bytes.clone())
+                    break
+                }
+            }
+            if hit is .Some(bytes) {
+                // Promote hit to MRU tail.
+                remove_lru_key(mut st, key)
+                st.total_bytes = st.total_bytes + bytes.len()
+                st.entries.push(StoredEntry { key: key.clone(), bytes: bytes.clone() })
+                return Option.Some(move bytes)
+            }
+            Option.None
+        })
+    }
+
+    fn put(reference: ObjectRef, bytes: [u8]) -> () fails { ObjectStorageError } {
+        let n: u64 = bytes.len()
+        if n == 0 || n > cache_policy.max_cached_object_bytes || n > cache_policy.max_cache_bytes {
+            return
+        }
+        let key: str = object_key_of(reference)
+        let copy: Vec<u8> = bytes.to_vec()
+        state.with_mutex(|mut st: LruCacheState| {
+            remove_lru_key(mut st, key)
+            // Evict oldest LRU entries from head until `n` fits within `max_cache_bytes`.
+            let drop_count: u64 = 0
+            let cur_total: u64 = st.total_bytes
+            while drop_count < st.entries.len() && cur_total + n > cache_policy.max_cache_bytes {
+                cur_total = cur_total - st.entries[drop_count].bytes.len()
+                drop_count = drop_count + 1
+            }
+            if drop_count > 0 {
+                let kept: Vec<StoredEntry> = Vec.new<StoredEntry>()
+                for i in drop_count..st.entries.len() {
+                    kept.push(st.entries[i].clone())
+                }
+                st.entries = move kept
+                st.total_bytes = cur_total
+            }
+            st.entries.push(StoredEntry { key: key.clone(), bytes: copy.clone() })
+            st.total_bytes = st.total_bytes + n
+        })
+    }
+
+    fn remove(reference: ObjectRef) -> () fails { ObjectStorageError } {
+        let key: str = object_key_of(reference)
+        state.with_mutex(|mut st: LruCacheState| {
+            remove_lru_key(mut st, key)
+        })
+    }
+}
+
+priv fn admit_cache(reference: ObjectRef, bytes: [u8]) needs { ObjectCache } {
+    let pol: ObjectCachePolicy = ObjectCache.policy()
+    let n: u64 = bytes.len()
+    if n > 0 && n <= pol.max_cached_object_bytes && n <= pol.max_cache_bytes {
+        let _ = try { ObjectCache.put(reference, bytes)? } catch { _ => () }
+    }
+}
+
+/// CachedObjectStorage layers ObjectCache in front of ObjectBacking with SHA-256 verification.
+/// Writes persist to ObjectBacking first; cache failures degrade gracefully without losing availability.
+pub layer CachedObjectStorage: ObjectStorage
+    needs { ObjectBacking, ObjectCache }
+{
+    fn put(bytes: [u8]) -> ObjectRef fails { ObjectStorageError } {
+        let reference: ObjectRef = object_ref_of(bytes)
+        let key: str = object_key_of(reference)
+        ObjectBacking.write(key, bytes)?
+        admit_cache(reference, bytes)
+        reference
+    }
+
+    fn get(reference: ObjectRef) -> Vec<u8> fails { ObjectStorageError } {
+        let cached: Option<Vec<u8>> = try {
+            ObjectCache.get(reference)?
+        } catch {
+            _ => Option.None,
+        }
+        if cached is .Some(bytes) {
+            if verify_object(reference, bytes.view_of()) {
+                return move bytes
+            }
+            let _ = try { ObjectCache.remove(reference)? } catch { _ => () }
+        }
+        let key: str = object_key_of(reference)
+        let found: Option<Vec<u8>> = ObjectBacking.read(key)?
+        let .Some(bytes) = move found else {
+            fail ObjectStorageError {
+                kind: ObjectStorageErrorKind.Missing,
+                reference: Option.Some(reference.clone()),
+                message: "object not found: $key",
+            }
+        }
+        if !verify_object(reference, bytes.view_of()) {
+            fail ObjectStorageError {
+                kind: ObjectStorageErrorKind.Integrity,
+                reference: Option.Some(reference.clone()),
+                message: "object digest mismatch: $key",
+            }
+        }
+        admit_cache(reference, bytes.view_of())
+        bytes
+    }
+
+    fn url(reference: ObjectRef, media_type: Option<str>) -> Option<str> fails { ObjectStorageError } {
+        let key: str = object_key_of(reference)
+        ObjectBacking.url(key, media_type)?
+    }
+}

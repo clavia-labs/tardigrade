@@ -1,0 +1,192 @@
+namespace tardigrade.agent
+
+/// MessagesIndexReducer tracks O(1) message metadata directly from the "messages" event stream.
+pub struct MessagesIndexReducer {}
+
+impl tardigrade.Reduce<MessagesIndex, Event> for MessagesIndexReducer {
+    fn reduce(idx: MessagesIndex, ev: Event) -> MessagesIndex {
+        match ev {
+            .MessageReceived { text } => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.User,
+                last_text: text.clone(),
+                last_has_tools: false,
+            },
+            .UserPartsReceived { parts } => {
+                let first_text: str = ""
+                for i in 0..parts.len() {
+                    if parts[i] is .Text { text } {
+                        first_text = text.clone()
+                        break
+                    }
+                }
+                MessagesIndex {
+                    count: idx.count + 1,
+                    last_role: MessageRole.User,
+                    last_text: move first_text,
+                    last_has_tools: false,
+                }
+            },
+            .ModelReturned { text, tool_calls, .. } => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.Assistant,
+                last_text: text.clone(),
+                last_has_tools: tool_calls.len() > 0,
+            },
+            .ToolReturned { output, .. } => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.Tool,
+                last_text: output.clone(),
+                last_has_tools: false,
+            },
+            .TurnCancelled => MessagesIndex {
+                count: idx.count + 1,
+                last_role: MessageRole.Cancelled,
+                last_text: "",
+                last_has_tools: false,
+            },
+        }
+    }
+}
+
+/// messages_atom registers the constant-size MessagesIndex reducer on port "messages".
+pub fn messages_atom(
+    mut g: tardigrade.Graph,
+) -> tardigrade.State<MessagesIndex, Event> {
+    g.reduce(
+        "messages",
+        MessagesIndex {
+            count: 0,
+            last_role: MessageRole.Empty,
+            last_text: "",
+            last_has_tools: false,
+        },
+        MessagesIndexReducer {},
+    )
+}
+
+/// decode_message_events turns raw "messages" EventRecords into Message values.
+/// Any dangling tool_calls interrupted by TurnCancelled receive a synthetic cancelled tool output
+/// so downstream LLM prompts stay valid for OpenAI and Anthropic.
+pub fn decode_message_events(
+    records: [tardigrade.EventRecord],
+    from: u64,
+    to: u64,
+    cancelled_tool_output: str = DEFAULT_CANCELLED_TOOL_OUTPUT,
+) -> Vec<Message> {
+    let out: Vec<Message> = Vec.new<Message>()
+    let pending_ids: Vec<str> = Vec.new<str>()
+    let end: u64 = if to < records.len() { to } else { records.len() }
+    let start: u64 = if from < end { from } else { end }
+    for i in start..end {
+        let ev_opt: Option<Event> = try {
+            let r: bind.Reader = bind.reader(records[i].payload.view_of())?
+            Option.Some(bind.Pack.unpack(records[i].payload.view_of(), mut r)?)
+        } catch {
+            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+        }
+        if ev_opt is .Some(ev) {
+            match ev {
+                .MessageReceived { text } => {
+                    pending_ids = Vec.new<str>()
+                    out.push(Message.User { text: move text })
+                },
+                .UserPartsReceived { parts } => {
+                    pending_ids = Vec.new<str>()
+                    out.push(Message.UserParts { parts: move parts })
+                },
+                .ModelReturned { text, tool_calls, reasoning } => {
+                    pending_ids = Vec.new<str>()
+                    for j in 0..tool_calls.len() {
+                        pending_ids.push(tool_calls[j].id.clone())
+                    }
+                    out.push(Message.Assistant {
+                        text: move text,
+                        tool_calls: move tool_calls,
+                        reasoning: move reasoning,
+                    })
+                },
+                .ToolReturned { call_id, output } => {
+                    let matched: bool = false
+                    let rem: Vec<str> = Vec.new<str>()
+                    for j in 0..pending_ids.len() {
+                        if pending_ids[j] == call_id {
+                            matched = true
+                        } else {
+                            rem.push(pending_ids[j].clone())
+                        }
+                    }
+                    pending_ids = move rem
+                    if matched {
+                        out.push(Message.Tool {
+                            call_id: move call_id,
+                            output: move output,
+                        })
+                    }
+                },
+                .TurnCancelled => {
+                    for j in 0..pending_ids.len() {
+                        out.push(Message.Tool {
+                            call_id: pending_ids[j].clone(),
+                            output: cancelled_tool_output.clone(),
+                        })
+                    }
+                    pending_ids = Vec.new<str>()
+                },
+            }
+        }
+    }
+    out
+}
+
+/// snap_compaction_boundary adjusts `target` to a MessageReceived boundary in `(from, len]`
+/// so compaction never splits an assistant tool_calls turn from its ToolReturned results
+/// and the active tail always starts on a user message.
+pub fn snap_compaction_boundary(
+    records: [tardigrade.EventRecord],
+    from: u64,
+    target: u64,
+) -> u64 {
+    let n: u64 = records.len()
+    let clamped: u64 = if target < n { target } else { n }
+    if clamped <= from {
+        return clamped
+    }
+    // Prefer walking backward to the nearest MessageReceived boundary above `from`.
+    let k: u64 = clamped
+    while k > from {
+        if k < n && (records[k].name == "MessageReceived" || records[k].name == "UserPartsReceived") {
+            return k
+        }
+        k = k - 1
+    }
+    // If no boundary existed at or before `target`, walk forward to the next user message.
+    let f: u64 = clamped + 1
+    while f < n {
+        if records[f].name == "MessageReceived" || records[f].name == "UserPartsReceived" {
+            return f
+        }
+        f = f + 1
+    }
+    clamped
+}
+
+/// load_context materializes the active model context from EventLog starting at `compacted_up_to`.
+pub fn load_context(
+    system: str,
+    comp: CompactionState,
+) -> Vec<Message> needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
+    let records: Vec<tardigrade.EventRecord> = tardigrade.services.EventLog.load_port("messages")?
+    let out: Vec<Message> = Vec.new<Message>()
+    if system != "" {
+        out.push(Message.System { text: system.clone() })
+    }
+    if comp.summary != "" {
+        out.push(Message.System { text: "Conversation summary: ${comp.summary}" })
+    }
+    let tail: Vec<Message> = decode_message_events(records.view_of(), comp.compacted_up_to, records.len())
+    for m in move tail {
+        out.push(move m)
+    }
+    out
+}

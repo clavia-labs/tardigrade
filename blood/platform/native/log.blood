@@ -1,0 +1,263 @@
+namespace tardigrade.platform.native
+
+/// SqliteLog persists tardigrade EventRecords and Checkpoints in a SQLite 3 database via bsqlite.
+pub linear struct SqliteLog {
+    db: bsqlite.Database,
+}
+
+priv const SCHEMA_SQL: str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, port TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL, settle_seq INTEGER, settle_atom TEXT, settle_port TEXT); CREATE UNIQUE INDEX IF NOT EXISTS uniq_settle ON events (settle_seq, settle_atom, settle_port) WHERE settle_seq IS NOT NULL; CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, payload BLOB NOT NULL);"
+
+priv const INSERT_SQL: str = "INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)"
+
+priv const SELECT_SQL: str = "SELECT port, name, payload, settle_seq, settle_atom, settle_port FROM events ORDER BY seq ASC"
+
+priv const SELECT_AFTER_SQL: str = "SELECT port, name, payload, settle_seq, settle_atom, settle_port FROM events WHERE seq > ? ORDER BY seq ASC"
+
+priv const SELECT_PORT_SQL: str = "SELECT port, name, payload, settle_seq, settle_atom, settle_port FROM events WHERE port = ? ORDER BY seq ASC"
+
+priv const UPSERT_CP_SQL: str = "INSERT OR REPLACE INTO checkpoints (id, seq, payload) VALUES (1, ?, ?)"
+
+priv const SELECT_CP_SQL: str = "SELECT payload FROM checkpoints WHERE id = 1"
+
+/// SqliteLog.open opens or creates the SQLite file at `path` and ensures tables exist.
+pub fn SqliteLog.open(path: str) -> SqliteLog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA_SQL)?
+    SqliteLog { db: move db }
+}
+
+/// SqliteLog.close closes the underlying SQLite database cleanly.
+pub fn SqliteLog.close(move log: SqliteLog) needs { std.sys.Fs } {
+    let SqliteLog { db } = move log
+    bsqlite.Database.close(move db)
+}
+
+/// SqliteLog.append inserts one EventRecord into the events table.
+pub fn SqliteLog.append(
+    mut log: SqliteLog,
+    rec: tardigrade.EventRecord,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let port_val: bsqlite.OwnedVal = bsqlite.OwnedVal.Text(std.bytes.of_str(rec.port))
+    let name_val: bsqlite.OwnedVal = bsqlite.OwnedVal.Text(std.bytes.of_str(rec.name))
+    let payload_val: bsqlite.OwnedVal = bsqlite.OwnedVal.Blob(rec.payload.view_of().to_vec())
+    let (s_seq, s_atom, s_port): (bsqlite.OwnedVal, bsqlite.OwnedVal, bsqlite.OwnedVal) = match rec.settles {
+        .Some(pos) => (
+            bsqlite.OwnedVal.Int(pos.seq.to_i64()),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(pos.atom)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(pos.port)),
+        ),
+        .None => (
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Null,
+        ),
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        move port_val,
+        move name_val,
+        move payload_val,
+        move s_seq,
+        move s_atom,
+        move s_port,
+    ]
+    let _ = log.db.exec_params(INSERT_SQL, params.view_of())?
+}
+
+priv fn decode_event_rows(rows: bsqlite.RowSet) -> Vec<tardigrade.EventRecord> {
+    let out: Vec<tardigrade.EventRecord> = Vec.new<tardigrade.EventRecord>()
+    for i in 0..rows.len() {
+        let port: str = match rows.cell(i, 0) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let name: str = match rows.cell(i, 1) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let payload: buf<u8> = std.buf.new<u8>()
+        if rows.cell(i, 2) is .Some(v) {
+            if v.as_blob() is .Some(b) {
+                for j in 0..b.len() {
+                    payload.push(b[j])
+                }
+            }
+        }
+        let settles: Option<tardigrade.EffectPos> = match rows.cell(i, 3) {
+            .Some(v) => match v.as_i64() {
+                .Some(s) => {
+                    let atom: str = match rows.cell(i, 4) {
+                        .Some(av) => av.as_str() ?? "",
+                        .None => "",
+                    }
+                    let sport: str = match rows.cell(i, 5) {
+                        .Some(pv) => pv.as_str() ?? "",
+                        .None => "",
+                    }
+                    Option.Some(tardigrade.EffectPos {
+                        seq: s.to_u64(),
+                        atom: move atom,
+                        port: move sport,
+                    })
+                },
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        out.push(tardigrade.EventRecord {
+            port: move port,
+            name: move name,
+            payload: move payload,
+            settles: move settles,
+        })
+    }
+    out
+}
+
+/// SqliteLog.load reads all EventRecords in strictly ascending `seq` order.
+pub fn SqliteLog.load(
+    mut log: SqliteLog,
+) -> Vec<tardigrade.EventRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: bsqlite.RowSet = log.db.query(SELECT_SQL)?
+    decode_event_rows(rows)
+}
+
+/// SqliteLog.load_after reads EventRecords with `seq > after_seq` in ascending order.
+pub fn SqliteLog.load_after(
+    mut log: SqliteLog,
+    after_seq: u64,
+) -> Vec<tardigrade.EventRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(after_seq.to_i64())]
+    let rows: bsqlite.RowSet = log.db.query_params(SELECT_AFTER_SQL, params.view_of())?
+    decode_event_rows(rows)
+}
+
+/// SqliteLog.load_port reads all EventRecords on `port` in ascending `seq` order.
+pub fn SqliteLog.load_port(
+    mut log: SqliteLog,
+    port: str,
+) -> Vec<tardigrade.EventRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(std.bytes.of_str(port))]
+    let rows: bsqlite.RowSet = log.db.query_params(SELECT_PORT_SQL, params.view_of())?
+    decode_event_rows(rows)
+}
+
+/// SqliteLog.save_checkpoint stores a packed Checkpoint at `cp.seq`.
+pub fn SqliteLog.save_checkpoint(
+    mut log: SqliteLog,
+    cp: tardigrade.Checkpoint,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let packed: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(cp, mut packed)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(cp.seq.to_i64()),
+        bsqlite.OwnedVal.Blob(packed.view_of().to_vec()),
+    ]
+    let _ = log.db.exec_params(UPSERT_CP_SQL, params.view_of())?
+}
+
+/// SqliteLog.load_checkpoint loads the newest saved Checkpoint, if any.
+pub fn SqliteLog.load_checkpoint(
+    mut log: SqliteLog,
+) -> Option<tardigrade.Checkpoint> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: bsqlite.RowSet = log.db.query(SELECT_CP_SQL)?
+    if rows.len() == 0 {
+        return Option.None
+    }
+    if rows.cell(0, 0) is .Some(v) {
+        if v.as_blob() is .Some(b) {
+            return try {
+                let r: bind.Reader = bind.reader(b)?
+                Option.Some(bind.Pack.unpack(b, mut r)?)
+            } catch {
+                bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn open_mutex_log(
+    path: str,
+) -> std.sync.Mutex<SqliteLog> needs { std.sys.Fs } fails { tardigrade.services.EventLogError } {
+    let log: SqliteLog = try {
+        SqliteLog.open(path)?
+    } catch {
+        e => fail tardigrade.services.EventLogError { message: "$e" },
+    }
+    std.sync.Mutex.new<SqliteLog>(move log)
+}
+
+priv fn close_mutex_log(move m: std.sync.Mutex<SqliteLog>) needs { std.sys.Fs } {
+    let log: SqliteLog = std.sync.Mutex.into_inner<SqliteLog>(move m)
+    SqliteLog.close(move log)
+}
+
+/// SqliteEventLog provides tardigrade.services.EventLog over one persistent SQLite connection.
+pub layer SqliteEventLog(path: str): tardigrade.services.EventLog
+    needs { std.sys.Fs }
+    fails { tardigrade.services.EventLogError }
+{
+    let conn: std.sync.Mutex<SqliteLog> = open_mutex_log(path)?
+    defer close_mutex_log(move conn)
+
+    fn append(rec: tardigrade.EventRecord) -> () fails { tardigrade.services.EventLogError } {
+        conn.with({ mut log =>
+            try {
+                log.append(rec)?
+            } catch {
+                e => fail tardigrade.services.EventLogError { message: "$e" },
+            }
+        })
+    }
+
+    fn load() -> Vec<tardigrade.EventRecord> fails { tardigrade.services.EventLogError } {
+        conn.with({ mut log =>
+            try {
+                log.load()?
+            } catch {
+                e => fail tardigrade.services.EventLogError { message: "$e" },
+            }
+        })
+    }
+
+    fn load_after(after_seq: u64) -> Vec<tardigrade.EventRecord> fails { tardigrade.services.EventLogError } {
+        conn.with({ mut log =>
+            try {
+                log.load_after(after_seq)?
+            } catch {
+                e => fail tardigrade.services.EventLogError { message: "$e" },
+            }
+        })
+    }
+
+    fn load_port(port: str) -> Vec<tardigrade.EventRecord> fails { tardigrade.services.EventLogError } {
+        conn.with({ mut log =>
+            try {
+                log.load_port(port)?
+            } catch {
+                e => fail tardigrade.services.EventLogError { message: "$e" },
+            }
+        })
+    }
+
+    fn save_checkpoint(cp: tardigrade.Checkpoint) -> () fails { tardigrade.services.EventLogError } {
+        conn.with({ mut log =>
+            try {
+                log.save_checkpoint(cp)?
+            } catch {
+                e => fail tardigrade.services.EventLogError { message: "$e" },
+            }
+        })
+    }
+
+    fn load_checkpoint() -> Option<tardigrade.Checkpoint> fails { tardigrade.services.EventLogError } {
+        conn.with({ mut log =>
+            try {
+                log.load_checkpoint()?
+            } catch {
+                e => fail tardigrade.services.EventLogError { message: "$e" },
+            }
+        })
+    }
+}

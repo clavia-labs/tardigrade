@@ -1,0 +1,87 @@
+namespace tardigrade.services
+
+/// EventLogError reports a persistence failure from an EventLog layer.
+@derive(Show)
+pub struct EventLogError {
+    pub message: str,
+}
+
+/// EventLog is the shareable durable append-only event log and checkpoint capability.
+pub shareable service EventLog {
+    fn append(rec: tardigrade.EventRecord) -> () fails { EventLogError }
+    fn load() -> Vec<tardigrade.EventRecord> fails { EventLogError }
+    fn load_after(after_seq: u64) -> Vec<tardigrade.EventRecord> fails { EventLogError }
+    fn load_port(port: str) -> Vec<tardigrade.EventRecord> fails { EventLogError }
+    fn save_checkpoint(cp: tardigrade.Checkpoint) -> () fails { EventLogError }
+    fn load_checkpoint() -> Option<tardigrade.Checkpoint> fails { EventLogError }
+}
+
+priv struct MemoryState {
+    records: Vec<tardigrade.EventRecord>,
+    checkpoint: Option<tardigrade.Checkpoint>,
+}
+
+priv fn release_memory_state(
+    move s: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// MemoryEventLog is an in-memory EventLog layer for tests and model checking.
+pub layer MemoryEventLog: EventLog {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex<MemoryState>(MemoryState {
+            records: Vec.new<tardigrade.EventRecord>(),
+            checkpoint: Option.None,
+        })
+    defer release_memory_state(move state)
+
+    fn append(rec: tardigrade.EventRecord) -> () {
+        state.with_mutex(|mut st: MemoryState| {
+            st.records.push(rec.clone())
+        })
+    }
+
+    fn load() -> Vec<tardigrade.EventRecord> {
+        state.with_mutex(|mut st: MemoryState| -> Vec<tardigrade.EventRecord> {
+            st.records.clone()
+        })
+    }
+
+    fn load_after(after_seq: u64) -> Vec<tardigrade.EventRecord> {
+        state.with_mutex(|mut st: MemoryState| -> Vec<tardigrade.EventRecord> {
+            let out: Vec<tardigrade.EventRecord> = Vec.new<tardigrade.EventRecord>()
+            let n: u64 = st.records.len()
+            if after_seq < n {
+                for i in after_seq..n {
+                    out.push(st.records[i].clone())
+                }
+            }
+            out
+        })
+    }
+
+    fn load_port(port: str) -> Vec<tardigrade.EventRecord> {
+        state.with_mutex(|mut st: MemoryState| -> Vec<tardigrade.EventRecord> {
+            let out: Vec<tardigrade.EventRecord> = Vec.new<tardigrade.EventRecord>()
+            for i in 0..st.records.len() {
+                if st.records[i].port == port {
+                    out.push(st.records[i].clone())
+                }
+            }
+            out
+        })
+    }
+
+    fn save_checkpoint(cp: tardigrade.Checkpoint) -> () {
+        state.with_mutex(|mut st: MemoryState| {
+            st.checkpoint = Option.Some(cp.clone())
+        })
+    }
+
+    fn load_checkpoint() -> Option<tardigrade.Checkpoint> {
+        state.with_mutex(|mut st: MemoryState| -> Option<tardigrade.Checkpoint> {
+            st.checkpoint.clone()
+        })
+    }
+}

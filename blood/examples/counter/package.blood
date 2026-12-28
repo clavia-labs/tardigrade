@@ -1,0 +1,9 @@
+Package {
+    name: "counter"
+    entry: "counter.main"
+    deps: [
+        Dep { name: "atoms", source: .Path { path: "../../atoms" }, caps: [] }
+        Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
+        Dep { name: "tardigrade.platform.native", source: .Path { path: "../../platform/native" }, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
