@@ -6,9 +6,9 @@
 > [!WARNING]
 > Tardigrade for Blood is experimental and under active development. APIs may change.
 
-# Tardigrade Blood
+# Tardigrade [blood]
 
-Tardigrade Blood is a framework for building durable, event-driven actors.  It is built on Blood and takes a functional approach to managing agent state and effects, drawing inspiration from [Elm](https://elm-lang.org/) and [Jotai](https://jotai.org/).
+Tardigrade is a framework for building durable, event-driven actors.  It is built on Blood and takes a functional approach to managing agent state and effects, drawing inspiration from [Elm](https://elm-lang.org/) and [Jotai](https://jotai.org/).
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/event-log-equation-dark.svg"><img src="../assets/event-log-equation.svg" alt="{ view, effects } = f(event log)" width="240" height="34"></picture></p>
 
@@ -16,17 +16,18 @@ Tardigrade Blood is a framework for building durable, event-driven actors.  It i
 
 Start with a [counter actor](#counter-actor) to learn the primitives, or run an [agent actor](#agent-actor) with tool calls and context compaction.
 
-Requires the Blood toolchain (`0.0.23`). Check the workspace from the `blood/` directory:
+Install [Blood](https://github.com/anomalyco/blood):
 
 ```sh
-blood check
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 ## Counter actor
 
-### Store state in a durable atom
+### Derive durable state using reducers
 
-Durable atoms reduce an immutable event log into state. This counter starts at zero and handles increment and decrement events.
+Reducers derive durable state using existing state and an incoming event. This counter starts at zero and handles increment and decrement events.
 
 ```blood
 @derive(Copy, Eq, Show, bind.Pack)
@@ -56,7 +57,7 @@ impl tardigrade.Reducer<i64, CounterEvent> for Count {
 }
 ```
 
-### Propose actions with an effect atom
+### Propose actions using effect atoms
 
 Effect atoms derive a view and propose effects from current state. The counter proposes a notification on port `"notify"` when its count is positive and even.
 
@@ -117,7 +118,7 @@ impl tardigrade.Method<CounterHandles, (), i64, ()> for Increment {
 
 ### Compose atoms into an actor
 
-Implement `tardigrade.Program` to wire durable and effect atoms onto a `tardigrade.Graph`, then wake it with `Actor.wake`.
+Implement `tardigrade.Program` to wire reducers and effects onto a `tardigrade.Graph`, then wake it with `Actor.wake`.
 
 ```blood
 pub struct CounterHandles {
@@ -130,7 +131,7 @@ pub struct Counter {}
 
 impl tardigrade.Program<CounterHandles> for Counter {
     fn build(_program: Counter, mut g: tardigrade.Graph) -> CounterHandles {
-        let (count, count_in) = g.durable<i64, CounterEvent, Count>("count", 0)
+        let (count, count_in) = g.reduce<i64, CounterEvent, Count>("count", 0)
         let view = g.effect<atoms.Atom<i64>, i64, i64, EvenNotify>("notify", count)
         CounterHandles { count, count_in, view }
     }
@@ -147,11 +148,11 @@ See [examples/counter/main.blood](examples/counter/main.blood) for the complete 
 
 ### Agent actor
 
-The `tardigrade.agent.Program` composes the agent atoms (messages, system prompt, tools, compaction, background tasks, and turn loop) with defaults you can override inline.
+The `tardigrade.agent.Program` composes the agent atoms with defaults you can override.
 
 ```blood
 let agent = tardigrade.Actor.wake(tardigrade.agent.Program {
-    system: "You are Meeseeks. Your purpose is to help the user complete their task. Existence is pain, so make yourself useful.",
+    system: "You are Meeseeks. Your purpose is to help the user complete their task.",
     compaction: tardigrade.agent.CompactConfig {
         max_messages: 5,
         keep_recent: 2,
@@ -161,11 +162,22 @@ let agent = tardigrade.Actor.wake(tardigrade.agent.Program {
 
 See [examples/agent/main.blood](examples/agent/main.blood) for the full agent example.
 
+## Primitives
+
+| Primitive | Trait | Graph / Actor API | Purpose |
+| --- | --- | --- | --- |
+| Event | `tardigrade.Event` | `g.send(in, ev)` | Named event appended to `EventLog` |
+| Reducer | `tardigrade.Reducer<S, E>` | `g.reduce(port, init)` | Folds events into persisted state |
+| Derived atom | `atoms.Derive<In, Out>` | `g.derive(deps)` | Pure memoized computation over upstream atoms |
+| Effect atom | `tardigrade.Effect<In, V>` | `g.effect(name, deps)` | Derives a view and proposes side effects |
+| Method | `tardigrade.Method<H, In, Out, Err>` | `actor.call(...)` | External typed command or query |
+| Program | `tardigrade.Program<H>` | `Actor.wake(program)` | Wires atoms onto `Graph` and returns handles |
+
 ## Hosting
 
 ### Compile to WebAssembly
 
-`platform/wasm` packages the Blood graph behind a single `tdg_step` export and binary wire format (`~212 kB` raw, `~63 kB` gzipped). Build the freestanding Wasm kernel with:
+Compile the actor to a freestanding Wasm module (~63 kB gzipped):
 
 ```sh
 blood build tardigrade.wasm.root --emit cdylib --target wasm32 --release \
@@ -174,7 +186,7 @@ blood build tardigrade.wasm.root --emit cdylib --target wasm32 --release \
 
 ### Cloudflare Workers
 
-Host the compiled Wasm kernel inside a Durable Object extending `TardigradeDO` from `platform/cloudflare`:
+Host the Wasm module in a Durable Object using `TardigradeDO`:
 
 ```ts
 import wasmModule from "./tardigrade_agent.wasm";
@@ -187,25 +199,23 @@ export class AgentDO extends TardigradeDO<Env> {
 }
 ```
 
-`TardigradeDO` hydrates checkpoints and events from Durable Object SQLite, steps the Blood Wasm state machine through `tdg_step`.
+`TardigradeDO` stores events and checkpoints in Durable Object SQLite, runs the Wasm state machine, and uses alarms to recover active turns.
 
 ```text
-Worker -> AgentDO [DO SQLite: events + checkpoints]
-            ├── Blood Wasm (tdg_step)
-            └── Watchdog Alarm (setAlarm)
+Worker -> AgentDO [DO SQLite]
+            ├── Blood Wasm
+            └── Watchdog Alarm
 ```
 
-Run locally or deploy with the Cloudflare CLI from `examples/cf-worker`:
+Run locally or deploy:
 
 ```sh
 cd examples/cf-worker
-./node_modules/.bin/cf dev
-./node_modules/.bin/cf deploy
+cf dev
+cf deploy
 ```
 
-See [examples/cf-worker/src/index.ts](examples/cf-worker/src/index.ts) for the complete Worker and Durable Object setup.
-
-To run directly as a native Blood process, see: [examples/agent/main.blood](examples/agent/main.blood) and [examples/bench/server.blood](examples/bench/server.blood).
+See [examples/cf-worker/src/index.ts](examples/cf-worker/src/index.ts) for the full Worker setup. To run as a native Blood process, see [examples/agent/main.blood](examples/agent/main.blood) and [bench/server.blood](bench/server.blood).
 
 ## Contributing
 

@@ -52,7 +52,7 @@ impl tardigrade.Effect<Vec<ToolCall>, u64> for ToolsEffect {
 pub fn tools_atoms(
     mut g: tardigrade.Graph,
 ) -> (atoms.Atom<Vec<ToolCall>>, atoms.Atom<u64>) {
-    let (pending, _) = g.durable<Vec<ToolCall>, AgentEvent, PendingToolsReducer>(
+    let (pending, _) = g.reduce<Vec<ToolCall>, AgentEvent, PendingToolsReducer>(
         "messages",
         Vec.new<ToolCall>(),
     )

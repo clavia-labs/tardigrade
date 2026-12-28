@@ -55,9 +55,9 @@ priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Reducer<State, E>>(
     s.set_raw(node_id, move packed)
 }
 
-/// Graph.durable registers a durable atom on input `port` initialized to `initial`,
+/// Graph.reduce registers a reducer on input `port` initialized to `initial`,
 /// returning its readout handle `atoms.Atom<State>` and typed input handle `Input<E>`.
-pub fn Graph.durable<State: bind.Pack, E: bind.Pack, R: Reducer<State, E>>(
+pub fn Graph.reduce<State: bind.Pack, E: bind.Pack, R: Reducer<State, E>>(
     mut g: Graph,
     port: str,
     initial: State,

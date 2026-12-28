@@ -96,7 +96,7 @@ pub struct TaskHandles {
 
 /// tasks_atoms registers the durable background tasks atom and its TasksEffect atom.
 pub fn tasks_atoms(mut g: tardigrade.Graph) -> TaskHandles {
-    let (tasks, tasks_in) = g.durable<Vec<TaskRecord>, TaskEvent, TasksReducer>(
+    let (tasks, tasks_in) = g.reduce<Vec<TaskRecord>, TaskEvent, TasksReducer>(
         "tasks",
         Vec.new<TaskRecord>(),
     )

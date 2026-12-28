@@ -53,7 +53,7 @@ impl tardigrade.Reducer<MessagesIndex, AgentEvent> for MessagesIndexReducer {
 pub fn messages_atom(
     mut g: tardigrade.Graph,
 ) -> (atoms.Atom<MessagesIndex>, tardigrade.Input<AgentEvent>) {
-    g.durable<MessagesIndex, AgentEvent, MessagesIndexReducer>(
+    g.reduce<MessagesIndex, AgentEvent, MessagesIndexReducer>(
         "messages",
         MessagesIndex {
             count: 0,

@@ -81,7 +81,7 @@ pub fn compact_atoms(
     pending_tools: atoms.Atom<Vec<ToolCall>>,
     cfg: CompactConfig,
 ) -> CompactHandles {
-    let (state, state_in) = g.durable<CompactionState, CompactionEvent, CompactionReducer>(
+    let (state, state_in) = g.reduce<CompactionState, CompactionEvent, CompactionReducer>(
         "compaction",
         CompactionState { compacted_up_to: 0, summary: "" },
     )

@@ -77,7 +77,7 @@ pub struct Counter {}
 
 impl tardigrade.Program<CounterHandles> for Counter {
     fn build(_program: Counter, mut g: tardigrade.Graph) -> CounterHandles {
-        let (count, count_in) = g.durable<i64, CounterEvent, Count>("count", 0)
+        let (count, count_in) = g.reduce<i64, CounterEvent, Count>("count", 0)
         let view = g.effect<atoms.Atom<i64>, i64, i64, EvenNotify>("notify", count)
         CounterHandles { count, count_in, view }
     }
