@@ -19,7 +19,7 @@ impl tardigrade.Event for CounterEvent {
 // 2. Durable reducer
 pub struct Count {}
 
-impl tardigrade.Reducer<i64, CounterEvent> for Count {
+impl tardigrade.Reduce<i64, CounterEvent> for Count {
     fn reduce(count: i64, ev: CounterEvent) -> i64 {
         match ev {
             .Incremented => count + 1,

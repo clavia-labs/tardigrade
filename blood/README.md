@@ -53,7 +53,7 @@ Reducers derive durable state using existing state and an incoming event. This c
 ```blood
 pub struct Count {}
 
-impl tardigrade.Reducer<i64, CounterEvent> for Count {
+impl tardigrade.Reduce<i64, CounterEvent> for Count {
     fn reduce(count: i64, ev: CounterEvent) -> i64 {
         match ev {
             .Incremented => count + 1,
@@ -179,9 +179,9 @@ See [examples/agent/main.blood](examples/agent/main.blood) for the full agent ex
 | Primitive | Trait | Graph / Actor API | Purpose |
 | --- | --- | --- | --- |
 | Event | `tardigrade.Event` | `g.send(in, ev)` | Named event appended to `EventLog` |
-| Reducer | `tardigrade.Reducer<S, E>` | `g.reduce(port, init, r)` | Folds events into persisted state |
-| Derived atom | `atoms.Derive<In, Out>` | `g.derive(deps, d)` | Pure memoized computation over upstream atoms |
-| Effect atom | `tardigrade.Effect<In, V>` | `g.effect(name, deps, e)` | Derives a view and proposes side effects |
+| Reduce | `tardigrade.Reduce<S, E>` | `g.reduce(port, init, r)` | Folds events into persisted state |
+| Derive | `atoms.Derive<In, Out>` | `g.derive(deps, d)` | Pure memoized computation over upstream atoms |
+| Effect | `tardigrade.Effect<In, V>` | `g.effect(name, deps, e)` | Derives a view and proposes side effects |
 | Method | `tardigrade.Method<A, In, Out, Err>` | `actor.call(m, in)` | Two-phase async or cancellable actor interaction |
 | Program | `tardigrade.Program<A>` | `Actor.wake(program)` | Wires atoms onto `Graph` and returns them |
 
