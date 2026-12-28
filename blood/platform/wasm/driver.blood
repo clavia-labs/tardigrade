@@ -7,7 +7,7 @@ namespace tardigrade.wasm
 
 pub const DEFAULT_SYSTEM_PROMPT: str = "You are a concise durable agent running on Tardigrade (Blood Wasm + Cloudflare Durable Objects). Use tools when helpful."
 
-pub const DEFAULT_TOOLS_JSON: str = "[{\"type\":\"function\",\"function\":{\"name\":\"threads_describe\",\"description\":\"Inspect event types, counts, and seq ranges in this thread's EventLog.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"event_type\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_search\",\"description\":\"Run an FTS5 full-text search over this thread's EventLog.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"through_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_query\",\"description\":\"Execute a read-only SQL SELECT over this thread's events table.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}}}]"
+pub const DEFAULT_TOOLS_JSON: str = "[{\"type\":\"function\",\"function\":{\"name\":\"threads_describe\",\"description\":\"Inspect event types, counts, and seq ranges in this thread's EventLog.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"event_type\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_search\",\"description\":\"Run an FTS5 full-text search over this thread's EventLog, returning ranked snippets and seq numbers.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"through_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_read\",\"description\":\"Read a bounded byte window from a single event by seq, either from offset or centered on a find substring.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"seq\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"find\":{\"type\":\"string\"}},\"required\":[\"seq\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_query\",\"description\":\"Execute a read-only SQL SELECT over this thread's events table.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}}}]"
 
 pub const DEFAULT_MAX_ROUNDS: u64 = 16
 pub const DEFAULT_HISTORY_LIMIT: u64 = 100
@@ -24,6 +24,8 @@ priv struct DriveReq {
     @std.Json(default: true) pub limit: u64,
     @std.Json(default: true) pub compact_max_messages: u64,
     @std.Json(default: true) pub compact_keep_recent: u64,
+    @std.Json(default: true) pub tool_output_token_limit: u64,
+    @std.Json(default: true) pub user_message_token_limit: u64,
 }
 
 @derive(std.Json)
@@ -51,6 +53,11 @@ priv struct SqlCheckpointRow {
 @derive(std.Json)
 priv struct SqlCountRow {
     @std.Json(default: true) pub c: u64,
+}
+
+@derive(std.Json)
+priv struct SqlTextRow {
+    @std.Json(default: true) pub text: str,
 }
 
 @derive(bind.Pack)
@@ -92,6 +99,12 @@ priv struct Session {
     pub history_limit: u64,
     pub compact_max: u64,
     pub compact_keep: u64,
+    pub tool_token_limit: u64,
+    pub user_token_limit: u64,
+    pub read_seq: u64,
+    pub read_offset: u64,
+    pub read_limit: u64,
+    pub read_find: str,
     pub rounds: u64,
     pub compacted: bool,
     pub compacted_up_to: u64,
@@ -128,6 +141,12 @@ priv fn empty_session() -> Session {
         history_limit: DEFAULT_HISTORY_LIMIT,
         compact_max: tardigrade.agent.DEFAULT_MAX_MESSAGES,
         compact_keep: tardigrade.agent.DEFAULT_KEEP_RECENT,
+        tool_token_limit: tardigrade.agent.DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT,
+        user_token_limit: tardigrade.agent.DEFAULT_USER_MESSAGE_TOKEN_LIMIT,
+        read_seq: 0,
+        read_offset: 0,
+        read_limit: tardigrade.libraries.DEFAULT_READ_LIMIT,
+        read_find: "",
         rounds: 0,
         compacted: false,
         compacted_up_to: 0,
@@ -175,13 +194,15 @@ priv fn op_fetch_chat(
     system: str,
     summary: str,
     compacted_up_to: u64,
+    tool_token_limit: u64,
+    user_token_limit: u64,
     tools_json: str,
 ) -> str {
     let url_j = std.json.encode(url)
     let model_j = std.json.encode(model)
     let sys_j = std.json.encode(system)
     let sum_j = std.json.encode(summary)
-    "{\"op\":\"fetch_chat\",\"url\":$url_j,\"model\":$model_j,\"system\":$sys_j,\"summary\":$sum_j,\"compacted_up_to\":$compacted_up_to,\"tools\":$tools_json}"
+    "{\"op\":\"fetch_chat\",\"url\":$url_j,\"model\":$model_j,\"system\":$sys_j,\"summary\":$sum_j,\"compacted_up_to\":$compacted_up_to,\"tool_output_token_limit\":$tool_token_limit,\"user_message_token_limit\":$user_token_limit,\"tools\":$tools_json}"
 }
 
 priv fn op_tool(id: str, name: str, arg: str) -> str {
@@ -306,6 +327,8 @@ priv fn advance_loop(mut sess: Session) -> str {
             DEFAULT_SYSTEM_PROMPT,
             sess.summary,
             sess.compacted_up_to,
+            sess.tool_token_limit,
+            sess.user_token_limit,
             DEFAULT_TOOLS_JSON,
         )
     }
@@ -421,19 +444,41 @@ priv fn dispatch_current_tool(mut sess: Session) -> str {
         let qj = std.json.encode(r.query)
         sess.phase = Phase.WaitToolSql
         sess.current_tool_output = "threads_search"
+        let snippet_toks: u64 = tardigrade.libraries.DEFAULT_SNIPPET_TOKENS
         return match r.event_type {
             .Some(t) => {
                 let tj = std.json.encode(t)
                 op_sql_fts(
-                    "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
+                    "SELECT e.seq, e.port, e.name, snippet(events_fts, 1, '>>', '<<', '...', $snippet_toks) AS snippet, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
                     "[$qj,$from_seq,$through_seq,$tj,$limit]",
                 )
             },
             .None => op_sql_fts(
-                "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
+                "SELECT e.seq, e.port, e.name, snippet(events_fts, 1, '>>', '<<', '...', $snippet_toks) AS snippet, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
                 "[$qj,$from_seq,$through_seq,$limit]",
             ),
         }
+    }
+    if tc.name == "threads_read" {
+        let parsed: Option<tardigrade.libraries.ReadReq> = try {
+            Option.Some(std.json.decode<tardigrade.libraries.ReadReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let .Some(r) = parsed else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid threads_read args\"}")
+        }
+        sess.read_seq = r.seq
+        sess.read_offset = r.offset ?? 0
+        sess.read_limit = r.limit ?? tardigrade.libraries.DEFAULT_READ_LIMIT
+        sess.read_find = match r.find {
+            .Some(f) => f.clone(),
+            .None => "",
+        }
+        sess.phase = Phase.WaitToolSql
+        sess.current_tool_output = "threads_read"
+        return op_sql(
+            "SELECT COALESCE(json_extract(payload, '$.ToolReturned.output'), json_extract(payload, '$.MessageReceived.text'), payload) AS text FROM events WHERE seq = ?",
+            "[${r.seq}]",
+        )
     }
     if tc.name == "threads_query" {
         let parsed: Option<tardigrade.libraries.QueryReq> = try {
@@ -513,6 +558,8 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
         sess.now_iso = req.now_iso.clone()
         if req.compact_max_messages > 0 { sess.compact_max = req.compact_max_messages }
         if req.compact_keep_recent > 0 { sess.compact_keep = req.compact_keep_recent }
+        if req.tool_output_token_limit > 0 { sess.tool_token_limit = req.tool_output_token_limit }
+        if req.user_message_token_limit > 0 { sess.user_token_limit = req.user_message_token_limit }
         if req.limit > 0 { sess.history_limit = req.limit }
 
         if req.kind == "delete" {
@@ -655,6 +702,31 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             }
             if sess.current_tool_output == "threads_search" {
                 let out = "{\"matches\":${hr.rows_json}}"
+                return finish_tool_output(mut sess, out)
+            }
+            if sess.current_tool_output == "threads_read" {
+                let rows_opt: Option<Vec<SqlTextRow>> = try {
+                    Option.Some(std.json.decode<Vec<SqlTextRow>>(hr.rows_json)?)
+                } catch { _ => Option.None }
+                let .Some(rows) = rows_opt else {
+                    return finish_tool_output(mut sess, "{\"error\":\"event seq=${sess.read_seq} not found\"}")
+                }
+                if rows.len() == 0 {
+                    return finish_tool_output(mut sess, "{\"error\":\"event seq=${sess.read_seq} not found\"}")
+                }
+                let text: str = rows[0].text.clone()
+                let find_opt: Option<str> = if sess.read_find != "" {
+                    Option.Some(sess.read_find.clone())
+                } else {
+                    Option.None
+                }
+                let out = tardigrade.libraries.slice_event_text(
+                    sess.read_seq,
+                    text,
+                    sess.read_offset,
+                    sess.read_limit,
+                    find_opt,
+                )
                 return finish_tool_output(mut sess, out)
             }
             if sess.current_tool_output == "threads_query" {

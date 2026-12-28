@@ -6,6 +6,15 @@ pub const DEFAULT_MAX_MESSAGES: u64 = 12
 /// DEFAULT_KEEP_RECENT is the default number of recent messages retained verbatim after compaction.
 pub const DEFAULT_KEEP_RECENT: u64 = 4
 
+/// DEFAULT_CHARS_PER_TOKEN is the default UTF-8 byte-to-token heuristic for prompt projection caps.
+pub const DEFAULT_CHARS_PER_TOKEN: u64 = 4
+
+/// DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT is the default token cap for projected tool outputs.
+pub const DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT: u64 = 10_000
+
+/// DEFAULT_USER_MESSAGE_TOKEN_LIMIT is the default token cap for projected user messages.
+pub const DEFAULT_USER_MESSAGE_TOKEN_LIMIT: u64 = 262_144
+
 /// DEFAULT_CANCELLED_TOOL_OUTPUT is the synthetic tool output synthesized for dangling tool calls after TurnCancelled.
 pub const DEFAULT_CANCELLED_TOOL_OUTPUT: str = "cancelled"
 
@@ -25,6 +34,24 @@ pub struct ToolDef {
 pub struct Compaction {
     pub max_messages: u64 = DEFAULT_MAX_MESSAGES,
     pub keep_recent: u64 = DEFAULT_KEEP_RECENT,
+}
+
+/// ClipStrategy selects which ends of an oversized message survive prompt projection.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ClipStrategy {
+    HeadTail,
+    Head,
+    Tail,
+}
+
+/// ProjectionPolicy bounds inline tool outputs and user messages when projecting events to a model prompt.
+/// Full payloads remain untouched in EventLog and stay searchable via threads.search and threads.read.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct ProjectionPolicy {
+    pub tool_output_token_limit: u64 = DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT,
+    pub user_message_token_limit: u64 = DEFAULT_USER_MESSAGE_TOKEN_LIMIT,
+    pub chars_per_token: u64 = DEFAULT_CHARS_PER_TOKEN,
+    pub strategy: ClipStrategy = ClipStrategy.HeadTail,
 }
 
 /// Program configures an agent actor's prompt and compaction policy.
