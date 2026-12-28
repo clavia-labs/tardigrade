@@ -22,8 +22,9 @@ priv struct DriveReq {
     @std.Json(default: true) pub now_ms: u64,
     @std.Json(default: true) pub now_iso: str,
     @std.Json(default: true) pub limit: u64,
-    @std.Json(default: true) pub compact_max_messages: u64,
-    @std.Json(default: true) pub compact_keep_recent: u64,
+    @std.Json(default: true) pub context_window_tokens: Option<u64>,
+    @std.Json(default: true) pub compact_at_percent: Option<u64>,
+    @std.Json(default: true) pub compact_to_percent: Option<u64>,
     @std.Json(default: true) pub tool_output_token_limit: u64,
     @std.Json(default: true) pub user_message_token_limit: u64,
 }
@@ -97,8 +98,9 @@ priv struct Session {
     pub now_ms: u64,
     pub now_iso: str,
     pub history_limit: u64,
-    pub compact_max: u64,
-    pub compact_keep: u64,
+    pub context_window_tokens: u64,
+    pub compact_at_percent: u64,
+    pub compact_to_percent: u64,
     pub tool_token_limit: u64,
     pub user_token_limit: u64,
     pub read_seq: u64,
@@ -108,6 +110,8 @@ priv struct Session {
     pub rounds: u64,
     pub compacted: bool,
     pub compacted_up_to: u64,
+    pub compacted_bytes: u64,
+    pub compacted_turns: u64,
     pub message_count: u64,
     pub summary: str,
     pub cp: buf<u8>,
@@ -124,6 +128,8 @@ priv struct Session {
     pub executed_tools: Vec<ExecutedTool>,
     pub last_reply: str,
     pub compact_target: u64,
+    pub compact_bytes_delta: u64,
+    pub compact_turns_delta: u64,
     pub err_status: u16,
     pub err_body: str,
     pub history_json: str,
@@ -139,8 +145,9 @@ priv fn empty_session() -> Session {
         now_ms: 0,
         now_iso: "",
         history_limit: DEFAULT_HISTORY_LIMIT,
-        compact_max: tardigrade.agent.DEFAULT_MAX_MESSAGES,
-        compact_keep: tardigrade.agent.DEFAULT_KEEP_RECENT,
+        context_window_tokens: tardigrade.agent.DEFAULT_CONTEXT_WINDOW_TOKENS,
+        compact_at_percent: tardigrade.agent.DEFAULT_COMPACT_AT_PERCENT,
+        compact_to_percent: tardigrade.agent.DEFAULT_COMPACT_TO_PERCENT,
         tool_token_limit: tardigrade.agent.DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT,
         user_token_limit: tardigrade.agent.DEFAULT_USER_MESSAGE_TOKEN_LIMIT,
         read_seq: 0,
@@ -150,6 +157,8 @@ priv fn empty_session() -> Session {
         rounds: 0,
         compacted: false,
         compacted_up_to: 0,
+        compacted_bytes: 0,
+        compacted_turns: 0,
         message_count: 0,
         summary: "",
         cp: std.buf.new<u8>(),
@@ -166,6 +175,8 @@ priv fn empty_session() -> Session {
         executed_tools: Vec.new<ExecutedTool>(),
         last_reply: "",
         compact_target: 0,
+        compact_bytes_delta: 0,
+        compact_turns_delta: 0,
         err_status: 500,
         err_body: "",
         history_json: "[]",
@@ -232,28 +243,47 @@ priv fn strip_trailing_slash(s: str) -> str {
     s[0..end].clone()
 }
 
-priv fn build_persist_sql(rec: tardigrade.EventRecord, cp: [u8]) -> str {
-    let cp_b64: str = std.enc.base64_str(cp, std.enc.Base64.Standard)
-    let p_port = std.json.encode(rec.port)
-    let p_name = std.json.encode(rec.name)
-    let p_pay = std.json.encode(rec.payload)
-    let p_cp = std.json.encode(cp_b64)
-    match rec.settles {
-        .Some(pos) => {
-            let p_atom = std.json.encode(pos.atom)
-            let p_sport = std.json.encode(pos.port)
-            op_sql(
-                "INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?); INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)",
-                "[$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport,$p_cp]",
-            )
-        },
-        .None => {
-            op_sql(
-                "INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL); INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)",
-                "[$p_port,$p_name,$p_pay,$p_cp]",
-            )
-        },
+priv fn restore_session_graph(sess: Session) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
+    restore_graph(sess.cp.view_of(), sess.compact_at_percent, sess.compact_to_percent)
+}
+
+priv fn persist_events_sql(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
+    let sql: str = ""
+    let params: str = "["
+    let first_param: bool = true
+    for i in 0..recs.len() {
+        let rec = recs[i]
+        if i > 0 { sql.push("; ") }
+        if !first_param { params.push(",") }
+        first_param = false
+        let p_port = std.json.encode(rec.port)
+        let p_name = std.json.encode(rec.name)
+        let p_pay = std.json.encode(rec.payload)
+        match rec.settles {
+            .Some(pos) => {
+                let p_atom = std.json.encode(pos.atom)
+                let p_sport = std.json.encode(pos.port)
+                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)")
+                params.push("$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport")
+            },
+            .None => {
+                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL)")
+                params.push("$p_port,$p_name,$p_pay")
+            },
+        }
     }
+    if recs.len() > 0 { sql.push("; ") }
+    sql.push("INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)")
+    if !first_param { params.push(",") }
+    let cp_b64: str = std.enc.base64_str(cp, std.enc.Base64.Standard)
+    let p_cp = std.json.encode(cp_b64)
+    params.push("$p_cp]")
+    op_sql(sql, params)
+}
+
+priv fn build_persist_sql(rec: tardigrade.EventRecord, cp: [u8]) -> str {
+    let recs: Vec<tardigrade.EventRecord> = [rec.clone()]
+    persist_events_sql(recs.view_of(), cp)
 }
 
 priv fn sync_graph_meta(g: tardigrade.Graph, handles: tardigrade.agent.Atoms, mut sess: Session) {
@@ -275,6 +305,8 @@ priv fn sync_graph_meta(g: tardigrade.Graph, handles: tardigrade.agent.Atoms, mu
     }
     if comp_opt is .Some(c) {
         sess.compacted_up_to = c.compacted_up_to
+        sess.compacted_bytes = c.compacted_bytes
+        sess.compacted_turns = c.compacted_turns
         sess.summary = c.summary.clone()
     }
 
@@ -366,7 +398,7 @@ priv fn settle_current_tool(mut sess: Session) -> str {
         output: sess.current_tool_output.clone(),
     })
 
-    let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
+    let (g, handles) = restore_session_graph(sess)
     let pos = tardigrade.EffectPos {
         seq: sess.tool_eff_seqs[idx],
         atom: sess.tool_eff_atoms[idx].clone(),
@@ -556,8 +588,9 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
         if req.base_url != "" { sess.base_url = strip_trailing_slash(req.base_url) }
         sess.now_ms = req.now_ms
         sess.now_iso = req.now_iso.clone()
-        if req.compact_max_messages > 0 { sess.compact_max = req.compact_max_messages }
-        if req.compact_keep_recent > 0 { sess.compact_keep = req.compact_keep_recent }
+        if req.context_window_tokens is .Some(w) { sess.context_window_tokens = w }
+        if req.compact_at_percent is .Some(p) { sess.compact_at_percent = p }
+        if req.compact_to_percent is .Some(p) { sess.compact_to_percent = p }
         if req.tool_output_token_limit > 0 { sess.tool_token_limit = req.tool_output_token_limit }
         if req.user_message_token_limit > 0 { sess.user_token_limit = req.user_message_token_limit }
         if req.limit > 0 { sess.history_limit = req.limit }
@@ -620,23 +653,53 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
                     }
                 }
             }
-            let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
-            if sess.is_alarm {
-                sync_graph_meta(g, handles, mut sess)
+            let (g, handles) = restore_session_graph(sess)
+            let live_model = tardigrade.agent.ModelInfo {
+                model: sess.model.clone(),
+                context_window_tokens: sess.context_window_tokens,
+            }
+            let cur_model: Option<tardigrade.agent.ModelInfo> = try {
+                g.read(handles.model)?
+            } catch {
+                _ => Option.None,
+            }
+            let model_unchanged: bool = match cur_model {
+                .Some(c) => c == live_model,
+                .None => false,
+            }
+            let to_persist: Vec<tardigrade.EventRecord> = Vec.new<tardigrade.EventRecord>()
+            if !model_unchanged {
+                to_persist.push(g.send(handles.model, tardigrade.agent.ModelEvent.ModelConfigured { info: move live_model }))
+            }
+            if !sess.is_alarm {
+                to_persist.push(g.send(handles.messages, tardigrade.agent.Event.MessageReceived { text: sess.text.clone() }))
+            }
+            sync_graph_meta(g, handles, mut sess)
+            if to_persist.len() == 0 {
                 return advance_loop(mut sess)
             }
-            let rec = g.send(handles.messages, tardigrade.agent.Event.MessageReceived { text: sess.text.clone() })
-            sync_graph_meta(g, handles, mut sess)
             sess.phase = Phase.WaitPersist
-            build_persist_sql(rec, sess.cp.view_of())
+            persist_events_sql(to_persist.view_of(), sess.cp.view_of())
         },
         .WaitPersist => advance_loop(mut sess),
         .WaitCompactRows => {
             let recs = rows_to_event_records(hr.rows_json)
-            let rel_target: u64 = if recs.len() > sess.compact_keep { recs.len() - sess.compact_keep } else { 0 }
-            let snapped: u64 = tardigrade.agent.snap_compaction_boundary(recs.view_of(), 0, rel_target)
-            sess.compact_target = sess.compacted_up_to + snapped
-            let slice = tardigrade.agent.decode_message_events(recs.view_of(), 0, snapped)
+            let keep_bytes: u64 = tardigrade.agent.compaction_keep_bytes(
+                sess.context_window_tokens,
+                tardigrade.agent.Compaction {
+                    compact_at_percent: sess.compact_at_percent,
+                    compact_to_percent: sess.compact_to_percent,
+                },
+            )
+            let split = tardigrade.agent.select_compaction_boundary(recs.view_of(), 0, keep_bytes)
+            if split.up_to == 0 {
+                sess.phase = Phase.WaitFinalAlarm
+                return op_alarm(Option.None)
+            }
+            sess.compact_target = sess.compacted_up_to + split.up_to
+            sess.compact_bytes_delta = split.compacted_bytes
+            sess.compact_turns_delta = split.compacted_turns
+            let slice = tardigrade.agent.decode_message_events(recs.view_of(), 0, split.up_to)
             let body = build_openai_summarize_body(sess.model, sess.summary, slice.view_of())
             sess.phase = Phase.WaitCompactHttp
             op_fetch("${sess.base_url}/chat/completions", body)
@@ -649,7 +712,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
                 .Some(r) => if r.text != "" { r.text } else { sess.summary.clone() },
                 .None => sess.summary.clone(),
             }
-            let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
+            let (g, handles) = restore_session_graph(sess)
             let pos = tardigrade.EffectPos {
                 seq: sess.active_eff_seq,
                 atom: sess.active_eff_atom.clone(),
@@ -657,6 +720,9 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             }
             let rec = g.settle(pos, handles.compaction, tardigrade.agent.CompactionEvent.Compacted {
                 up_to: sess.compact_target,
+                compacted_bytes: sess.compacted_bytes + sess.compact_bytes_delta,
+                compacted_turns: sess.compacted_turns + sess.compact_turns_delta,
+                settled_at_count: sess.message_count,
                 summary: move summary,
             })
             sync_graph_meta(g, handles, mut sess)
@@ -677,7 +743,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             for i in 0..reply.tool_calls.len() {
                 sess.pending_tools.push(reply.tool_calls[i].clone())
             }
-            let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
+            let (g, handles) = restore_session_graph(sess)
             let pos = tardigrade.EffectPos {
                 seq: sess.active_eff_seq,
                 atom: sess.active_eff_atom.clone(),
@@ -686,6 +752,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             let rec = g.settle(pos, handles.messages, tardigrade.agent.Event.ModelReturned {
                 text: move reply.text,
                 tool_calls: move reply.tool_calls,
+                usage: reply.usage,
             })
             sync_graph_meta(g, handles, mut sess)
             sess.phase = Phase.WaitPersist

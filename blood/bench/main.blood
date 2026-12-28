@@ -32,6 +32,13 @@ priv fn parse_planned_tools(text: str) -> u64 {
 }
 
 pub layer BenchModel: tardigrade.agent.Model {
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: "bench-mock",
+            context_window_tokens: tardigrade.agent.DEFAULT_CONTEXT_WINDOW_TOKENS,
+        }
+    }
+
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         let n: u64 = messages.len()
         let last_user: u64 = 0
@@ -89,8 +96,7 @@ pub fn bench_agent() -> tardigrade.agent.Program {
     tardigrade.agent.Program {
         system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
         compaction: tardigrade.agent.Compaction {
-            max_messages: 1_000_000,
-            keep_recent: 4,
+            compact_at_percent: 0,
         },
     }
 }

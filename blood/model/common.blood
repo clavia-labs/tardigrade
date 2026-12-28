@@ -12,6 +12,12 @@ pub const DEFAULT_ANTHROPIC_VERSION: str = "2023-06-01"
 /// DEFAULT_MAX_TOKENS is the default output token limit for providers that require it.
 pub const DEFAULT_MAX_TOKENS: u64 = 4096
 
+/// DEFAULT_OPENAI_CONTEXT_WINDOW is the default context window in tokens for OpenAI-compatible models.
+pub const DEFAULT_OPENAI_CONTEXT_WINDOW: u64 = 128_000
+
+/// DEFAULT_ANTHROPIC_CONTEXT_WINDOW is the default context window in tokens for Anthropic models.
+pub const DEFAULT_ANTHROPIC_CONTEXT_WINDOW: u64 = 200_000
+
 /// DEFAULT_SUMMARIZE_SYSTEM is the default system prompt used by Model.summarize.
 pub const DEFAULT_SUMMARIZE_SYSTEM: str = "Summarize the conversation concisely, preserving facts, decisions, and tool outputs."
 

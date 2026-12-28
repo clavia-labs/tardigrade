@@ -1,10 +1,13 @@
 namespace tardigrade.agent
 
-/// CompactRequest carries only the lightweight range `[from, up_to)` and prior summary.
+/// CompactRequest carries the uncompacted start index, prior compacted counters, target retained byte budget, and prior summary.
 @derive(bind.Pack)
 pub struct CompactRequest {
     pub from: u64,
-    pub up_to: u64,
+    pub prev_compacted_bytes: u64,
+    pub prev_compacted_turns: u64,
+    pub msg_count: u64,
+    pub keep_bytes: u64,
     pub prior_summary: str,
 }
 
@@ -12,15 +15,39 @@ impl tardigrade.Command for CompactRequest {
     fn name() -> str { "compact" }
 }
 
-/// CompactionReducer advances the durable CompactionState watermark and summary.
+/// ModelConfigReducer updates the active durable ModelInfo from port "model".
+pub struct ModelConfigReducer {}
+
+impl tardigrade.Reduce<Option<ModelInfo>, ModelEvent> for ModelConfigReducer {
+    fn reduce(_state: Option<ModelInfo>, ev: ModelEvent) -> Option<ModelInfo> {
+        match ev {
+            .ModelConfigured { info } => Option.Some(info.clone()),
+        }
+    }
+}
+
+/// model_atom registers the durable ModelInfo reducer on port "model".
+pub fn model_atom(
+    mut g: tardigrade.Graph,
+) -> tardigrade.State<Option<ModelInfo>, ModelEvent> {
+    g.reduce("model", Option.None, ModelConfigReducer {})
+}
+
+/// CompactionReducer advances the durable CompactionState watermark, compacted byte total, and summary.
 pub struct CompactionReducer {}
 
 impl tardigrade.Reduce<CompactionState, CompactionEvent> for CompactionReducer {
     fn reduce(state: CompactionState, ev: CompactionEvent) -> CompactionState {
         match ev {
-            .Compacted { up_to, summary } => {
+            .Compacted { up_to, compacted_bytes, compacted_turns, settled_at_count, summary } => {
                 if up_to > state.compacted_up_to {
-                    CompactionState { compacted_up_to: up_to, summary: summary.clone() }
+                    CompactionState {
+                        compacted_up_to: up_to,
+                        compacted_bytes,
+                        compacted_turns,
+                        settled_at_count,
+                        summary: summary.clone(),
+                    }
                 } else {
                     state.clone()
                 }
@@ -29,37 +56,75 @@ impl tardigrade.Reduce<CompactionState, CompactionEvent> for CompactionReducer {
     }
 }
 
-/// CompactEffect proposes a summarize effect in O(1) when uncompacted messages exceed `cfg.max_messages`.
+/// compaction_keep_bytes computes the target retained byte budget for `cfg` against `window_tokens`.
+/// Clamps `compact_to_percent` below `compact_at_percent` so the hysteresis band never collapses.
+pub fn compaction_keep_bytes(window_tokens: u64, cfg: Compaction) -> u64 {
+    let cpt: u64 = if cfg.chars_per_token > 0 { cfg.chars_per_token } else { DEFAULT_CHARS_PER_TOKEN }
+    let target_pct: u64 = if cfg.compact_to_percent < cfg.compact_at_percent {
+        cfg.compact_to_percent
+    } else {
+        cfg.compact_at_percent / 2
+    }
+    (window_tokens * target_pct / 100) * cpt
+}
+
+/// CompactEffect proposes a summarize effect in O(1) when estimated uncompacted tokens reach
+/// `compact_at_percent` of the active model's context window.
 pub struct CompactEffect {}
 
-impl tardigrade.Effect<(MessagesIndex, (CompactionState, (Vec<ToolCall>, Compaction))), bool> for CompactEffect {
+impl tardigrade.Effect<(MessagesIndex, (CompactionState, (Option<ModelInfo>, (Vec<ToolCall>, Compaction)))), bool> for CompactEffect {
     fn compute(
-        input: (MessagesIndex, (CompactionState, (Vec<ToolCall>, Compaction))),
+        input: (MessagesIndex, (CompactionState, (Option<ModelInfo>, (Vec<ToolCall>, Compaction)))),
     ) -> tardigrade.Output<bool> {
         let idx: MessagesIndex = input.0.clone()
         let comp: CompactionState = input.1.0.clone()
-        let pending_tools: Vec<ToolCall> = input.1.1.0.clone()
-        let cfg: Compaction = input.1.1.1
+        let model_opt: Option<ModelInfo> = input.1.1.0.clone()
+        let pending_tools: Vec<ToolCall> = input.1.1.1.0.clone()
+        let cfg: Compaction = input.1.1.1.1
 
-        if pending_tools.len() > 0 {
+        if pending_tools.len() > 0 || cfg.compact_at_percent == 0 {
             return tardigrade.Output.view(false)
         }
-        if idx.count <= comp.compacted_up_to {
-            return tardigrade.Output.view(false)
+        let window_tokens: u64 = match model_opt {
+            .Some(m) => m.context_window_tokens,
+            .None => 0,
         }
-        let uncompacted: u64 = idx.count - comp.compacted_up_to
-        if uncompacted <= cfg.max_messages || idx.count <= cfg.keep_recent {
+        if window_tokens == 0 || idx.count <= comp.compacted_up_to + 1 || idx.user_turns <= comp.compacted_turns + 1 {
             return tardigrade.Output.view(false)
         }
 
-        let target_up_to: u64 = idx.count - cfg.keep_recent
-        if target_up_to <= comp.compacted_up_to {
+        let cpt: u64 = if cfg.chars_per_token > 0 { cfg.chars_per_token } else { DEFAULT_CHARS_PER_TOKEN }
+        let msg_bytes: u64 = if idx.total_bytes > comp.compacted_bytes {
+            idx.total_bytes - comp.compacted_bytes
+        } else {
+            0
+        }
+        let uncompacted_bytes: u64 = msg_bytes + comp.summary.len()
+        let heuristic_tokens: u64 = (uncompacted_bytes + cpt - 1) / cpt
+        let estimated_tokens: u64 = if idx.anchor_input_tokens > 0 && idx.anchor_count > comp.settled_at_count {
+            let delta_bytes: u64 = if idx.total_bytes > idx.anchor_total_bytes {
+                idx.total_bytes - idx.anchor_total_bytes
+            } else {
+                0
+            }
+            let anchored: u64 = idx.anchor_input_tokens + (delta_bytes + cpt - 1) / cpt
+            if anchored > heuristic_tokens { anchored } else { heuristic_tokens }
+        } else {
+            heuristic_tokens
+        }
+        let trigger_tokens: u64 = window_tokens * cfg.compact_at_percent / 100
+        if trigger_tokens == 0 || estimated_tokens < trigger_tokens {
             return tardigrade.Output.view(false)
         }
+
+        let keep_bytes: u64 = compaction_keep_bytes(window_tokens, cfg)
 
         let req = CompactRequest {
             from: comp.compacted_up_to,
-            up_to: target_up_to,
+            prev_compacted_bytes: comp.compacted_bytes,
+            prev_compacted_turns: comp.compacted_turns,
+            msg_count: idx.count,
+            keep_bytes,
             prior_summary: comp.summary.clone(),
         }
         tardigrade.Output.command(true, "summarize", req)
@@ -76,16 +141,17 @@ pub struct CompactAtoms {
 pub fn compact_atoms(
     mut g: tardigrade.Graph,
     messages: tardigrade.State<MessagesIndex, Event>,
+    model: tardigrade.State<Option<ModelInfo>, ModelEvent>,
     pending_tools: atoms.Atom<Vec<ToolCall>>,
     cfg: Compaction,
 ) -> CompactAtoms {
     let state = g.reduce(
         "compaction",
-        CompactionState { compacted_up_to: 0, summary: "" },
+        CompactionState { compacted_up_to: 0, compacted_bytes: 0, compacted_turns: 0, settled_at_count: 0, summary: "" },
         CompactionReducer {},
     )
     let cfg_atom = g.constant(cfg)
-    let needs_compact = g.effect("compact", (messages, (state, (pending_tools, cfg_atom))), CompactEffect {})
+    let needs_compact = g.effect("compact", (messages, (state, (model, (pending_tools, cfg_atom)))), CompactEffect {})
 
     CompactAtoms { state, needs_compact }
 }

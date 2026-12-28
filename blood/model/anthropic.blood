@@ -3,6 +3,7 @@ namespace tardigrade.model
 /// AnthropicConfig configures an Anthropic /v1/messages provider.
 pub struct AnthropicConfig {
     pub model: str,
+    pub context_window_tokens: u64 = DEFAULT_ANTHROPIC_CONTEXT_WINDOW,
     pub api_key: Option<str> = Option.None,
     pub base_url: str = DEFAULT_ANTHROPIC_BASE_URL,
     pub api_version: str = DEFAULT_ANTHROPIC_VERSION,
@@ -30,9 +31,18 @@ priv struct AnthropicRespBlock {
 }
 
 @derive(std.Json)
+priv struct AnthropicRespUsage {
+    @std.Json(default: true) input_tokens: Option<u64>,
+    @std.Json(default: true) cache_creation_input_tokens: Option<u64>,
+    @std.Json(default: true) cache_read_input_tokens: Option<u64>,
+    @std.Json(default: true) output_tokens: Option<u64>,
+}
+
+@derive(std.Json)
 priv struct AnthropicResp {
     @std.Json(default: true) id: Option<str>,
     @std.Json(default: true) content: Vec<AnthropicRespBlock>,
+    @std.Json(default: true) usage: Option<AnthropicRespUsage>,
 }
 
 @derive(std.Json)
@@ -425,10 +435,18 @@ pub fn anthropic_parse_response(body: str) -> tardigrade.agent.ModelReply fails 
             })
         }
     }
+    let usage: Option<tardigrade.agent.ModelUsage> = match resp.usage {
+        .Some(u) => Option.Some(tardigrade.agent.ModelUsage {
+            input_tokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
+            output_tokens: u.output_tokens ?? 0,
+        }),
+        .None => Option.None,
+    }
     tardigrade.agent.ModelReply {
         text: move text,
         tool_calls: move tool_calls,
         reasoning: move reasoning,
+        usage,
     }
 }
 
@@ -506,6 +524,13 @@ pub fn anthropic_complete(
 pub layer AnthropicModel(cfg: AnthropicConfig): tardigrade.agent.Model
     needs { http.Client, tardigrade.services.ObjectStorage }
 {
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         anthropic_complete(cfg, messages)?
     }
@@ -930,6 +955,13 @@ pub fn anthropic_complete_stream(
 pub layer AnthropicStreamModel(cfg: AnthropicConfig): tardigrade.agent.Model
     needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
 {
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         anthropic_complete_stream(cfg, messages)?
     }

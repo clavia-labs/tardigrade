@@ -3,6 +3,7 @@ namespace tardigrade.agent
 /// Atoms bundles the O(1) control-plane atoms for a full agent actor.
 pub struct Atoms {
     pub system: atoms.Atom<str>,
+    pub model: tardigrade.State<Option<ModelInfo>, ModelEvent>,
     pub messages: tardigrade.State<MessagesIndex, Event>,
     pub compaction: tardigrade.State<CompactionState, CompactionEvent>,
     pub pending_tools: atoms.Atom<Vec<ToolCall>>,
@@ -13,16 +14,18 @@ pub struct Atoms {
     pub running_tasks: atoms.Atom<u64>,
 }
 
-/// build_agent composes O(1) messages index, tools, compaction, inference, and background tasks.
+/// build_agent composes O(1) messages index, model info, tools, compaction, inference, and background tasks.
 pub fn build_agent(mut g: tardigrade.Graph, cfg: Program) -> Atoms {
     let system = g.constant(cfg.system.clone())
+    let model = model_atom(mut g)
     let messages = messages_atom(mut g)
     let (pending_tools, tools) = tools_atoms(mut g)
-    let compact = compact_atoms(mut g, messages, pending_tools, cfg.compaction)
+    let compact = compact_atoms(mut g, messages, model, pending_tools, cfg.compaction)
     let infer = infer_atom(mut g, system, messages, compact.state, pending_tools, compact.needs_compact)
     let bg = tasks_atoms(mut g)
     Atoms {
         system,
+        model,
         messages,
         compaction: compact.state,
         pending_tools,
@@ -136,6 +139,49 @@ pub fn message(
     }
 }
 
+priv fn sync_model_info(
+    mut a: tardigrade.Actor<Atoms>,
+) -> ()
+    needs { tardigrade.services.EventLog, Model }
+    fails { tardigrade.services.EventLogError }
+{
+    let live: ModelInfo = Model.info()
+    let cur: Option<ModelInfo> = try {
+        a.read(a.atoms.model)?
+    } catch {
+        _ => Option.None,
+    }
+    let unchanged: bool = match cur {
+        .Some(c) => c == live,
+        .None => false,
+    }
+    if !unchanged {
+        a.send(a.atoms.model, ModelEvent.ModelConfigured { info: move live })?
+    }
+}
+
+priv fn execute_compact(
+    cr: CompactRequest,
+) -> Option<CompactionEvent>
+    needs { tardigrade.services.EventLog, Model }
+    fails { tardigrade.services.EventLogError, ModelError }
+{
+    let all_recs = tardigrade.services.EventLog.load_port("messages")?
+    let split = select_compaction_boundary(all_recs.view_of(), cr.from, cr.keep_bytes)
+    if split.up_to <= cr.from {
+        return Option.None
+    }
+    let slice = decode_message_events(all_recs.view_of(), cr.from, split.up_to)
+    let summary = Model.summarize(cr.prior_summary, slice)?
+    Option.Some(CompactionEvent.Compacted {
+        up_to: split.up_to,
+        compacted_bytes: cr.prev_compacted_bytes + split.compacted_bytes,
+        compacted_turns: cr.prev_compacted_turns + split.compacted_turns,
+        settled_at_count: cr.msg_count,
+        summary: move summary,
+    })
+}
+
 /// run executes all pending compact, model, and parallel tool effects until convergence.
 /// Message bodies are loaded from EventLog once per Model/Compact call, keeping Graph O(1).
 pub fn run(
@@ -145,6 +191,7 @@ pub fn run(
     needs { std.tasks.Tasks, tardigrade.services.EventLog, Model, Tools }
     fails { tardigrade.services.EventLogError, ModelError }
 {
+    sync_model_info(mut a)?
     let msg_port: str = a.port_name(a.atoms.messages)
     let comp_port: str = a.port_name(a.atoms.compaction)
 
@@ -178,16 +225,10 @@ pub fn run(
                     bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
                 }
                 if req_opt is .Some(cr) {
-                    let all_recs = tardigrade.services.EventLog.load_port("messages")?
-                    let up_to: u64 = snap_compaction_boundary(all_recs.view_of(), cr.from, cr.up_to)
-                    let slice = decode_message_events(all_recs.view_of(), cr.from, up_to)
-                    let summary = Model.summarize(cr.prior_summary, slice)?
-                    if a.settle(
-                        p.pos,
-                        a.atoms.compaction,
-                        CompactionEvent.Compacted { up_to, summary: move summary },
-                    )? {
-                        settled_this_round = settled_this_round + 1
+                    if execute_compact(cr)? is .Some(ev) {
+                        if a.settle(p.pos, a.atoms.compaction, ev)? {
+                            settled_this_round = settled_this_round + 1
+                        }
                     }
                 }
             } else if p.name == "model" {
@@ -207,6 +248,7 @@ pub fn run(
                             text: move reply.text,
                             tool_calls: move reply.tool_calls,
                             reasoning: move reply.reasoning,
+                            usage: reply.usage,
                         },
                     )? {
                         settled_this_round = settled_this_round + 1
@@ -325,15 +367,10 @@ pub layer Effects: tardigrade.Effects
             }
             if req_opt is .Some(cr) {
                 return try {
-                    let all_recs = tardigrade.services.EventLog.load_port("messages")?
-                    let up_to: u64 = snap_compaction_boundary(all_recs.view_of(), cr.from, cr.up_to)
-                    let slice = decode_message_events(all_recs.view_of(), cr.from, up_to)
-                    let summary = Model.summarize(cr.prior_summary, slice)?
-                    tardigrade.EffectOutcome.event(
-                        p.pos,
-                        "compaction",
-                        CompactionEvent.Compacted { up_to, summary: move summary },
-                    )
+                    match execute_compact(cr)? {
+                        .Some(ev) => tardigrade.EffectOutcome.event(p.pos, "compaction", ev),
+                        .None => tardigrade.EffectOutcome.Ignore,
+                    }
                 } catch {
                     _ => tardigrade.EffectOutcome.Ignore,
                 }
@@ -359,6 +396,7 @@ pub layer Effects: tardigrade.Effects
                             text: move reply.text,
                             tool_calls: move reply.tool_calls,
                             reasoning: move reply.reasoning,
+                            usage: reply.usage,
                         },
                     )
                 } catch {

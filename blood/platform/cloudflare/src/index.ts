@@ -13,6 +13,9 @@ export {
 } from "./sandbox.ts";
 
 export const DEFAULT_MODEL_TIMEOUT_MS = 120_000;
+export const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
+export const DEFAULT_COMPACT_AT_PERCENT = 80;
+export const DEFAULT_COMPACT_TO_PERCENT = 50;
 export const DEFAULT_CHARS_PER_TOKEN = 4;
 export const DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT = 10_000;
 export const DEFAULT_USER_MESSAGE_TOKEN_LIMIT = 262_144;
@@ -37,6 +40,7 @@ export interface TardigradeEnv {
 	OPENAI_API_KEY?: string;
 	OPENAI_BASE_URL?: string;
 	OPENAI_MODEL?: string;
+	OPENAI_CONTEXT_WINDOW?: string;
 }
 
 type HostIo =
@@ -337,12 +341,14 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 			this.encodedMsgs = [];
 			this.encodedFrom = -1;
 		}
+		const envWindow = Number(this.env.OPENAI_CONTEXT_WINDOW);
 		let session: Uint8Array = new Uint8Array(0);
 		let input = JSON.stringify({
 			now_ms: Date.now(),
 			now_iso: new Date().toISOString(),
 			model: this.env.OPENAI_MODEL || "gpt-4o-mini",
 			base_url: this.env.OPENAI_BASE_URL || "https://api.openai.com/v1",
+			...(Number.isSafeInteger(envWindow) && envWindow > 0 ? { context_window_tokens: envWindow } : {}),
 			...initialReq,
 		});
 

@@ -151,8 +151,8 @@ The `tardigrade.agent.Program` composes the agent atoms with defaults you can ov
 let meeseeks = tardigrade.agent.Program {
     system: "You are Meeseeks. Your purpose is to help the user complete their task.",
     compaction: tardigrade.agent.Compaction {
-        max_messages: 5,
-        keep_recent: 2,
+        compact_at_percent: 80,
+        compact_to_percent: 50,
     },
 }
 ```
