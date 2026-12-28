@@ -85,14 +85,14 @@ pub layer BenchTools: tardigrade.agent.Tools {
     }
 }
 
-pub fn build_bench_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentHandles {
-    tardigrade.agent.build_agent(mut g, tardigrade.agent.AgentConfig {
+pub fn bench_agent() -> tardigrade.agent.Program {
+    tardigrade.agent.Program {
         system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
         compaction: tardigrade.agent.CompactConfig {
             max_messages: 1_000_000,
             keep_recent: 4,
         },
-    })
+    }
 }
 
 pub fn println(s: str) needs { std.sys.Stdio } {
@@ -115,11 +115,11 @@ pub fn run_turn(
 
 priv fn run_size(turns: u64, db_path: str) -> () needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools } fails { tardigrade.services.EventLogError } {
     provide {
-        tardigrade.sqlite.SqliteEventLog(db_path),
+        tardigrade.platform.native.SqliteEventLog(db_path),
     } {
         // Phase 1: seed N historical turns + checkpoint
         let seed_t0 = std.perf.now_ns()
-        let seed_actor_res = try { tardigrade.Actor.open(build_bench_agent)? }
+        let seed_actor_res = try { tardigrade.Actor.wake(bench_agent())? }
         let .Ok(seed_a) = move seed_actor_res else {
             println("seed open failed")
             return
@@ -137,7 +137,7 @@ priv fn run_size(turns: u64, db_path: str) -> () needs { std.sys.Stdio, std.sys.
         let bytes_before = std.perf.heap_bytes()
         let cold_t0 = std.perf.now_ns()
 
-        let cold_res = try { tardigrade.Actor.open(build_bench_agent)? }
+        let cold_res = try { tardigrade.Actor.wake(bench_agent())? }
         let .Ok(a) = move cold_res else {
             println("cold open failed")
             return

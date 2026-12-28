@@ -47,15 +47,15 @@ pub layer ToolsStub: tardigrade.agent.Tools {
     }
 }
 
-// Explicit actor builder with a small compaction threshold so 2 turns exercise compaction
-priv fn build_demo_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentHandles {
-    tardigrade.agent.build_agent(mut g, tardigrade.agent.AgentConfig {
+// Agent program with a small compaction threshold so 2 turns exercise compaction
+priv fn demo_agent() -> tardigrade.agent.Program {
+    tardigrade.agent.Program {
         system: "You are a concise travel assistant.",
         compaction: tardigrade.agent.CompactConfig {
             max_messages: 5,
             keep_recent: 2,
         },
-    })
+    }
 }
 
 // HTTP API surface wired to tardigrade.Actor<AgentHandles>
@@ -88,7 +88,7 @@ pub layer AgentApi.Live: AgentApi
     needs { tardigrade.services.EventLog, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools }
 {
     fn ask(req: AskReq) -> AskResp {
-        let actor_res = try { tardigrade.Actor.open(build_demo_agent)? }
+        let actor_res = try { tardigrade.Actor.wake(demo_agent())? }
         let .Ok(a) = move actor_res else {
             return AskResp {
                 reply: "(open failed)",
@@ -138,7 +138,7 @@ pub layer AgentApi.Live: AgentApi
     }
 
     fn context() -> Vec<tardigrade.agent.Message> {
-        let actor_res = try { tardigrade.Actor.open(build_demo_agent)? }
+        let actor_res = try { tardigrade.Actor.wake(demo_agent())? }
         let .Ok(a) = move actor_res else {
             return Vec.new<tardigrade.agent.Message>()
         }
@@ -160,7 +160,7 @@ pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { htt
     let db_path: str = std.sys.Env.var("AGENT_DB") ?? "/tmp/tardigrade_agent.db"
     provide {
         std.tasks.PoolTasks,
-        tardigrade.sqlite.SqliteEventLog(db_path),
+        tardigrade.platform.native.SqliteEventLog(db_path),
         ModelStub,
         ToolsStub,
         AgentApi.Live,

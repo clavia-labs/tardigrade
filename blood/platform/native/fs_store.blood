@@ -1,0 +1,78 @@
+namespace tardigrade.platform.native
+
+priv fn object_file_name(key: str) -> str {
+    let out: str = ""
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        // Replace ':' and '/' so keys map safely to flat filenames.
+        if b == 58u8 || b == 47u8 {
+            out.push("_")
+        } else {
+            out.push(key[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn object_path(dir: str, key: str) -> str {
+    let name: str = object_file_name(key)
+    "${dir}/${name}"
+}
+
+/// FsObjectBacking stores immutable objects as atomic files under `dir` using std.sys.Fs.
+/// Pair with MemoryObjectCache + CachedObjectStorage for bounded LRU caching.
+pub layer FsObjectBacking(dir: str): tardigrade.services.ObjectBacking
+    needs { std.sys.Fs }
+{
+    fn read(key: str) -> Option<Vec<u8>> fails { tardigrade.services.ObjectStorageError } {
+        let path: str = object_path(dir, key)
+        let present: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            err => fail tardigrade.services.ObjectStorageError {
+                kind: tardigrade.services.ObjectStorageErrorKind.Read,
+                reference: Option.None,
+                message: "fs exists failed: $err",
+            },
+        }
+        if !present {
+            return Option.None
+        }
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            err => fail tardigrade.services.ObjectStorageError {
+                kind: tardigrade.services.ObjectStorageErrorKind.Read,
+                reference: Option.None,
+                message: "fs read failed: $err",
+            },
+        }
+        Option.Some(move bytes)
+    }
+
+    fn write(key: str, bytes: [u8]) -> () fails { tardigrade.services.ObjectStorageError } {
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            err => fail tardigrade.services.ObjectStorageError {
+                kind: tardigrade.services.ObjectStorageErrorKind.Write,
+                reference: Option.None,
+                message: "fs make_dir_all failed: $err",
+            },
+        }
+        let path: str = object_path(dir, key)
+        try {
+            std.sys.Fs.write(path, bytes.to_vec())?
+        } catch {
+            err => fail tardigrade.services.ObjectStorageError {
+                kind: tardigrade.services.ObjectStorageErrorKind.Write,
+                reference: Option.None,
+                message: "fs write failed: $err",
+            },
+        }
+    }
+
+    fn url(_key: str, _media_type: Option<str>) -> Option<str> fails { tardigrade.services.ObjectStorageError } {
+        Option.None
+    }
+}

@@ -1,8 +1,8 @@
 Package {
-    name: "tardigrade.sqlite"
+    name: "tardigrade.platform.native"
     caps: [.Clock, .Fs, .Stdio]
     deps: [
-        Dep { name: "tardigrade", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

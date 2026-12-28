@@ -6,7 +6,7 @@ namespace tardigrade.wasm
 // - JS host owns the warm full Message[] history, DO SQLite, and Model/Tool IO.
 
 priv fn build_wasm_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentHandles {
-    tardigrade.agent.build_agent(mut g, tardigrade.agent.AgentConfig {
+    tardigrade.agent.build_agent(mut g, tardigrade.agent.Program {
         system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
         compaction: tardigrade.agent.CompactConfig {
             max_messages: 1_000_000,

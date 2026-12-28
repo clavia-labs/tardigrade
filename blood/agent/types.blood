@@ -27,9 +27,9 @@ pub struct CompactConfig {
     pub keep_recent: u64 = DEFAULT_KEEP_RECENT,
 }
 
-/// AgentConfig configures an agent actor's prompt and compaction policy.
+/// Program configures an agent actor's prompt and compaction policy.
 @derive(Eq, Show, bind.Pack)
-pub struct AgentConfig {
+pub struct Program {
     pub system: str = "You are a helpful assistant.",
     pub compaction: CompactConfig = CompactConfig {},
 }

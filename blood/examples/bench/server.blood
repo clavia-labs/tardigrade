@@ -29,14 +29,14 @@ pub layer BenchApi.Live: BenchApi
     needs { tardigrade.services.EventLog, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools }
 {
     fn wake() -> TurnResp {
-        let res = try { tardigrade.Actor.open(build_bench_agent)? }
+        let res = try { tardigrade.Actor.wake(bench_agent())? }
         let .Ok(a) = move res else { return TurnResp { msgs: 0, seq: 0 } }
         let msgs = try { a.read(a.handles.messages)?.count } catch { _ => 0 }
         TurnResp { msgs, seq: a.log_seq() }
     }
 
     fn turn(req: TurnReq) -> TurnResp {
-        let res = try { tardigrade.Actor.open(build_bench_agent)? }
+        let res = try { tardigrade.Actor.wake(bench_agent())? }
         let .Ok(a) = move res else { return TurnResp { msgs: 0, seq: 0 } }
         run_turn(mut a, req.text)
         let _ = try { a.checkpoint()? } catch { _ => () }
@@ -60,8 +60,8 @@ priv fn seed_fixture(turns: u64, db_path: str) -> ()
     needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, tardigrade.agent.Model, tardigrade.agent.Tools }
     fails { tardigrade.services.EventLogError }
 {
-    provide { tardigrade.sqlite.SqliteEventLog(db_path) } {
-        let res = try { tardigrade.Actor.open(bench.build_bench_agent)? }
+    provide { tardigrade.platform.native.SqliteEventLog(db_path) } {
+        let res = try { tardigrade.Actor.wake(bench.bench_agent())? }
         let .Ok(a) = move res else { return }
         for i in 0..turns {
             let prompt: str = if i % 3 == 2 { "tools=0" } else { "tools=1" }
@@ -86,7 +86,7 @@ pub fn main() -> ()
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
-        tardigrade.sqlite.SqliteEventLog(db_path),
+        tardigrade.platform.native.SqliteEventLog(db_path),
         bench.BenchModel,
         bench.BenchTools,
         bench.BenchApi.Live,

@@ -4,6 +4,6 @@ Package {
     deps: [
         Dep { name: "atoms", source: .Path { path: "../../atoms" }, caps: [] }
         Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
-        Dep { name: "tardigrade.sqlite", source: .Path { path: "../../sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "tardigrade.platform.native", source: .Path { path: "../../platform/native" }, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

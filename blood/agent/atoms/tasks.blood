@@ -13,7 +13,7 @@ impl tardigrade.EffectKind for TaskRequest {
 /// TasksReducer maintains durable TaskRecord entries on port "tasks".
 pub struct TasksReducer {}
 
-impl tardigrade.Durable<Vec<TaskRecord>, TaskEvent> for TasksReducer {
+impl tardigrade.Reducer<Vec<TaskRecord>, TaskEvent> for TasksReducer {
     fn reduce(records: Vec<TaskRecord>, ev: TaskEvent) -> Vec<TaskRecord> {
         let out: Vec<TaskRecord> = Vec.new<TaskRecord>()
         match ev {

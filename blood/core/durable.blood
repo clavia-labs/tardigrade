@@ -20,8 +20,8 @@ pub struct EventRecord {
     pub settles: Option<EffectPosition>,
 }
 
-/// Durable reduces incoming events of type `E` into persistent atom state.
-pub trait Durable<State, E> {
+/// Reducer reduces incoming events of type `E` into persistent atom state.
+pub trait Reducer<State, E> {
     fn reduce(state: State, event: E) -> State
 }
 
@@ -31,7 +31,7 @@ priv struct Subscription {
     apply: fn(mut atoms.Store, u32, [u8]) -> bool,
 }
 
-priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Durable<State, E>>(
+priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Reducer<State, E>>(
     mut s: atoms.Store,
     node_id: u32,
     payload: [u8],
@@ -50,14 +50,14 @@ priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Durable<State, E>>(
     }
     let .Some(event) = maybe_event else { return false }
 
-    let next: State = Durable.reduce<R>(state, event)
+    let next: State = Reducer.reduce<R>(state, event)
     let packed: buf<u8> = atoms.pack(next)
     s.set_raw(node_id, move packed)
 }
 
 /// Graph.durable registers a durable atom on input `port` initialized to `initial`,
 /// returning its readout handle `atoms.Atom<State>` and typed input handle `Input<E>`.
-pub fn Graph.durable<State: bind.Pack, E: bind.Pack, R: Durable<State, E>>(
+pub fn Graph.durable<State: bind.Pack, E: bind.Pack, R: Reducer<State, E>>(
     mut g: Graph,
     port: str,
     initial: State,

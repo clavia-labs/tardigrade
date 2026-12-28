@@ -15,7 +15,7 @@ impl tardigrade.EffectKind for CompactRequest {
 /// CompactionReducer advances the durable CompactionState watermark and summary.
 pub struct CompactionReducer {}
 
-impl tardigrade.Durable<CompactionState, CompactionEvent> for CompactionReducer {
+impl tardigrade.Reducer<CompactionState, CompactionEvent> for CompactionReducer {
     fn reduce(state: CompactionState, ev: CompactionEvent) -> CompactionState {
         match ev {
             .Compacted { up_to, summary } => {

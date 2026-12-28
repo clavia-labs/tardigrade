@@ -1,18 +1,23 @@
 namespace tardigrade
 
+/// Program defines an actor's reactive atom graph and returns its typed handles.
+pub trait Program<A> {
+    fn build(program: Self, mut g: Graph) -> A
+}
+
 /// Actor pairs an actor's typed handles `A` with its live Graph backed by EventLog.
 pub struct Actor<A> {
     pub handles: A,
     graph: Graph,
 }
 
-/// Actor.open builds the actor graph, hydrates from the latest compatible Checkpoint if present,
+/// Actor.wake builds the actor graph from `program`, hydrates from the latest compatible Checkpoint if present,
 /// and replays only the remaining EventLog tail (falling back to full replay on layout change).
-pub fn Actor.open<A>(
-    build: fn(mut Graph) -> A,
+pub fn Actor.wake<A, P: Program<A>>(
+    program: P,
 ) -> Actor<A> needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
     let g: Graph = Graph.new()
-    let handles: A = build(mut g)
+    let handles: A = Program.build(program, mut g)
     let restored: bool = match tardigrade.services.EventLog.load_checkpoint()? {
         .Some(cp) => g.restore(cp),
         .None => false,

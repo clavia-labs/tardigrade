@@ -1,5 +1,5 @@
 Workspace {
-    members: ["atoms", "core", "sqlite", "agent", "libraries", "model", "wasm", "examples/counter", "examples/agent", "examples/bench"]
+    members: ["atoms", "core", "agent", "libraries", "model", "platform/native", "platform/wasm", "examples/counter", "examples/agent", "examples/bench"]
     toolchain: "0.0.23"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

@@ -13,7 +13,7 @@ impl tardigrade.EffectKind for ToolRequest {
 /// PendingToolsReducer tracks unsettled tool calls directly from the "messages" event stream in O(1).
 pub struct PendingToolsReducer {}
 
-impl tardigrade.Durable<Vec<ToolCall>, AgentEvent> for PendingToolsReducer {
+impl tardigrade.Reducer<Vec<ToolCall>, AgentEvent> for PendingToolsReducer {
     fn reduce(pending: Vec<ToolCall>, ev: AgentEvent) -> Vec<ToolCall> {
         match ev {
             .MessageReceived { .. } | .UserPartsReceived { .. } => Vec.new<ToolCall>(),

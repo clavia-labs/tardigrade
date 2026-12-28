@@ -16,10 +16,10 @@ impl tardigrade.Event for CounterEvent {
     }
 }
 
-// 2. Reusable durable reducer
-pub struct CountReducer {}
+// 2. Durable reducer
+pub struct Count {}
 
-impl tardigrade.Durable<i64, CounterEvent> for CountReducer {
+impl tardigrade.Reducer<i64, CounterEvent> for Count {
     fn reduce(count: i64, ev: CounterEvent) -> i64 {
         match ev {
             .Incremented => count + 1,
@@ -28,19 +28,10 @@ impl tardigrade.Durable<i64, CounterEvent> for CountReducer {
     }
 }
 
-// 3. Derived atom: total = likes + views
-pub struct Add {}
-
-impl atoms.Derive<(i64, i64), i64> for Add {
-    fn compute(pair: (i64, i64)) -> i64 {
-        pair.0 + pair.1
-    }
-}
-
-// 4. Effect input + Blood service & live layer
+// 3. Effect input + Blood service & live layer
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct NotifyPayload {
-    pub total: i64,
+    pub count: i64,
 }
 
 impl tardigrade.EffectKind for NotifyPayload {
@@ -48,7 +39,7 @@ impl tardigrade.EffectKind for NotifyPayload {
 }
 
 pub service Notify {
-    fn send(total: i64) -> ()
+    fn send(count: i64) -> ()
 }
 
 priv fn println(s: str) needs { std.sys.Stdio } {
@@ -56,72 +47,84 @@ priv fn println(s: str) needs { std.sys.Stdio } {
 }
 
 pub layer NotifyLive: Notify needs { std.sys.Stdio } {
-    fn send(total: i64) -> () {
-        println("  [IO] Notify.send: total=$total is even!")
+    fn send(count: i64) -> () {
+        println("  [IO] Notify.send: $count is even!")
     }
 }
 
-// 5. Effect atom: proposes Notify on port "notify" when total is positive and even
+// 4. Effect atom: proposes Notify on port "notify" when count is positive and even
 pub struct EvenNotify {}
 
 impl tardigrade.Effect<i64, i64> for EvenNotify {
-    fn compute(total: i64) -> tardigrade.EffectOut<i64> {
-        if total > 0 && total % 2 == 0 {
-            let spec = tardigrade.EffectSpec.of("notify", NotifyPayload { total })
-            tardigrade.EffectOut.with_effect(move total, move spec)
+    fn compute(count: i64) -> tardigrade.EffectOut<i64> {
+        if count > 0 && count % 2 == 0 {
+            let spec = tardigrade.EffectSpec.of("notify", NotifyPayload { count })
+            tardigrade.EffectOut.with_effect(move count, move spec)
         } else {
-            tardigrade.EffectOut.view(move total)
+            tardigrade.EffectOut.view(move count)
         }
     }
 }
 
-// 6. Actor wiring
-pub struct App {
-    pub likes: atoms.Atom<i64>,
-    pub likes_in: tardigrade.Input<CounterEvent>,
-    pub views: atoms.Atom<i64>,
-    pub views_in: tardigrade.Input<CounterEvent>,
-    pub total: atoms.Atom<i64>,
+// 5. Actor program
+pub struct CounterHandles {
+    pub count: atoms.Atom<i64>,
+    pub count_in: tardigrade.Input<CounterEvent>,
     pub view: atoms.Atom<i64>,
 }
 
-pub fn App.build(mut g: tardigrade.Graph) -> App {
-    let (likes, likes_in) = g.durable<i64, CounterEvent, CountReducer>("likes", 0)
-    let (views, views_in) = g.durable<i64, CounterEvent, CountReducer>("views", 0)
-    let total = g.derive<(atoms.Atom<i64>, atoms.Atom<i64>), (i64, i64), i64, Add>((likes, views))
-    let view = g.effect<atoms.Atom<i64>, i64, i64, EvenNotify>("even_notify", total)
-    App { likes, likes_in, views, views_in, total, view }
-}
+pub struct Counter {}
 
-// 7. External typed actor methods (pure state-machine interface to the outside world)
-pub struct IncrementLikes {}
-
-impl tardigrade.Method<App, (), i64, ()> for IncrementLikes {
-    fn on_receive(handles: App, mut g: tardigrade.Graph, _input: ()) -> Vec<tardigrade.EventRecord> {
-        [g.send(handles.likes_in, CounterEvent.Incremented)]
-    }
-
-    fn result(handles: App, g: tardigrade.Graph, _input: ()) -> tardigrade.MethodStatus<i64, ()> fails { atoms.ReadError } {
-        let total = g.read(handles.total)?
-        tardigrade.MethodStatus.Completed { output: total }
+impl tardigrade.Program<CounterHandles> for Counter {
+    fn build(_program: Counter, mut g: tardigrade.Graph) -> CounterHandles {
+        let (count, count_in) = g.durable<i64, CounterEvent, Count>("count", 0)
+        let view = g.effect<atoms.Atom<i64>, i64, i64, EvenNotify>("notify", count)
+        CounterHandles { count, count_in, view }
     }
 }
 
-pub struct GetTotal {}
+// 6. Typed actor methods
+pub struct Increment {}
 
-impl tardigrade.Method<App, (), i64, ()> for GetTotal {
-    fn on_receive(_handles: App, mut _g: tardigrade.Graph, _input: ()) -> Vec<tardigrade.EventRecord> {
+impl tardigrade.Method<CounterHandles, (), i64, ()> for Increment {
+    fn on_receive(handles: CounterHandles, mut g: tardigrade.Graph, _input: ()) -> Vec<tardigrade.EventRecord> {
+        [g.send(handles.count_in, CounterEvent.Incremented)]
+    }
+
+    fn result(handles: CounterHandles, g: tardigrade.Graph, _input: ()) -> tardigrade.MethodStatus<i64, ()> fails { atoms.ReadError } {
+        let count = g.read(handles.count)?
+        tardigrade.MethodStatus.Completed { output: count }
+    }
+}
+
+pub struct Decrement {}
+
+impl tardigrade.Method<CounterHandles, (), i64, ()> for Decrement {
+    fn on_receive(handles: CounterHandles, mut g: tardigrade.Graph, _input: ()) -> Vec<tardigrade.EventRecord> {
+        [g.send(handles.count_in, CounterEvent.Decremented)]
+    }
+
+    fn result(handles: CounterHandles, g: tardigrade.Graph, _input: ()) -> tardigrade.MethodStatus<i64, ()> fails { atoms.ReadError } {
+        let count = g.read(handles.count)?
+        tardigrade.MethodStatus.Completed { output: count }
+    }
+}
+
+pub struct GetCount {}
+
+impl tardigrade.Method<CounterHandles, (), i64, ()> for GetCount {
+    fn on_receive(_handles: CounterHandles, mut _g: tardigrade.Graph, _input: ()) -> Vec<tardigrade.EventRecord> {
         Vec.new<tardigrade.EventRecord>()
     }
 
-    fn result(handles: App, g: tardigrade.Graph, _input: ()) -> tardigrade.MethodStatus<i64, ()> fails { atoms.ReadError } {
-        let total = g.read(handles.total)?
-        tardigrade.MethodStatus.Completed { output: total }
+    fn result(handles: CounterHandles, g: tardigrade.Graph, _input: ()) -> tardigrade.MethodStatus<i64, ()> fails { atoms.ReadError } {
+        let count = g.read(handles.count)?
+        tardigrade.MethodStatus.Completed { output: count }
     }
 }
 
 priv fn drain_effects(
-    mut actor: tardigrade.Actor<App>,
+    mut actor: tardigrade.Actor<CounterHandles>,
 ) -> () needs { Notify, tardigrade.services.EventLog, std.sys.Stdio } {
     let pending = actor.pending_effects()
     for i in 0..pending.len() {
@@ -135,7 +138,7 @@ priv fn drain_effects(
             }
             if r_opt is .Some(np) {
                 println("  executing effect (seq=${p.pos.seq}, atom=${p.pos.atom}, port=${p.pos.port})")
-                Notify.send(np.total)
+                Notify.send(np.count)
                 let _ = try { let _ = actor.settle_only(p.pos)? } catch { _ => () }
             }
         }
@@ -144,15 +147,15 @@ priv fn drain_effects(
 
 pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { tardigrade.services.EventLogError } {
     let db_path: str = std.sys.Env.var("COUNTER_DB") ?? "/tmp/tardigrade_counter.db"
-    provide { NotifyLive, tardigrade.sqlite.SqliteEventLog(db_path) } {
-        let actor_res = try { tardigrade.Actor.open(App.build)? }
+    provide { NotifyLive, tardigrade.platform.native.SqliteEventLog(db_path) } {
+        let actor_res = try { tardigrade.Actor.wake(Counter {})? }
         let .Ok(actor) = move actor_res else {
-            println("failed to open actor")
+            println("failed to wake actor")
             return
         }
 
         let before_status: tardigrade.MethodStatus<i64, ()> = try {
-            actor.observe<App, (), i64, (), GetTotal>(())?
+            actor.observe<CounterHandles, (), i64, (), GetCount>(())?
         } catch {
             _ => tardigrade.MethodStatus.Pending,
         }
@@ -160,10 +163,10 @@ pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { tar
             .Completed { output } => output,
             _ => -1,
         }
-        println("opened actor at seq=${actor.log_seq()} -> total=$before, pending=${actor.pending_effects().len()}")
+        println("woke actor at seq=${actor.log_seq()} -> count=$before, pending=${actor.pending_effects().len()}")
 
         let call_status: tardigrade.MethodStatus<i64, ()> = try {
-            actor.call<App, (), i64, (), IncrementLikes>(())?
+            actor.call<CounterHandles, (), i64, (), Increment>(())?
         } catch {
             _ => tardigrade.MethodStatus.Pending,
         }
@@ -177,6 +180,6 @@ pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { tar
             let _ = try { actor.checkpoint()? } catch { _ => () }
             println("saved checkpoint at seq=${actor.log_seq()}")
         }
-        println("after IncrementLikes -> total=$after, log_seq=${actor.log_seq()}, pending=${actor.pending_effects().len()}")
+        println("after Increment -> count=$after, log_seq=${actor.log_seq()}, pending=${actor.pending_effects().len()}")
     }
 }

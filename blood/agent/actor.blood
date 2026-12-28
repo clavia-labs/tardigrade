@@ -17,7 +17,7 @@ pub struct AgentHandles {
 }
 
 /// build_agent composes O(1) messages index, tools, compaction, inference, and background tasks.
-pub fn build_agent(mut g: tardigrade.Graph, cfg: AgentConfig) -> AgentHandles {
+pub fn build_agent(mut g: tardigrade.Graph, cfg: Program) -> AgentHandles {
     let system = g.constant(cfg.system.clone())
     let (messages, messages_in) = messages_atom(mut g)
     let (pending_tools, tools) = tools_atoms(mut g)
@@ -37,6 +37,12 @@ pub fn build_agent(mut g: tardigrade.Graph, cfg: AgentConfig) -> AgentHandles {
         tasks: bg.tasks,
         tasks_in: bg.tasks_in,
         running_tasks: bg.running_tasks,
+    }
+}
+
+impl tardigrade.Program<AgentHandles> for Program {
+    fn build(program: Program, mut g: tardigrade.Graph) -> AgentHandles {
+        build_agent(mut g, program)
     }
 }
 

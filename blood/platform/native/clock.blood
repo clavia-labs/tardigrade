@@ -1,0 +1,11 @@
+namespace tardigrade.platform.native
+
+/// SystemClock provides tardigrade.services.Clock backed by the host OS wall clock.
+pub layer SystemClock: tardigrade.services.Clock
+    needs { std.sys.Clock }
+{
+    fn now_ms() -> u64 {
+        let ns: i64 = std.time.wall_ns()
+        if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+    }
+}

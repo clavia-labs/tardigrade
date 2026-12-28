@@ -1,4 +1,4 @@
-namespace tardigrade.sqlite
+namespace tardigrade.platform.native
 
 /// SqliteLog persists tardigrade EventRecords and Checkpoints in a SQLite 3 database via bsqlite.
 pub linear struct SqliteLog {

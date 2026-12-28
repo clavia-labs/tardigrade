@@ -3,7 +3,7 @@ namespace tardigrade.agent
 /// MessagesIndexReducer tracks O(1) message metadata directly from the "messages" event stream.
 pub struct MessagesIndexReducer {}
 
-impl tardigrade.Durable<MessagesIndex, AgentEvent> for MessagesIndexReducer {
+impl tardigrade.Reducer<MessagesIndex, AgentEvent> for MessagesIndexReducer {
     fn reduce(idx: MessagesIndex, ev: AgentEvent) -> MessagesIndex {
         match ev {
             .MessageReceived { text } => MessagesIndex {
