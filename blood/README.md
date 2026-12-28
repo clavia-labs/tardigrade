@@ -29,7 +29,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 Events are typed values appended to the actor's `EventLog`.
 
-```blood
+```rust
 @derive(Copy, Eq, Show, bind.Pack)
 pub enum CounterEvent {
     Incremented,
@@ -50,7 +50,7 @@ impl tardigrade.Event for CounterEvent {
 
 Reducers derive durable state using existing state and an incoming event. This counter starts at zero and handles increment and decrement events.
 
-```blood
+```rust
 pub struct Count {}
 
 impl tardigrade.Reduce<i64, CounterEvent> for Count {
@@ -67,7 +67,7 @@ impl tardigrade.Reduce<i64, CounterEvent> for Count {
 
 Effect atoms derive a view and propose effects from current state. The counter proposes a notification on port `"notify"` when its count is positive and even.
 
-```blood
+```rust
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct NotifyCmd {
     pub count: i64,
@@ -96,7 +96,7 @@ A Blood service and layer execute proposed commands when the actor drains pendin
 
 Methods are plain Blood functions that send events to the actor and read its state.
 
-```blood
+```rust
 pub fn increment(mut counter: tardigrade.Actor<CounterAtoms>) -> i64
     needs { tardigrade.services.EventLog }
     fails { tardigrade.services.EventLogError, atoms.ReadError }
@@ -118,7 +118,7 @@ pub fn decrement(mut counter: tardigrade.Actor<CounterAtoms>) -> i64
 
 Implement `tardigrade.Program` to wire reducers and effects onto a `tardigrade.Graph`, then wake it with `Actor.wake`.
 
-```blood
+```rust
 pub struct CounterAtoms {
     pub count: tardigrade.State<i64, CounterEvent>,
 }
@@ -147,7 +147,7 @@ See [examples/counter/main.blood](examples/counter/main.blood) for the complete 
 
 The `tardigrade.agent.Program` composes the agent atoms with defaults you can override.
 
-```blood
+```rust
 let meeseeks = tardigrade.agent.Program {
     system: "You are Meeseeks. Your purpose is to help the user complete their task.",
     compaction: tardigrade.agent.Compaction {
@@ -159,7 +159,7 @@ let meeseeks = tardigrade.agent.Program {
 
 Provide the event log, model, and tool layers to wake the agent and run a turn:
 
-```blood
+```rust
 provide {
     std.tasks.PoolTasks,
     tardigrade.platform.native.SqliteEventLog("./meeseeks.db"),
