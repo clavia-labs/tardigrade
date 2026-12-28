@@ -145,7 +145,7 @@ pub fn tdg_step(
     // 2. emitted EventRecord
     push_str_lp(mut wire, rec.port)
     push_str_lp(mut wire, rec.name)
-    push_bytes_lp(mut wire, rec.payload.view_of())
+    push_str_lp(mut wire, rec.payload)
     match rec.settles {
         .Some(pos) => {
             wire.push(1u8)

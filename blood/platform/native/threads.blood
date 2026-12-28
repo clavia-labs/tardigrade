@@ -1,0 +1,142 @@
+namespace tardigrade.platform.native
+
+priv fn encode_val(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "null",
+        .Int(n) => "$n",
+        .Real(f) => "$f",
+        .Text(bytes) => {
+            let s: str = std.text.from_utf8(bytes.clone()) ?? ""
+            std.json.encode(s)
+        },
+        .Blob(bytes) => {
+            let b64: str = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+            std.json.encode(b64)
+        },
+    }
+}
+
+priv fn format_rowset_json(
+    rows: bsqlite.RowSet,
+    max_rows: u64,
+    max_bytes: u64,
+) -> str {
+    let col_count: u64 = rows.columns.len()
+    let cols_json: str = "["
+    for c in 0..col_count {
+        if c > 0 { cols_json.push(",") }
+        cols_json.push(std.json.encode(rows.columns[c].name))
+    }
+    cols_json.push("]")
+
+    let total: u64 = rows.len()
+    let truncated: bool = false
+    let emitted: u64 = 0
+    let rows_json: str = "["
+
+    for r in 0..total {
+        if emitted >= max_rows {
+            truncated = true
+            break
+        }
+        let row_str: str = "{"
+        for c in 0..col_count {
+            if c > 0 { row_str.push(",") }
+            row_str.push(std.json.encode(rows.columns[c].name))
+            row_str.push(":")
+            let cell_json: str = match rows.cell(r, c) {
+                .Some(v) => encode_val(v),
+                .None => "null",
+            }
+            row_str.push(cell_json)
+        }
+        row_str.push("}")
+
+        if rows_json.len() + row_str.len() + 2 > max_bytes && emitted > 0 {
+            truncated = true
+            break
+        }
+        if emitted > 0 { rows_json.push(",") }
+        rows_json.push(row_str)
+        emitted = emitted + 1
+    }
+    rows_json.push("]")
+
+    "{\"columns\":$cols_json,\"rows\":$rows_json,\"row_count\":$emitted,\"total_rows\":$total,\"truncated\":$truncated}"
+}
+
+priv fn run_ro_query(
+    path: str,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    max_rows: u64,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { tardigrade.libraries.ThreadQueryError } {
+    let db_res = try { bsqlite.Database.open(path)? }
+    let .Ok(db) = move db_res else {
+        fail tardigrade.libraries.ThreadQueryError { message: "failed to open sqlite read-only: $path" }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let rows_res = try {
+        if params.len() == 0 {
+            db.query(sql)?
+        } else {
+            db.query_params(sql, params)?
+        }
+    }
+    match move rows_res {
+        .Ok(rows) => format_rowset_json(rows, max_rows, max_bytes),
+        .Err(err) => fail tardigrade.libraries.ThreadQueryError { message: "sqlite query error: $err" },
+    }
+}
+
+/// SqliteThreadQuery implements ThreadQuery over a native bsqlite EventLog with FTS5 and read-only SQL.
+pub layer SqliteThreadQuery(path: str): tardigrade.libraries.ThreadQuery needs { std.sys.Fs } {
+    fn describe(req: tardigrade.libraries.DescribeReq) -> str fails { tardigrade.libraries.ThreadQueryError } {
+        let limit: u64 = req.limit ?? tardigrade.libraries.DEFAULT_DESCRIBE_LIMIT
+        let sql: str = match req.event_type {
+            .Some(_) => "SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events WHERE name = ? GROUP BY port, name ORDER BY count DESC LIMIT ?",
+            .None => "SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events GROUP BY port, name ORDER BY count DESC LIMIT ?",
+        }
+        let params: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+        if req.event_type is .Some(t) {
+            params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(t)))
+        }
+        params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+        run_ro_query(path, sql, params.view_of(), limit, tardigrade.libraries.DEFAULT_QUERY_MAX_BYTES)?
+    }
+
+    fn search(req: tardigrade.libraries.SearchReq) -> str fails { tardigrade.libraries.ThreadQueryError } {
+        let limit: u64 = req.limit ?? tardigrade.libraries.DEFAULT_SEARCH_LIMIT
+        let from_seq: i64 = match req.from_seq {
+            .Some(v) => v.to_i64(),
+            .None => 0i64,
+        }
+        let through_seq: i64 = match req.through_seq {
+            .Some(v) => v.to_i64(),
+            .None => 9_000_000_000_000_000_000i64,
+        }
+        let sql: str = match req.event_type {
+            .Some(_) => "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
+            .None => "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
+        }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(req.query)),
+            bsqlite.OwnedVal.Int(from_seq),
+            bsqlite.OwnedVal.Int(through_seq),
+        ]
+        if req.event_type is .Some(t) {
+            params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(t)))
+        }
+        params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+        run_ro_query(path, sql, params.view_of(), limit, tardigrade.libraries.DEFAULT_QUERY_MAX_BYTES)?
+    }
+
+    fn query(req: tardigrade.libraries.QueryReq) -> str fails { tardigrade.libraries.ThreadQueryError } {
+        let max_rows: u64 = req.max_rows ?? tardigrade.libraries.DEFAULT_QUERY_MAX_ROWS
+        let max_bytes: u64 = req.max_bytes ?? tardigrade.libraries.DEFAULT_QUERY_MAX_BYTES
+        let empty: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+        run_ro_query(path, req.sql, empty.view_of(), max_rows, max_bytes)?
+    }
+}

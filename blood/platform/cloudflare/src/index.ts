@@ -13,6 +13,10 @@ export {
 } from "./sandbox.ts";
 
 export const DEFAULT_WATCHDOG_LEASE_MS = 60_000;
+export const DEFAULT_DESCRIBE_LIMIT = 50;
+export const DEFAULT_SEARCH_LIMIT = 20;
+export const DEFAULT_QUERY_MAX_ROWS = 100;
+export const DEFAULT_QUERY_MAX_BYTES = 16_384;
 
 export interface BloodExports {
 	memory: WebAssembly.Memory;
@@ -52,7 +56,7 @@ export interface StepWire {
 	rec: {
 		port: string;
 		name: string;
-		payload: Uint8Array;
+		payload: string;
 		settleSeq: number | null;
 		settleAtom: string | null;
 		settlePort: string | null;
@@ -93,7 +97,7 @@ export function decodeStepWire(buf: Uint8Array): StepWire {
 	const cp = readBytes();
 	const port = readStr();
 	const name = readStr();
-	const evPayload = readBytes();
+	const evPayload = readStr();
 	const hasSettle = buf[at++] === 1;
 	let settleSeq: number | null = null;
 	let settleAtom: string | null = null;
@@ -152,7 +156,7 @@ export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
 				seq INTEGER PRIMARY KEY AUTOINCREMENT,
 				port TEXT NOT NULL,
 				name TEXT NOT NULL,
-				payload BLOB NOT NULL,
+				payload TEXT NOT NULL,
 				msg_json TEXT,
 				settle_seq INTEGER,
 				settle_atom TEXT,
@@ -161,6 +165,11 @@ export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
 			CREATE UNIQUE INDEX IF NOT EXISTS uniq_settle
 				ON events (settle_seq, settle_atom, settle_port)
 				WHERE settle_seq IS NOT NULL;
+			CREATE VIRTUAL TABLE IF NOT EXISTS events_fts
+				USING fts5(name, payload, content='events', content_rowid='seq');
+			CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+				INSERT INTO events_fts(rowid, name, payload) VALUES (new.seq, new.name, new.payload);
+			END;
 			CREATE TABLE IF NOT EXISTS checkpoints (
 				id INTEGER PRIMARY KEY CHECK (id = 1),
 				payload BLOB NOT NULL
@@ -275,8 +284,89 @@ export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
 			.one().c;
 	}
 
+	protected describeThread(eventType?: string, limit = DEFAULT_DESCRIBE_LIMIT) {
+		const rows = eventType
+			? this.ctx.storage.sql
+					.exec(
+						"SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events WHERE name = ? GROUP BY port, name ORDER BY count DESC LIMIT ?",
+						eventType,
+						limit,
+					)
+					.toArray()
+			: this.ctx.storage.sql
+					.exec(
+						"SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events GROUP BY port, name ORDER BY count DESC LIMIT ?",
+						limit,
+					)
+					.toArray();
+		return {
+			columns: ["seq", "port", "name", "payload", "settle_seq", "settle_atom", "settle_port"],
+			event_types: rows,
+		};
+	}
+
+	protected searchThread(opts: {
+		query: string;
+		event_type?: string;
+		from_seq?: number;
+		through_seq?: number;
+		limit?: number;
+	}) {
+		const from = opts.from_seq ?? 0;
+		const through = opts.through_seq ?? Number.MAX_SAFE_INTEGER;
+		const limit = opts.limit ?? DEFAULT_SEARCH_LIMIT;
+		const rows = opts.event_type
+			? this.ctx.storage.sql
+					.exec(
+						"SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
+						opts.query,
+						from,
+						through,
+						opts.event_type,
+						limit,
+					)
+					.toArray()
+			: this.ctx.storage.sql
+					.exec(
+						"SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
+						opts.query,
+						from,
+						through,
+						limit,
+					)
+					.toArray();
+		return { matches: rows };
+	}
+
+	protected queryThread(opts: { sql: string; max_rows?: number; max_bytes?: number }) {
+		const trimmed = opts.sql.trim();
+		if (!/^(?:SELECT|WITH)\b/i.test(trimmed)) {
+			throw new Error("threads.query only permits read-only SELECT / WITH statements");
+		}
+		const maxRows = opts.max_rows ?? DEFAULT_QUERY_MAX_ROWS;
+		const maxBytes = opts.max_bytes ?? DEFAULT_QUERY_MAX_BYTES;
+		const all = this.ctx.storage.sql.exec(trimmed).toArray();
+		const rows: unknown[] = [];
+		let bytes = 2;
+		let truncated = false;
+		for (const row of all) {
+			if (rows.length >= maxRows) {
+				truncated = true;
+				break;
+			}
+			const encoded = JSON.stringify(row);
+			if (bytes + encoded.length + 1 > maxBytes && rows.length > 0) {
+				truncated = true;
+				break;
+			}
+			rows.push(row);
+			bytes += encoded.length + 1;
+		}
+		return { rows, row_count: rows.length, total_rows: all.length, truncated };
+	}
+
 	protected async clearState() {
-		this.ctx.storage.sql.exec("DELETE FROM events; DELETE FROM checkpoints;");
+		this.ctx.storage.sql.exec("DELETE FROM events; DELETE FROM checkpoints; INSERT INTO events_fts(events_fts) VALUES('rebuild');");
 		this.cp = new Uint8Array(0);
 		this.messages = [];
 		await this.ctx.storage.deleteAlarm();

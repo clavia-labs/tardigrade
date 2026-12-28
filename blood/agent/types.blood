@@ -113,7 +113,7 @@ pub enum Message {
 }
 
 /// Event is a domain event applied to the durable messages atom.
-@derive(Eq, Show, bind.Pack)
+@derive(Eq, Show, std.Json, bind.Pack)
 pub enum Event {
     MessageReceived { text: str },
     UserPartsReceived { parts: Vec<ContentPart> },
@@ -146,7 +146,7 @@ pub struct CompactionState {
 }
 
 /// CompactionEvent updates CompactionState when a summarize effect settles.
-@derive(Eq, Show, bind.Pack)
+@derive(Eq, Show, std.Json, bind.Pack)
 pub enum CompactionEvent {
     Compacted { up_to: u64, summary: str },
 }
@@ -225,7 +225,7 @@ pub struct TaskRecord {
 }
 
 /// TaskEvent updates the durable background tasks atom on port "tasks".
-@derive(Eq, Show, bind.Pack)
+@derive(Eq, Show, std.Json, bind.Pack)
 pub enum TaskEvent {
     TaskStarted { task: Task },
     TaskCompleted { id: str, output: str },

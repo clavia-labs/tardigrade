@@ -80,10 +80,9 @@ pub fn decode_message_events(
     let start: u64 = if from < end { from } else { end }
     for i in start..end {
         let ev_opt: Option<Event> = try {
-            let r: bind.Reader = bind.reader(records[i].payload.view_of())?
-            Option.Some(bind.Pack.unpack(records[i].payload.view_of(), mut r)?)
+            Option.Some(std.json.decode<Event>(records[i].payload)?)
         } catch {
-            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+            _ => Option.None,
         }
         if ev_opt is .Some(ev) {
             match ev {

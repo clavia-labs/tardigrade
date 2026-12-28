@@ -1,0 +1,119 @@
+namespace tardigrade.libraries
+
+/// DEFAULT_DESCRIBE_LIMIT is the default maximum number of event types returned by threads.describe.
+pub const DEFAULT_DESCRIBE_LIMIT: u64 = 50
+
+/// DEFAULT_SEARCH_LIMIT is the default maximum number of matches returned by threads.search.
+pub const DEFAULT_SEARCH_LIMIT: u64 = 20
+
+/// DEFAULT_QUERY_MAX_ROWS is the default row cap applied to threads.query results.
+pub const DEFAULT_QUERY_MAX_ROWS: u64 = 100
+
+/// DEFAULT_QUERY_MAX_BYTES is the default JSON byte cap applied to threads.query results.
+pub const DEFAULT_QUERY_MAX_BYTES: u64 = 16_384
+
+/// ThreadQueryError reports a failure when describing, searching, or querying a thread's EventLog.
+@derive(Eq, Show)
+pub struct ThreadQueryError {
+    pub message: str,
+}
+
+/// DescribeReq requests the schema and event-type summary for a thread (defaults to "self").
+@derive(std.Json, Eq, Show)
+pub struct DescribeReq {
+    @std.Json(default: true) pub thread: Option<str>,
+    @std.Json(default: true) pub event_type: Option<str>,
+    @std.Json(default: true) pub limit: Option<u64>,
+}
+
+/// SearchReq requests a full-text search (FTS5) over a thread's EventLog.
+@derive(std.Json, Eq, Show)
+pub struct SearchReq {
+    @std.Json(default: true) pub thread: Option<str>,
+    pub query: str,
+    @std.Json(default: true) pub event_type: Option<str>,
+    @std.Json(default: true) pub from_seq: Option<u64>,
+    @std.Json(default: true) pub through_seq: Option<u64>,
+    @std.Json(default: true) pub limit: Option<u64>,
+}
+
+/// QueryReq requests a read-only SQL query over a thread's EventLog.
+@derive(std.Json, Eq, Show)
+pub struct QueryReq {
+    @std.Json(default: true) pub thread: Option<str>,
+    pub sql: str,
+    @std.Json(default: true) pub max_rows: Option<u64>,
+    @std.Json(default: true) pub max_bytes: Option<u64>,
+}
+
+/// ThreadQuery is the host-provided read-only query surface over thread EventLogs (FTS5 + SQL).
+pub shareable service ThreadQuery {
+    fn describe(req: DescribeReq) -> str fails { ThreadQueryError }
+    fn search(req: SearchReq) -> str fails { ThreadQueryError }
+    fn query(req: QueryReq) -> str fails { ThreadQueryError }
+}
+
+/// threads_contract returns the LibraryContract for the built-in "threads" library.
+pub fn threads_contract() -> LibraryContract {
+    LibraryContract {
+        name: "threads",
+        description: "Discover, full-text search (FTS5), and run read-only SQL over durable thread event logs.",
+        methods: [
+            MethodSpec {
+                name: "describe",
+                description: "Inspect table columns, distinct event types, counts, and seq ranges for a thread (defaults to self).",
+                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+                hints: MethodHints { read_only: true, idempotent: true },
+            },
+            MethodSpec {
+                name: "search",
+                description: "Run an FTS5 full-text search over a thread's durable event history.",
+                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"through_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+                hints: MethodHints { read_only: true, idempotent: true },
+            },
+            MethodSpec {
+                name: "query",
+                description: "Execute a read-only SQL SELECT query over a thread's events table (bounded by max_rows and max_bytes).",
+                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"sql\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}",
+                hints: MethodHints { read_only: true, idempotent: true },
+            },
+        ],
+    }
+}
+
+priv fn decode_req<T: std.Json>(method: str, raw: str) -> T fails { LibraryError } {
+    let parsed: Option<T> = try {
+        Option.Some(std.json.decode<T>(raw)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(req) = parsed else {
+        fail LibraryError.Failed { library: "threads", method: method.clone(), message: "invalid JSON arguments" }
+    }
+    req
+}
+
+/// dispatch_threads decodes JSON arguments and dispatches a "threads" library method to ThreadQuery.
+pub fn dispatch_threads(
+    method: str,
+    arg: str,
+) -> str needs { ThreadQuery } fails { LibraryError } {
+    let raw: str = if arg == "" { "{}" } else { arg }
+    try {
+        if method == "describe" {
+            return ThreadQuery.describe(decode_req<DescribeReq>("describe", raw)?)?
+        }
+        if method == "search" {
+            return ThreadQuery.search(decode_req<SearchReq>("search", raw)?)?
+        }
+        if method == "query" {
+            return ThreadQuery.query(decode_req<QueryReq>("query", raw)?)?
+        }
+    } catch {
+        ThreadQueryError { message } => {
+            fail LibraryError.Failed { library: "threads", method: method.clone(), message }
+        },
+        _ => ?,
+    }
+    fail LibraryError.UnknownMethod { library: "threads", method: method.clone() }
+}

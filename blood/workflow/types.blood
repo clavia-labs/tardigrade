@@ -51,7 +51,7 @@ pub enum Status {
 }
 
 /// Event is a domain event applied to the durable workflow reducer on port "workflow".
-@derive(Eq, Show, bind.Pack)
+@derive(Eq, Show, std.Json, bind.Pack)
 pub enum Event {
     WorkflowStarted { script: str, input: str },
     MethodCalled { calls: Vec<Call> },

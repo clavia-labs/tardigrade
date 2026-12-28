@@ -11,12 +11,12 @@ pub struct Input<E> {
     pub id: u32,
 }
 
-/// EventRecord is a single serialized entry in the append-only event log.
+/// EventRecord is a single JSON-encoded entry in the append-only event log.
 @derive(bind.Pack)
 pub struct EventRecord {
     pub port: str,
     pub name: str,
-    pub payload: buf<u8>,
+    pub payload: str,
     pub settles: Option<EffectPos>,
 }
 
@@ -28,13 +28,13 @@ pub trait Reduce<State, E> {
 priv struct Subscription {
     node_id: u32,
     port: str,
-    apply: fn(mut atoms.Store, u32, [u8]) -> bool,
+    apply: fn(mut atoms.Store, u32, str) -> bool,
 }
 
-priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Reduce<State, E>>(
+priv fn apply_durable<State: bind.Pack, E: std.Json, R: Reduce<State, E>>(
     mut s: atoms.Store,
     node_id: u32,
-    payload: [u8],
+    payload: str,
 ) -> bool {
     let maybe_state: Option<State> = try {
         Option.Some(s.read_id<State>(node_id)?)
@@ -44,9 +44,9 @@ priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Reduce<State, E>>(
     let .Some(state) = maybe_state else { return false }
 
     let maybe_event: Option<E> = try {
-        Option.Some(atoms.unpack<E>(payload)?)
+        Option.Some(std.json.decode<E>(payload)?)
     } catch {
-        atoms.ReadError.TooLarge { .. } | atoms.ReadError.Malformed { .. } => Option.None,
+        _ => Option.None,
     }
     let .Some(event) = maybe_event else { return false }
 
@@ -74,7 +74,7 @@ impl<S: bind.Pack, E> atoms.Inputs<S> for State<S, E> {
 
 /// Graph.reduce registers a reducer on input `port` initialized to `initial`,
 /// returning its combined `State<S, E>` handle.
-pub fn Graph.reduce<S: bind.Pack, E: bind.Pack, R: Reduce<S, E>>(
+pub fn Graph.reduce<S: bind.Pack, E: std.Json, R: Reduce<S, E>>(
     mut g: Graph,
     port: str,
     initial: S,
@@ -86,19 +86,19 @@ pub fn Graph.reduce<S: bind.Pack, E: bind.Pack, R: Reduce<S, E>>(
     g.subs.push(Subscription {
         node_id,
         port: port.clone(),
-        apply: { (mut st: atoms.Store, nid: u32, bytes: [u8]) -> bool =>
-            apply_durable<S, E, R>(mut st, nid, bytes)
+        apply: { (mut st: atoms.Store, nid: u32, json: str) -> bool =>
+            apply_durable<S, E, R>(mut st, nid, json)
         },
     })
     State { atom: handle, input: Input { id: sub_id } }
 }
 
-/// Graph.apply delivers one raw event (and optional settle receipt) atomically,
+/// Graph.apply delivers one JSON event (and optional settle receipt) atomically,
 /// advancing `log_seq` by 1 and propagating changes in a single topological pass.
 pub fn Graph.apply(
     mut g: Graph,
     port: str,
-    payload: [u8],
+    payload: str,
     settles: Option<EffectPos>,
 ) -> bool {
     g.log_seq = g.log_seq + 1
@@ -121,7 +121,7 @@ pub fn Graph.apply(
     for i in 0..sub_count {
         if g.subs[i].port == port {
             let nid: u32 = g.subs[i].node_id
-            let apply_fn: fn(mut atoms.Store, u32, [u8]) -> bool = g.subs[i].apply
+            let apply_fn: fn(mut atoms.Store, u32, str) -> bool = g.subs[i].apply
             if apply_fn(mut g.store, nid, payload) {
                 let idx: u64 = nid.to_u64()
                 dirty[idx] = true
@@ -139,12 +139,12 @@ pub fn Graph.apply(
     changed
 }
 
-/// Graph.send packs a domain event, delivers it to `state`, and returns its EventRecord.
-pub fn Graph.send<S, E: Event + bind.Pack>(mut g: Graph, state: State<S, E>, event: E) -> EventRecord {
+/// Graph.send encodes a domain event as JSON, delivers it to `state`, and returns its EventRecord.
+pub fn Graph.send<S, E: Event + std.Json>(mut g: Graph, state: State<S, E>, event: E) -> EventRecord {
     let port: str = g.subs[state.input.id.to_u64()].port.clone()
     let name: str = Event.name<E>(event)
-    let payload: buf<u8> = atoms.pack(event)
-    let _ = g.apply(port, payload.view_of(), Option.None)
+    let payload: str = std.json.encode(event)
+    let _ = g.apply(port, payload, Option.None)
     EventRecord {
         port: move port,
         name: move name,
@@ -158,7 +158,7 @@ pub fn Graph.replay(mut g: Graph, records: [EventRecord]) {
     for i in 0..records.len() {
         let _ = g.apply(
             records[i].port,
-            records[i].payload.view_of(),
+            records[i].payload,
             records[i].settles.clone(),
         )
     }

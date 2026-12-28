@@ -1,7 +1,7 @@
 namespace counter
 
 // 1. Events
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
 pub enum CounterEvent {
     Incremented,
     Decremented,
