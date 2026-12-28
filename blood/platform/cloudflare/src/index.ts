@@ -1,4 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
+export {
+	DEFAULT_MAX_MICROTASK_TICKS,
+	runWorkflowScript,
+	type CallOutcome,
+	type CallResult,
+	type RunScriptRequest,
+	type ScriptOutcome,
+	type WorkflowCall,
+} from "./sandbox.ts";
 
 export const DEFAULT_WATCHDOG_LEASE_MS = 60_000;
 

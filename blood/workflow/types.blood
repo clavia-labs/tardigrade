@@ -1,0 +1,147 @@
+namespace tardigrade.workflow
+
+/// Call is one library method invocation requested by a workflow script, keyed by deterministic call id.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct Call {
+    pub id: u64,
+    pub method: str,
+    pub arg: str,
+}
+
+/// CallOutcome holds either the JSON output or error string of a settled library call.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub enum CallOutcome {
+    Ok { output: str },
+    Err { error: str },
+}
+
+/// CallResult records the settled outcome of call `id` for deterministic replay.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct CallResult {
+    pub id: u64,
+    pub method: str,
+    pub outcome: CallOutcome,
+}
+
+/// PendingWait tracks a durable race over zero or more signal names and an optional alarm deadline.
+/// `sleep(ms)` uses empty `signals` with `Some(fire_at_ms)`; `signal(name)` uses `[name]` with `None`.
+@derive(Eq, Show, bind.Pack)
+pub struct PendingWait {
+    pub id: u64,
+    pub signals: Vec<str>,
+    pub fire_at_ms: Option<u64>,
+}
+
+/// Signal is an external event delivered to a workflow before or during a WaitStarted.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct Signal {
+    pub name: str,
+    pub payload: str,
+}
+
+/// Status is the lifecycle state of a workflow actor.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Status {
+    Idle,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Event is a domain event applied to the durable workflow reducer on port "workflow".
+@derive(Eq, Show, bind.Pack)
+pub enum Event {
+    WorkflowStarted { script: str, input: str },
+    MethodCalled { calls: Vec<Call> },
+    MethodReturned { id: u64, output: str },
+    MethodFailed { id: u64, error: str },
+    WaitStarted { id: u64, signals: Vec<str>, fire_at_ms: Option<u64> },
+    TimerFired { id: u64 },
+    SignalReceived { name: str, payload: str },
+    WorkflowCompleted { output: str },
+    WorkflowFailed { error: str },
+    WorkflowCancelled,
+}
+
+impl tardigrade.Event for Event {
+    fn name(ev: Event) -> str {
+        match ev {
+            .WorkflowStarted { .. } => "WorkflowStarted",
+            .MethodCalled { .. } => "MethodCalled",
+            .MethodReturned { .. } => "MethodReturned",
+            .MethodFailed { .. } => "MethodFailed",
+            .WaitStarted { .. } => "WaitStarted",
+            .TimerFired { .. } => "TimerFired",
+            .SignalReceived { .. } => "SignalReceived",
+            .WorkflowCompleted { .. } => "WorkflowCompleted",
+            .WorkflowFailed { .. } => "WorkflowFailed",
+            .WorkflowCancelled => "WorkflowCancelled",
+        }
+    }
+}
+
+/// State holds the durable workflow reducer state, settled call journal, and active wait/calls.
+@derive(Eq, Show, bind.Pack)
+pub struct State {
+    pub status: Status,
+    pub script: str,
+    pub input: str,
+    pub results: Vec<CallResult>,
+    pub pending_calls: Vec<Call>,
+    pub pending_wait: Option<PendingWait>,
+    pub buffered_signals: Vec<Signal>,
+    pub output: str,
+    pub error: str,
+}
+
+/// State.initial returns an empty Idle workflow state.
+pub fn State.initial() -> State {
+    State {
+        status: Status.Idle,
+        script: "",
+        input: "",
+        results: Vec.new<CallResult>(),
+        pending_calls: Vec.new<Call>(),
+        pending_wait: Option.None,
+        buffered_signals: Vec.new<Signal>(),
+        output: "",
+        error: "",
+    }
+}
+
+/// ScriptOutcome is the result returned by Sandbox after advancing the JS script.
+@derive(Eq, Show)
+pub enum ScriptOutcome {
+    Completed { output: str },
+    Failed { error: str },
+    Calls { calls: Vec<Call> },
+    Wait { id: u64, signals: Vec<str>, timeout_ms: Option<u64> },
+}
+
+/// RunScriptCmd is the effect command proposing one deterministic script replay pass.
+@derive(bind.Pack)
+pub struct RunScriptCmd {
+    pub script: str,
+    pub input: str,
+    pub results: Vec<CallResult>,
+}
+
+impl tardigrade.Command for RunScriptCmd {
+    fn name() -> str { "script" }
+}
+
+/// CallMethodCmd is the effect command proposing one library method invocation.
+@derive(bind.Pack)
+pub struct CallMethodCmd {
+    pub call: Call,
+}
+
+impl tardigrade.Command for CallMethodCmd {
+    fn name() -> str { "method" }
+}
+
+/// Program defines a durable script-driven workflow actor.
+@derive(Copy, Eq, Show)
+pub struct Program {}
