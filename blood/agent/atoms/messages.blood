@@ -49,11 +49,11 @@ impl tardigrade.Reducer<MessagesIndex, AgentEvent> for MessagesIndexReducer {
     }
 }
 
-/// messages_atom registers the constant-size MessagesIndex durable atom on port "messages".
+/// messages_atom registers the constant-size MessagesIndex reducer on port "messages".
 pub fn messages_atom(
     mut g: tardigrade.Graph,
-) -> (atoms.Atom<MessagesIndex>, tardigrade.Input<AgentEvent>) {
-    g.reduce<MessagesIndex, AgentEvent, MessagesIndexReducer>(
+) -> tardigrade.State<MessagesIndex, AgentEvent> {
+    g.reduce(
         "messages",
         MessagesIndex {
             count: 0,
@@ -61,6 +61,7 @@ pub fn messages_atom(
             last_text: "",
             last_has_tools: false,
         },
+        MessagesIndexReducer {},
     )
 }
 

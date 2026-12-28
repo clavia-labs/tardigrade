@@ -8,9 +8,9 @@ pub struct EffectPosition {
     pub port: str,
 }
 
-/// EffectKind identifies a serializable effect input type by its tag.
-pub trait EffectKind {
-    fn tag() -> str
+/// Command identifies a serializable effect command type by its name.
+pub trait Command {
+    fn name() -> str
 }
 
 /// EffectSpec is a desired IO proposed by an effect atom before stamping its EffectPosition.
@@ -21,12 +21,12 @@ pub struct EffectSpec {
     pub payload: buf<u8>,
 }
 
-/// EffectSpec.of packs an effect input value into an EffectSpec on `port`.
-pub fn EffectSpec.of<E: EffectKind + bind.Pack>(port: str, input: E) -> EffectSpec {
+/// EffectSpec.of packs a Command value into an EffectSpec on `port`.
+pub fn EffectSpec.of<C: Command + bind.Pack>(port: str, cmd: C) -> EffectSpec {
     EffectSpec {
         port: port.clone(),
-        tag: EffectKind.tag<E>(),
-        payload: atoms.pack(input),
+        tag: Command.name<C>(),
+        payload: atoms.pack(cmd),
     }
 }
 
@@ -200,6 +200,7 @@ pub fn Graph.effect<I: atoms.Inputs<In>, In, View: bind.Pack, E: Effect<In, View
     mut g: Graph,
     atom: str,
     inputs: I,
+    _effect: E,
 ) -> atoms.Atom<View> {
     assert !has_effect_atom(g, atom)
     let input_ids: Vec<u32> = Vec.new<u32>()
@@ -223,14 +224,14 @@ pub fn Graph.log_seq(g: Graph) -> u64 {
     g.log_seq
 }
 
-/// Graph.settle atomically marks `pos` settled and delivers a domain event to `input`.
-pub fn Graph.settle<E: Event + bind.Pack>(
+/// Graph.settle atomically marks `pos` settled and delivers a domain event to `state`.
+pub fn Graph.settle<S, E: Event + bind.Pack>(
     mut g: Graph,
     pos: EffectPosition,
-    input: Input<E>,
+    state: State<S, E>,
     event: E,
 ) -> EventRecord {
-    let port: str = g.subs[input.id.to_u64()].port.clone()
+    let port: str = g.subs[state.input.id.to_u64()].port.clone()
     let name: str = Event.name<E>(event)
     let payload: buf<u8> = atoms.pack(event)
     let _ = g.apply(port, payload.view_of(), Option.Some(pos.clone()))

@@ -55,24 +55,42 @@ priv fn apply_durable<State: bind.Pack, E: bind.Pack, R: Reducer<State, E>>(
     s.set_raw(node_id, move packed)
 }
 
+/// State pairs a reducer's readout Atom and typed event Input into one handle.
+@derive(Copy, Eq)
+pub struct State<S, E> {
+    pub atom: atoms.Atom<S>,
+    pub input: Input<E>,
+}
+
+impl<S: bind.Pack, E> atoms.Inputs<S> for State<S, E> {
+    fn collect_ids(s: State<S, E>, mut out: Vec<u32>) {
+        out.push(s.atom.id)
+    }
+
+    fn read(st: atoms.Store, ids: [u32], mut at: u64) -> S fails { atoms.ReadError } {
+        atoms.Inputs.read<atoms.Atom<S>>(st, ids, mut at)?
+    }
+}
+
 /// Graph.reduce registers a reducer on input `port` initialized to `initial`,
-/// returning its readout handle `atoms.Atom<State>` and typed input handle `Input<E>`.
-pub fn Graph.reduce<State: bind.Pack, E: bind.Pack, R: Reducer<State, E>>(
+/// returning its combined `State<S, E>` handle.
+pub fn Graph.reduce<S: bind.Pack, E: bind.Pack, R: Reducer<S, E>>(
     mut g: Graph,
     port: str,
-    initial: State,
-) -> (atoms.Atom<State>, Input<E>) {
-    let handle: atoms.Atom<State> = g.store.source(initial)
+    initial: S,
+    _reducer: R,
+) -> State<S, E> {
+    let handle: atoms.Atom<S> = g.store.source(initial)
     let node_id: u32 = handle.id
     let sub_id: u32 = g.subs.len().to_u32()
     g.subs.push(Subscription {
         node_id,
         port: port.clone(),
         apply: { (mut st: atoms.Store, nid: u32, bytes: [u8]) -> bool =>
-            apply_durable<State, E, R>(mut st, nid, bytes)
+            apply_durable<S, E, R>(mut st, nid, bytes)
         },
     })
-    (handle, Input { id: sub_id })
+    State { atom: handle, input: Input { id: sub_id } }
 }
 
 /// Graph.apply delivers one raw event (and optional settle receipt) atomically,
@@ -121,9 +139,9 @@ pub fn Graph.apply(
     changed
 }
 
-/// Graph.send packs a domain event, delivers it to `input`, and returns its EventRecord.
-pub fn Graph.send<E: Event + bind.Pack>(mut g: Graph, input: Input<E>, event: E) -> EventRecord {
-    let port: str = g.subs[input.id.to_u64()].port.clone()
+/// Graph.send packs a domain event, delivers it to `state`, and returns its EventRecord.
+pub fn Graph.send<S, E: Event + bind.Pack>(mut g: Graph, state: State<S, E>, event: E) -> EventRecord {
+    let port: str = g.subs[state.input.id.to_u64()].port.clone()
     let name: str = Event.name<E>(event)
     let payload: buf<u8> = atoms.pack(event)
     let _ = g.apply(port, payload.view_of(), Option.None)

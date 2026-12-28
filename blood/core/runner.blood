@@ -42,9 +42,9 @@ pub struct DrainReport {
     pub remaining: u64,
 }
 
-/// Actor.port_name returns the stable port name for a typed Input handle.
-pub fn Actor.port_name<A, E>(a: Actor<A>, input: Input<E>) -> str {
-    a.graph.subs[input.id.to_u64()].port.clone()
+/// Actor.port_name returns the stable port name for a typed State handle.
+pub fn Actor.port_name<A, S, E>(a: Actor<A>, state: State<S, E>) -> str {
+    a.graph.subs[state.input.id.to_u64()].port.clone()
 }
 
 /// Actor.drain executes each round's pending effects concurrently via `std.tasks.par_map`,

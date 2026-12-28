@@ -58,7 +58,7 @@ priv fn demo_agent() -> tardigrade.agent.Program {
     }
 }
 
-// HTTP API surface wired to tardigrade.Actor<AgentHandles>
+// HTTP API surface wired to tardigrade.Actor<AgentAtoms>
 @derive(std.Json, Eq, Show)
 pub struct AskReq {
     pub prompt: str,
@@ -113,10 +113,10 @@ pub layer AgentApi.Live: AgentApi
 
         let reply: str = res.text
         let report = res.report
-        let total_messages: u64 = try { a.read(a.handles.messages)?.count } catch { _ => 0 }
-        let sys: str = try { a.read(a.handles.system)? } catch { _ => "" }
+        let total_messages: u64 = try { a.read(a.atoms.messages)?.count } catch { _ => 0 }
+        let sys: str = try { a.read(a.atoms.system)? } catch { _ => "" }
         let comp: tardigrade.agent.CompactionState = try {
-            a.read(a.handles.compaction)?
+            a.read(a.atoms.compaction)?
         } catch {
             _ => tardigrade.agent.CompactionState { compacted_up_to: 0, summary: "" },
         }
@@ -142,9 +142,9 @@ pub layer AgentApi.Live: AgentApi
         let .Ok(a) = move actor_res else {
             return Vec.new<tardigrade.agent.Message>()
         }
-        let sys: str = try { a.read(a.handles.system)? } catch { _ => "" }
+        let sys: str = try { a.read(a.atoms.system)? } catch { _ => "" }
         let comp: tardigrade.agent.CompactionState = try {
-            a.read(a.handles.compaction)?
+            a.read(a.atoms.compaction)?
         } catch {
             _ => tardigrade.agent.CompactionState { compacted_up_to: 0, summary: "" },
         }

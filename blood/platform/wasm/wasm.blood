@@ -5,7 +5,7 @@ namespace tardigrade.wasm
 // - Wasm owns the O(1) reactive Graph (MessagesIndex, PendingTools, Compact, Infer, Tools).
 // - JS host owns the warm full Message[] history, DO SQLite, and Model/Tool IO.
 
-priv fn build_wasm_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentHandles {
+priv fn build_wasm_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentAtoms {
     tardigrade.agent.build_agent(mut g, tardigrade.agent.Program {
         system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
         compaction: tardigrade.agent.CompactConfig {
@@ -59,9 +59,9 @@ pub struct StepInput {
     pub has_settle: bool = false,
 }
 
-priv fn restore_graph(cp_in: [u8]) -> (tardigrade.Graph, tardigrade.agent.AgentHandles) {
+priv fn restore_graph(cp_in: [u8]) -> (tardigrade.Graph, tardigrade.agent.AgentAtoms) {
     let g: tardigrade.Graph = tardigrade.Graph.new()
-    let handles: tardigrade.agent.AgentHandles = build_wasm_agent(mut g)
+    let handles: tardigrade.agent.AgentAtoms = build_wasm_agent(mut g)
     if cp_in.len() > 0 {
         let cp_opt: Option<tardigrade.Checkpoint> = try {
             let r: bind.Reader = bind.reader(cp_in)?
@@ -128,9 +128,9 @@ pub fn tdg_step(
             atom: step.settle_atom.clone(),
             port: step.settle_port.clone(),
         }
-        g.settle(pos, handles.messages_in, ev)
+        g.settle(pos, handles.messages, ev)
     } else {
-        g.send(handles.messages_in, ev)
+        g.send(handles.messages, ev)
     }
 
     let cp_out: tardigrade.Checkpoint = g.checkpoint()

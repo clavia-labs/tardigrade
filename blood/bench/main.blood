@@ -100,7 +100,7 @@ pub fn println(s: str) needs { std.sys.Stdio } {
 }
 
 pub fn run_turn(
-    mut a: tardigrade.Actor<tardigrade.agent.AgentHandles>,
+    mut a: tardigrade.Actor<tardigrade.agent.AgentAtoms>,
     prompt: str,
 ) -> () needs { std.tasks.Tasks, tardigrade.services.EventLog, tardigrade.agent.Model, tardigrade.agent.Tools } {
     let _ = try {
@@ -170,7 +170,7 @@ priv fn run_size(turns: u64, db_path: str) -> () needs { std.sys.Stdio, std.sys.
             }
         }
         let warm_med_ms = warm_times[4]
-        let total_msgs = try { a.read(a.handles.messages)?.count } catch { _ => 0 }
+        let total_msgs = try { a.read(a.atoms.messages)?.count } catch { _ => 0 }
 
         println("turns=$turns | seed=${seed_ms}ms | cold=${cold_ms}ms (${cold_allocs} allocs, ${cold_bytes_kb}KB) | warm_med=${warm_med_ms}ms (${warm_allocs_per_turn} allocs/turn, ${warm_bytes_kb_per_turn}KB/turn) | msgs=$total_msgs seq=${a.log_seq()}")
     }

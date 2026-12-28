@@ -6,8 +6,8 @@ pub struct ToolRequest {
     pub call: ToolCall,
 }
 
-impl tardigrade.EffectKind for ToolRequest {
-    fn tag() -> str { "tool" }
+impl tardigrade.Command for ToolRequest {
+    fn name() -> str { "tool" }
 }
 
 /// PendingToolsReducer tracks unsettled tool calls directly from the "messages" event stream in O(1).
@@ -47,15 +47,12 @@ impl tardigrade.Effect<Vec<ToolCall>, u64> for ToolsEffect {
     }
 }
 
-/// tools_atoms registers the durable pending_tools projection on port "messages"
+/// tools_atoms registers the pending_tools projection on port "messages"
 /// and the parallel tools effect atom reading it.
 pub fn tools_atoms(
     mut g: tardigrade.Graph,
 ) -> (atoms.Atom<Vec<ToolCall>>, atoms.Atom<u64>) {
-    let (pending, _) = g.reduce<Vec<ToolCall>, AgentEvent, PendingToolsReducer>(
-        "messages",
-        Vec.new<ToolCall>(),
-    )
-    let effect_atom = g.effect<atoms.Atom<Vec<ToolCall>>, Vec<ToolCall>, u64, ToolsEffect>("tools", pending)
-    (pending, effect_atom)
+    let pending = g.reduce("messages", Vec.new<ToolCall>(), PendingToolsReducer {})
+    let effect_atom = g.effect("tools", pending, ToolsEffect {})
+    (pending.atom, effect_atom)
 }

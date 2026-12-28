@@ -9,8 +9,8 @@ pub struct AlarmRequest {
     pub fire_at_ms: u64,
 }
 
-impl EffectKind for AlarmRequest {
-    fn tag() -> str { "alarm" }
+impl Command for AlarmRequest {
+    fn name() -> str { "alarm" }
 }
 
 priv fn decode_alarm_ms(payload: [u8]) -> Option<u64> {

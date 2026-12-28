@@ -8,8 +8,8 @@ pub struct CompactRequest {
     pub prior_summary: str,
 }
 
-impl tardigrade.EffectKind for CompactRequest {
-    fn tag() -> str { "compact" }
+impl tardigrade.Command for CompactRequest {
+    fn name() -> str { "compact" }
 }
 
 /// CompactionReducer advances the durable CompactionState watermark and summary.
@@ -67,31 +67,26 @@ impl tardigrade.Effect<(MessagesIndex, (CompactionState, (Vec<ToolCall>, Compact
     }
 }
 
-/// CompactHandles exposes the durable compaction state and O(1) needs_compact flag.
-pub struct CompactHandles {
-    pub state: atoms.Atom<CompactionState>,
-    pub state_in: tardigrade.Input<CompactionEvent>,
+/// CompactAtoms exposes the compaction reducer state and O(1) needs_compact flag.
+pub struct CompactAtoms {
+    pub state: tardigrade.State<CompactionState, CompactionEvent>,
     pub needs_compact: atoms.Atom<bool>,
 }
 
-/// compact_atoms registers durable compaction state and O(1) summarize effect atom.
+/// compact_atoms registers compaction state and O(1) summarize effect atom.
 pub fn compact_atoms(
     mut g: tardigrade.Graph,
-    messages: atoms.Atom<MessagesIndex>,
+    messages: tardigrade.State<MessagesIndex, AgentEvent>,
     pending_tools: atoms.Atom<Vec<ToolCall>>,
     cfg: CompactConfig,
-) -> CompactHandles {
-    let (state, state_in) = g.reduce<CompactionState, CompactionEvent, CompactionReducer>(
+) -> CompactAtoms {
+    let state = g.reduce(
         "compaction",
         CompactionState { compacted_up_to: 0, summary: "" },
+        CompactionReducer {},
     )
     let cfg_atom = g.constant(cfg)
-    let needs_compact = g.effect<
-        (atoms.Atom<MessagesIndex>, (atoms.Atom<CompactionState>, (atoms.Atom<Vec<ToolCall>>, atoms.Atom<CompactConfig>))),
-        (MessagesIndex, (CompactionState, (Vec<ToolCall>, CompactConfig))),
-        bool,
-        CompactEffect,
-    >("compact", (messages, (state, (pending_tools, cfg_atom))))
+    let needs_compact = g.effect("compact", (messages, (state, (pending_tools, cfg_atom))), CompactEffect {})
 
-    CompactHandles { state, state_in, needs_compact }
+    CompactAtoms { state, needs_compact }
 }

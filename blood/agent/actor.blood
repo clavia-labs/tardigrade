@@ -1,47 +1,41 @@
 namespace tardigrade.agent
 
-/// AgentHandles bundles the O(1) control-plane atoms and input ports for a full agent actor.
-pub struct AgentHandles {
+/// AgentAtoms bundles the O(1) control-plane atoms for a full agent actor.
+pub struct AgentAtoms {
     pub system: atoms.Atom<str>,
-    pub messages: atoms.Atom<MessagesIndex>,
-    pub messages_in: tardigrade.Input<AgentEvent>,
-    pub compaction: atoms.Atom<CompactionState>,
-    pub compaction_in: tardigrade.Input<CompactionEvent>,
+    pub messages: tardigrade.State<MessagesIndex, AgentEvent>,
+    pub compaction: tardigrade.State<CompactionState, CompactionEvent>,
     pub pending_tools: atoms.Atom<Vec<ToolCall>>,
     pub needs_compact: atoms.Atom<bool>,
     pub infer: atoms.Atom<u64>,
     pub tools: atoms.Atom<u64>,
-    pub tasks: atoms.Atom<Vec<TaskRecord>>,
-    pub tasks_in: tardigrade.Input<TaskEvent>,
+    pub tasks: tardigrade.State<Vec<TaskRecord>, TaskEvent>,
     pub running_tasks: atoms.Atom<u64>,
 }
 
 /// build_agent composes O(1) messages index, tools, compaction, inference, and background tasks.
-pub fn build_agent(mut g: tardigrade.Graph, cfg: Program) -> AgentHandles {
+pub fn build_agent(mut g: tardigrade.Graph, cfg: Program) -> AgentAtoms {
     let system = g.constant(cfg.system.clone())
-    let (messages, messages_in) = messages_atom(mut g)
+    let messages = messages_atom(mut g)
     let (pending_tools, tools) = tools_atoms(mut g)
     let compact = compact_atoms(mut g, messages, pending_tools, cfg.compaction)
     let infer = infer_atom(mut g, system, messages, compact.state, pending_tools, compact.needs_compact)
     let bg = tasks_atoms(mut g)
-    AgentHandles {
+    AgentAtoms {
         system,
         messages,
-        messages_in,
         compaction: compact.state,
-        compaction_in: compact.state_in,
         pending_tools,
         needs_compact: compact.needs_compact,
         infer,
         tools,
         tasks: bg.tasks,
-        tasks_in: bg.tasks_in,
         running_tasks: bg.running_tasks,
     }
 }
 
-impl tardigrade.Program<AgentHandles> for Program {
-    fn build(program: Program, mut g: tardigrade.Graph) -> AgentHandles {
+impl tardigrade.Program<AgentAtoms> for Program {
+    fn build(program: Program, mut g: tardigrade.Graph) -> AgentAtoms {
         build_agent(mut g, program)
     }
 }
@@ -49,21 +43,21 @@ impl tardigrade.Program<AgentHandles> for Program {
 /// MessageMethod is the typed external method for sending a user message and observing the reply in O(1).
 pub struct MessageMethod {}
 
-impl tardigrade.Method<AgentHandles, str, str, TurnError> for MessageMethod {
+impl tardigrade.Method<AgentAtoms, str, str, TurnError> for MessageMethod {
     fn on_receive(
-        handles: AgentHandles,
+        a: AgentAtoms,
         mut g: tardigrade.Graph,
         prompt: str,
     ) -> Vec<tardigrade.EventRecord> {
-        [g.send(handles.messages_in, AgentEvent.MessageReceived { text: prompt.clone() })]
+        [g.send(a.messages, AgentEvent.MessageReceived { text: prompt.clone() })]
     }
 
     fn result(
-        handles: AgentHandles,
+        a: AgentAtoms,
         g: tardigrade.Graph,
         _prompt: str,
     ) -> tardigrade.MethodStatus<str, TurnError> fails { atoms.ReadError } {
-        let idx: MessagesIndex = g.read(handles.messages)?
+        let idx: MessagesIndex = g.read(a.messages)?
         if idx.last_role is .Assistant && !idx.last_has_tools {
             return tardigrade.MethodStatus.Completed { output: idx.last_text.clone() }
         }
@@ -74,13 +68,13 @@ impl tardigrade.Method<AgentHandles, str, str, TurnError> for MessageMethod {
     }
 }
 
-impl tardigrade.CancellableMethod<AgentHandles, str> for MessageMethod {
+impl tardigrade.CancellableMethod<AgentAtoms, str> for MessageMethod {
     fn on_cancel(
-        handles: AgentHandles,
+        a: AgentAtoms,
         mut g: tardigrade.Graph,
         _prompt: str,
     ) -> Vec<tardigrade.EventRecord> {
-        [g.send(handles.messages_in, AgentEvent.TurnCancelled)]
+        [g.send(a.messages, AgentEvent.TurnCancelled)]
     }
 }
 
@@ -93,50 +87,48 @@ pub struct MessageReply {
 
 /// cancel emits TurnCancelled via MessageMethod's CancellableMethod implementation.
 pub fn cancel(
-    mut a: tardigrade.Actor<AgentHandles>,
+    mut a: tardigrade.Actor<AgentAtoms>,
 ) -> ()
     needs { tardigrade.services.EventLog }
     fails { tardigrade.services.EventLogError }
 {
-    a.cancel_call<AgentHandles, str, MessageMethod>("")?
+    a.cancel_call(MessageMethod {}, "")?
 }
 
 /// start_task schedules an asynchronous background AgentTask without blocking InferEffect.
 pub fn start_task(
-    mut a: tardigrade.Actor<AgentHandles>,
+    mut a: tardigrade.Actor<AgentAtoms>,
     task: AgentTask,
 ) -> ()
     needs { tardigrade.services.EventLog }
     fails { tardigrade.services.EventLogError }
 {
-    a.send(a.handles.tasks_in, TaskEvent.TaskStarted { task: task.clone() })?
+    a.send(a.atoms.tasks, TaskEvent.TaskStarted { task: task.clone() })?
 }
 
 /// cancel_task retracts a running background AgentTask by id.
 pub fn cancel_task(
-    mut a: tardigrade.Actor<AgentHandles>,
+    mut a: tardigrade.Actor<AgentAtoms>,
     id: str,
 ) -> ()
     needs { tardigrade.services.EventLog }
     fails { tardigrade.services.EventLogError }
 {
-    a.send(a.handles.tasks_in, TaskEvent.TaskCancelled { id: id.clone() })?
+    a.send(a.atoms.tasks, TaskEvent.TaskCancelled { id: id.clone() })?
 }
 
 /// message sends a user message, runs pending effects until idle, and returns the reply.
 pub fn message(
-    mut a: tardigrade.Actor<AgentHandles>,
+    mut a: tardigrade.Actor<AgentAtoms>,
     text: str,
     max_rounds: u64 = tardigrade.DEFAULT_MAX_DRAIN_ROUNDS,
 ) -> MessageReply
     needs { std.tasks.Tasks, tardigrade.services.EventLog, Model, Tools }
     fails { tardigrade.services.EventLogError, atoms.ReadError, ModelError }
 {
-    let _init: tardigrade.MethodStatus<str, TurnError> =
-        a.call<AgentHandles, str, str, TurnError, MessageMethod>(text)?
+    let _init = a.call(MessageMethod {}, text)?
     let report = run(mut a, max_rounds)?
-    let status: tardigrade.MethodStatus<str, TurnError> =
-        a.observe<AgentHandles, str, str, TurnError, MessageMethod>(text)?
+    let status = a.observe(MessageMethod {}, text)?
     match status {
         .Completed { output } => MessageReply { text: move output, cancelled: false, report },
         .Failed { error: _ } => MessageReply { text: "", cancelled: true, report },
@@ -147,14 +139,14 @@ pub fn message(
 /// run executes all pending compact, model, and parallel tool effects until convergence.
 /// Message bodies are loaded from EventLog once per Model/Compact call, keeping Graph O(1).
 pub fn run(
-    mut a: tardigrade.Actor<AgentHandles>,
+    mut a: tardigrade.Actor<AgentAtoms>,
     max_rounds: u64 = tardigrade.DEFAULT_MAX_DRAIN_ROUNDS,
 ) -> tardigrade.DrainReport
     needs { std.tasks.Tasks, tardigrade.services.EventLog, Model, Tools }
     fails { tardigrade.services.EventLogError, ModelError }
 {
-    let msg_port: str = a.port_name(a.handles.messages_in)
-    let comp_port: str = a.port_name(a.handles.compaction_in)
+    let msg_port: str = a.port_name(a.atoms.messages)
+    let comp_port: str = a.port_name(a.atoms.compaction)
 
     let rounds: u64 = 0
     let settled_count: u64 = 0
@@ -192,7 +184,7 @@ pub fn run(
                     let summary = Model.summarize(cr.prior_summary, slice)?
                     if a.settle(
                         p.pos,
-                        a.handles.compaction_in,
+                        a.atoms.compaction,
                         CompactionEvent.Compacted { up_to, summary: move summary },
                     )? {
                         settled_this_round = settled_this_round + 1
@@ -210,7 +202,7 @@ pub fn run(
                     let reply = Model.complete(ctx)?
                     if a.settle(
                         p.pos,
-                        a.handles.messages_in,
+                        a.atoms.messages,
                         AgentEvent.ModelReturned {
                             text: move reply.text,
                             tool_calls: move reply.tool_calls,

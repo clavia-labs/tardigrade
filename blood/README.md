@@ -25,9 +25,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 ## Counter actor
 
-### Derive durable state using reducers
+### Define events
 
-Reducers derive durable state using existing state and an incoming event. This counter starts at zero and handles increment and decrement events.
+Events are typed values appended to the actor's `EventLog`.
 
 ```blood
 @derive(Copy, Eq, Show, bind.Pack)
@@ -44,7 +44,13 @@ impl tardigrade.Event for CounterEvent {
         }
     }
 }
+```
 
+### Derive durable state using reducers
+
+Reducers derive durable state using existing state and an incoming event. This counter starts at zero and handles increment and decrement events.
+
+```blood
 pub struct Count {}
 
 impl tardigrade.Reducer<i64, CounterEvent> for Count {
@@ -67,8 +73,8 @@ pub struct NotifyPayload {
     pub count: i64,
 }
 
-impl tardigrade.EffectKind for NotifyPayload {
-    fn tag() -> str { "notify" }
+impl tardigrade.Command for NotifyPayload {
+    fn name() -> str { "notify" }
 }
 
 pub service Notify {
@@ -99,20 +105,23 @@ Supply `NotifyLive` in a `provide` block to execute proposed notification effect
 
 ### Define methods
 
-Methods give callers typed inputs and outputs. Each method appends events to the log and reads the resulting state from the graph.
+Methods are plain Blood functions that send events to the actor and read its state.
 
 ```blood
-pub struct Increment {}
+pub fn increment(mut counter: tardigrade.Actor<CounterAtoms>) -> i64
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError, atoms.ReadError }
+{
+    counter.send(counter.atoms.count, CounterEvent.Incremented)?
+    counter.read(counter.atoms.count)?
+}
 
-impl tardigrade.Method<CounterHandles, (), i64, ()> for Increment {
-    fn on_receive(handles: CounterHandles, mut g: tardigrade.Graph, _input: ()) -> Vec<tardigrade.EventRecord> {
-        [g.send(handles.count_in, CounterEvent.Incremented)]
-    }
-
-    fn result(handles: CounterHandles, g: tardigrade.Graph, _input: ()) -> tardigrade.MethodStatus<i64, ()> fails { atoms.ReadError } {
-        let count = g.read(handles.count)?
-        tardigrade.MethodStatus.Completed { output: count }
-    }
+pub fn decrement(mut counter: tardigrade.Actor<CounterAtoms>) -> i64
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError, atoms.ReadError }
+{
+    counter.send(counter.atoms.count, CounterEvent.Decremented)?
+    counter.read(counter.atoms.count)?
 }
 ```
 
@@ -121,23 +130,22 @@ impl tardigrade.Method<CounterHandles, (), i64, ()> for Increment {
 Implement `tardigrade.Program` to wire reducers and effects onto a `tardigrade.Graph`, then wake it with `Actor.wake`.
 
 ```blood
-pub struct CounterHandles {
-    pub count: atoms.Atom<i64>,
-    pub count_in: tardigrade.Input<CounterEvent>,
-    pub view: atoms.Atom<i64>,
+pub struct CounterAtoms {
+    pub count: tardigrade.State<i64, CounterEvent>,
 }
 
 pub struct Counter {}
 
-impl tardigrade.Program<CounterHandles> for Counter {
-    fn build(_program: Counter, mut g: tardigrade.Graph) -> CounterHandles {
-        let (count, count_in) = g.reduce<i64, CounterEvent, Count>("count", 0)
-        let view = g.effect<atoms.Atom<i64>, i64, i64, EvenNotify>("notify", count)
-        CounterHandles { count, count_in, view }
+impl tardigrade.Program<CounterAtoms> for Counter {
+    fn build(_program: Counter, mut g: tardigrade.Graph) -> CounterAtoms {
+        let count = g.reduce("count", 0, Count {})
+        let _ = g.effect("notify", count, EvenNotify {})
+        CounterAtoms { count }
     }
 }
 
 let counter = tardigrade.Actor.wake(Counter {})?
+let n = increment(mut counter)?
 ```
 
 ```text
@@ -167,11 +175,11 @@ See [examples/agent/main.blood](examples/agent/main.blood) for the full agent ex
 | Primitive | Trait | Graph / Actor API | Purpose |
 | --- | --- | --- | --- |
 | Event | `tardigrade.Event` | `g.send(in, ev)` | Named event appended to `EventLog` |
-| Reducer | `tardigrade.Reducer<S, E>` | `g.reduce(port, init)` | Folds events into persisted state |
-| Derived atom | `atoms.Derive<In, Out>` | `g.derive(deps)` | Pure memoized computation over upstream atoms |
-| Effect atom | `tardigrade.Effect<In, V>` | `g.effect(name, deps)` | Derives a view and proposes side effects |
-| Method | `tardigrade.Method<H, In, Out, Err>` | `actor.call(...)` | External typed command or query |
-| Program | `tardigrade.Program<H>` | `Actor.wake(program)` | Wires atoms onto `Graph` and returns handles |
+| Reducer | `tardigrade.Reducer<S, E>` | `g.reduce(port, init, r)` | Folds events into persisted state |
+| Derived atom | `atoms.Derive<In, Out>` | `g.derive(deps, d)` | Pure memoized computation over upstream atoms |
+| Effect atom | `tardigrade.Effect<In, V>` | `g.effect(name, deps, e)` | Derives a view and proposes side effects |
+| Method | `tardigrade.Method<A, In, Out, Err>` | `actor.call(m, in)` | Two-phase async or cancellable actor interaction |
+| Program | `tardigrade.Program<A>` | `Actor.wake(program)` | Wires atoms onto `Graph` and returns them |
 
 ## Hosting
 

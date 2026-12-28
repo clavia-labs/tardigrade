@@ -28,9 +28,12 @@ pub fn Graph.constant<T: bind.Pack>(mut g: Graph, value: T) -> atoms.Atom<T> {
     g.store.constant(value)
 }
 
-/// Graph.read unpacks and returns the current value stored for an atom.
-pub fn Graph.read<T: bind.Pack>(g: Graph, atom: atoms.Atom<T>) -> T fails { atoms.ReadError } {
-    g.store.read(atom)?
+/// Graph.read unpacks and returns the current value stored for an atom, state, or tuple of inputs.
+pub fn Graph.read<I: atoms.Inputs<T>, T>(g: Graph, target: I) -> T fails { atoms.ReadError } {
+    let ids: Vec<u32> = Vec.new<u32>()
+    atoms.Inputs.collect_ids<I>(target, mut ids)
+    let at: u64 = 0
+    atoms.Inputs.read<I>(g.store, ids.view_of(), mut at)?
 }
 
 /// Graph.set updates a root atom and propagates changes across derived and effect atoms.
@@ -52,6 +55,7 @@ pub fn Graph.set<T: bind.Pack>(mut g: Graph, atom: atoms.Atom<T>, value: T) -> b
 pub fn Graph.derive<I: atoms.Inputs<In>, In, Out: bind.Pack, D: atoms.Derive<In, Out>>(
     mut g: Graph,
     inputs: I,
+    _derive: D,
 ) -> atoms.Atom<Out> {
     g.store.derive<I, In, Out, D>(inputs)
 }

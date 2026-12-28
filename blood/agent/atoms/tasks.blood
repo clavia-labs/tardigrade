@@ -6,8 +6,8 @@ pub struct TaskRequest {
     pub task: AgentTask,
 }
 
-impl tardigrade.EffectKind for TaskRequest {
-    fn tag() -> str { "task" }
+impl tardigrade.Command for TaskRequest {
+    fn name() -> str { "task" }
 }
 
 /// TasksReducer maintains durable TaskRecord entries on port "tasks".
@@ -87,22 +87,15 @@ impl tardigrade.Effect<Vec<TaskRecord>, u64> for TasksEffect {
     }
 }
 
-/// TaskHandles bundles the durable background tasks state, input port, and running count.
-pub struct TaskHandles {
-    pub tasks: atoms.Atom<Vec<TaskRecord>>,
-    pub tasks_in: tardigrade.Input<TaskEvent>,
+/// TaskAtoms bundles the background tasks reducer state and running count.
+pub struct TaskAtoms {
+    pub tasks: tardigrade.State<Vec<TaskRecord>, TaskEvent>,
     pub running_tasks: atoms.Atom<u64>,
 }
 
-/// tasks_atoms registers the durable background tasks atom and its TasksEffect atom.
-pub fn tasks_atoms(mut g: tardigrade.Graph) -> TaskHandles {
-    let (tasks, tasks_in) = g.reduce<Vec<TaskRecord>, TaskEvent, TasksReducer>(
-        "tasks",
-        Vec.new<TaskRecord>(),
-    )
-    let running_tasks = g.effect<atoms.Atom<Vec<TaskRecord>>, Vec<TaskRecord>, u64, TasksEffect>(
-        "tasks",
-        tasks,
-    )
-    TaskHandles { tasks, tasks_in, running_tasks }
+/// tasks_atoms registers the background tasks reducer and its TasksEffect atom.
+pub fn tasks_atoms(mut g: tardigrade.Graph) -> TaskAtoms {
+    let tasks = g.reduce("tasks", Vec.new<TaskRecord>(), TasksReducer {})
+    let running_tasks = g.effect("tasks", tasks, TasksEffect {})
+    TaskAtoms { tasks, running_tasks }
 }

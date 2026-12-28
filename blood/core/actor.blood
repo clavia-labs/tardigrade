@@ -5,9 +5,9 @@ pub trait Program<A> {
     fn build(program: Self, mut g: Graph) -> A
 }
 
-/// Actor pairs an actor's typed handles `A` with its live Graph backed by EventLog.
+/// Actor pairs an actor's typed atoms `A` with its live Graph backed by EventLog.
 pub struct Actor<A> {
-    pub handles: A,
+    pub atoms: A,
     graph: Graph,
 }
 
@@ -17,7 +17,7 @@ pub fn Actor.wake<A, P: Program<A>>(
     program: P,
 ) -> Actor<A> needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
     let g: Graph = Graph.new()
-    let handles: A = Program.build(program, mut g)
+    let atoms_val: A = Program.build(program, mut g)
     let restored: bool = match tardigrade.services.EventLog.load_checkpoint()? {
         .Some(cp) => g.restore(cp),
         .None => false,
@@ -28,7 +28,7 @@ pub fn Actor.wake<A, P: Program<A>>(
         tardigrade.services.EventLog.load()?
     }
     g.replay(history.view_of())
-    Actor { handles: move handles, graph: move g }
+    Actor { atoms: move atoms_val, graph: move g }
 }
 
 /// Actor.checkpoint saves a snapshot of the actor's current Graph state to EventLog.
@@ -39,13 +39,13 @@ pub fn Actor.checkpoint<A>(
     tardigrade.services.EventLog.save_checkpoint(cp)?
 }
 
-/// Actor.send applies a domain event to `input` and persists its EventRecord to EventLog.
-pub fn Actor.send<A, E: Event + bind.Pack>(
+/// Actor.send applies a domain event to `state` and persists its EventRecord to EventLog.
+pub fn Actor.send<A, S, E: Event + bind.Pack>(
     mut a: Actor<A>,
-    input: Input<E>,
+    state: State<S, E>,
     event: E,
 ) -> () needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
-    let rec: EventRecord = a.graph.send(input, event)
+    let rec: EventRecord = a.graph.send(state, event)
     tardigrade.services.EventLog.append(rec)?
 }
 
@@ -54,18 +54,18 @@ pub fn Actor.is_active<A>(a: Actor<A>, pos: EffectPosition) -> bool {
     a.graph.is_active(pos)
 }
 
-/// Actor.settle marks `pos` settled, delivers a domain event to `input`, and persists to EventLog.
+/// Actor.settle marks `pos` settled, delivers a domain event to `state`, and persists to EventLog.
 /// Returns `false` without writing to EventLog if `pos` is no longer active.
-pub fn Actor.settle<A, E: Event + bind.Pack>(
+pub fn Actor.settle<A, S, E: Event + bind.Pack>(
     mut a: Actor<A>,
     pos: EffectPosition,
-    input: Input<E>,
+    state: State<S, E>,
     event: E,
 ) -> bool needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
     if !a.graph.is_active(pos) {
         return false
     }
-    let rec: EventRecord = a.graph.settle(pos, input, event)
+    let rec: EventRecord = a.graph.settle(pos, state, event)
     tardigrade.services.EventLog.append(rec)?
     true
 }
@@ -107,9 +107,9 @@ pub fn Actor.settle_only<A>(
     true
 }
 
-/// Actor.read unpacks and returns the current value of `atom`.
-pub fn Actor.read<A, T: bind.Pack>(a: Actor<A>, atom: atoms.Atom<T>) -> T fails { atoms.ReadError } {
-    a.graph.read(atom)?
+/// Actor.read unpacks and returns the current value of `target` (an atom, state, or tuple of inputs).
+pub fn Actor.read<A, I: atoms.Inputs<T>, T>(a: Actor<A>, target: I) -> T fails { atoms.ReadError } {
+    a.graph.read(target)?
 }
 
 /// Actor.pending_effects returns all currently proposed effects that have not yet settled.

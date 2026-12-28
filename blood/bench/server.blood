@@ -31,7 +31,7 @@ pub layer BenchApi.Live: BenchApi
     fn wake() -> TurnResp {
         let res = try { tardigrade.Actor.wake(bench_agent())? }
         let .Ok(a) = move res else { return TurnResp { msgs: 0, seq: 0 } }
-        let msgs = try { a.read(a.handles.messages)?.count } catch { _ => 0 }
+        let msgs = try { a.read(a.atoms.messages)?.count } catch { _ => 0 }
         TurnResp { msgs, seq: a.log_seq() }
     }
 
@@ -40,7 +40,7 @@ pub layer BenchApi.Live: BenchApi
         let .Ok(a) = move res else { return TurnResp { msgs: 0, seq: 0 } }
         run_turn(mut a, req.text)
         let _ = try { a.checkpoint()? } catch { _ => () }
-        let msgs = try { a.read(a.handles.messages)?.count } catch { _ => 0 }
+        let msgs = try { a.read(a.atoms.messages)?.count } catch { _ => 0 }
         TurnResp { msgs, seq: a.log_seq() }
     }
 }

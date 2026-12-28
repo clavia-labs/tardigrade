@@ -8,8 +8,8 @@ pub struct ModelRequest {
     pub msg_count: u64,
 }
 
-impl tardigrade.EffectKind for ModelRequest {
-    fn tag() -> str { "model" }
+impl tardigrade.Command for ModelRequest {
+    fn name() -> str { "model" }
 }
 
 /// InferEffect proposes a model call in O(1) once compaction and pending tool calls have settled.
@@ -55,15 +55,10 @@ impl tardigrade.Effect<(str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, b
 pub fn infer_atom(
     mut g: tardigrade.Graph,
     system: atoms.Atom<str>,
-    messages: atoms.Atom<MessagesIndex>,
-    compaction: atoms.Atom<CompactionState>,
+    messages: tardigrade.State<MessagesIndex, AgentEvent>,
+    compaction: tardigrade.State<CompactionState, CompactionEvent>,
     pending_tools: atoms.Atom<Vec<ToolCall>>,
     needs_compact: atoms.Atom<bool>,
 ) -> atoms.Atom<u64> {
-    g.effect<
-        (atoms.Atom<str>, (atoms.Atom<MessagesIndex>, (atoms.Atom<CompactionState>, (atoms.Atom<Vec<ToolCall>>, atoms.Atom<bool>)))),
-        (str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, bool)))),
-        u64,
-        InferEffect,
-    >("infer", (system, (messages, (compaction, (pending_tools, needs_compact)))))
+    g.effect("infer", (system, (messages, (compaction, (pending_tools, needs_compact)))), InferEffect {})
 }
