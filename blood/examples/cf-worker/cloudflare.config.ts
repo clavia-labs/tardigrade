@@ -14,6 +14,7 @@ export default defineConfig({
 				worker: "tardigrade-blood-agent",
 				exportName: "AgentDO",
 			}),
+			LOADER: bindings.workerLoader(),
 			OPENAI_BASE_URL: bindings.text("https://api.openai.com/v1"),
 			OPENAI_MODEL: bindings.text("gpt-4o-mini"),
 		},

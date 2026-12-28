@@ -1,11 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
 export {
 	DEFAULT_MAX_MICROTASK_TICKS,
+	buildWorkflowModuleSource,
+	normalizeCode,
+	runWorkflowInDynamicWorker,
 	runWorkflowScript,
 	type CallOutcome,
 	type CallResult,
 	type RunScriptRequest,
 	type ScriptOutcome,
+	type WorkerLoader,
 	type WorkflowCall,
 } from "./sandbox.ts";
 
