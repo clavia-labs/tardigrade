@@ -51,14 +51,14 @@ pub layer ToolsStub: tardigrade.agent.Tools {
 priv fn demo_agent() -> tardigrade.agent.Program {
     tardigrade.agent.Program {
         system: "You are a concise travel assistant.",
-        compaction: tardigrade.agent.CompactConfig {
+        compaction: tardigrade.agent.Compaction {
             max_messages: 5,
             keep_recent: 2,
         },
     }
 }
 
-// HTTP API surface wired to tardigrade.Actor<AgentAtoms>
+// HTTP API surface wired to tardigrade.Actor<Atoms>
 @derive(std.Json, Eq, Show)
 pub struct AskReq {
     pub prompt: str,

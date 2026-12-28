@@ -83,7 +83,7 @@ priv fn decode_event_rows(rows: bsqlite.RowSet) -> Vec<tardigrade.EventRecord> {
                 }
             }
         }
-        let settles: Option<tardigrade.EffectPosition> = match rows.cell(i, 3) {
+        let settles: Option<tardigrade.EffectPos> = match rows.cell(i, 3) {
             .Some(v) => match v.as_i64() {
                 .Some(s) => {
                     let atom: str = match rows.cell(i, 4) {
@@ -94,7 +94,7 @@ priv fn decode_event_rows(rows: bsqlite.RowSet) -> Vec<tardigrade.EventRecord> {
                         .Some(pv) => pv.as_str() ?? "",
                         .None => "",
                     }
-                    Option.Some(tardigrade.EffectPosition {
+                    Option.Some(tardigrade.EffectPos {
                         seq: s.to_u64(),
                         atom: move atom,
                         port: move sport,

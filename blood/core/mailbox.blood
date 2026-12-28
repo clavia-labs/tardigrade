@@ -1,9 +1,9 @@
 namespace tardigrade
 
 /// Inbox carries external commands, alarm wake-ups, and completed effect outcomes into a live Actor loop.
-pub enum Inbox<Cmd> {
-    Command { cmd: Cmd },
-    EffectDone { pos: EffectPosition, outcome: EffectOutcome },
+pub enum Inbox<M> {
+    Command { cmd: M },
+    EffectDone { pos: EffectPos, outcome: EffectOutcome },
     AlarmDue,
     Stop,
 }
@@ -23,7 +23,7 @@ priv linear struct WorkItem {
 }
 
 priv linear struct WorkerEntry {
-    pos: EffectPosition,
+    pos: EffectPos,
     task: std.tasks.Task<(), std.tasks.NoError>,
 }
 
@@ -39,7 +39,7 @@ priv fn release_work_ch(move ch: std.sync.Channel<WorkItem>) {
     })
 }
 
-priv fn join_worker(move workers: Vec<WorkerEntry>, pos: EffectPosition) -> Vec<WorkerEntry> needs { std.tasks.Tasks } {
+priv fn join_worker(move workers: Vec<WorkerEntry>, pos: EffectPos) -> Vec<WorkerEntry> needs { std.tasks.Tasks } {
     let kept: Vec<WorkerEntry> = Vec.new_linear<WorkerEntry>()
     loop {
         let popped = try { workers.pop_linear()? }
@@ -75,14 +75,14 @@ pub shareable service Effects {
     fn run(p: PendingEffect) -> EffectOutcome
 }
 
-priv fn run_one_effect<Cmd: std.Portable + std.Shareable>(
+priv fn run_one_effect<M: std.Portable + std.Shareable>(
     work_ch: std.sync.Channel<WorkItem>,
-    inbox: std.sync.Channel<Inbox<Cmd>>,
+    inbox: std.sync.Channel<Inbox<M>>,
 ) needs { std.tasks.Tasks, Effects } {
     let item_res = try { work_ch.recv()? }
     if move item_res is .Ok(item) {
         let WorkItem { pending, source, timeout_ms } = move item
-        let done_pos: EffectPosition = pending.pos.clone()
+        let done_pos: EffectPos = pending.pos.clone()
         let outcome: EffectOutcome = run_under_cancel_timeout(move source, timeout_ms, || {
             Effects.run(pending)
         })
@@ -100,11 +100,11 @@ priv fn run_one_effect<Cmd: std.Portable + std.Shareable>(
 /// 2. Receives external commands (`Inbox.Command`) and completed effects (`Inbox.EffectDone`).
 /// 3. After every command or settle, calls `in_flight.reconcile_actor(a)` to abort retracted work.
 /// 4. On `Inbox.Stop` or channel close, cancels and joins all remaining workers cleanly.
-pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
+pub fn Actor.run_loop<A, M: std.Portable + std.Shareable>(
     mut a: Actor<A>,
-    inbox: std.sync.Channel<Inbox<Cmd>>,
+    inbox: std.sync.Channel<Inbox<M>>,
     cfg: LoopConfig,
-    on_cmd: |mut Actor<A>, move Cmd| -> (),
+    on_cmd: |mut Actor<A>, move M| -> (),
     on_step: |Actor<A>| -> (),
 ) -> ()
     needs { std.tasks.Tasks, tardigrade.services.EventLog, tardigrade.services.Clock, tardigrade.services.Alarm, Effects }
@@ -128,12 +128,12 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
             for i in 0..pending.len() {
                 let p = pending[i]
                 if !in_flight.contains(p.pos) {
-                    let p_pos: EffectPosition = p.pos.clone()
+                    let p_pos: EffectPos = p.pos.clone()
                     let worker_src: std.tasks.CancelSource = in_flight.start(p_pos)
                     let sent = work_ch.send(WorkItem {
                         pending: PendingEffect {
                             pos: p.pos.clone(),
-                            tag: p.tag.clone(),
+                            name: p.name.clone(),
                             payload: p.payload.clone(),
                         },
                         source: move worker_src,
@@ -142,7 +142,7 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
                     match move sent {
                         .Ok => {
                             let t: std.tasks.Task<(), std.tasks.NoError> = fork {
-                                run_one_effect<Cmd>(work_ch, inbox)
+                                run_one_effect<M>(work_ch, inbox)
                             }
                             workers.push_linear(WorkerEntry { pos: move p_pos, task: move t })
                         },

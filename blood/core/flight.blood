@@ -1,8 +1,8 @@
 namespace tardigrade
 
-/// FlightEntry pairs one in-flight EffectPosition with its native Blood CancelSource.
+/// FlightEntry pairs one in-flight EffectPos with its native Blood CancelSource.
 priv linear struct FlightEntry {
-    pos: EffectPosition,
+    pos: EffectPos,
     source: std.tasks.CancelSource,
 }
 
@@ -23,7 +23,7 @@ pub fn InFlight.len(f: InFlight) -> u64 {
 }
 
 /// InFlight.contains reports whether `pos` is currently tracked as in flight.
-pub fn InFlight.contains(f: InFlight, pos: EffectPosition) -> bool {
+pub fn InFlight.contains(f: InFlight, pos: EffectPos) -> bool {
     for i in 0..f.entries.len() {
         if f.entries[i].pos == pos {
             return true
@@ -34,7 +34,7 @@ pub fn InFlight.contains(f: InFlight, pos: EffectPosition) -> bool {
 
 /// InFlight.start registers `pos` with a fresh CancelSource and returns a shared handle
 /// for the worker task to bind to its scope via `run_under_cancel`.
-pub fn InFlight.start(mut f: InFlight, pos: EffectPosition) -> std.tasks.CancelSource {
+pub fn InFlight.start(mut f: InFlight, pos: EffectPos) -> std.tasks.CancelSource {
     let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let worker_src: std.tasks.CancelSource = src.share()
     f.entries.push_linear(FlightEntry { pos: pos.clone(), source: move src })
@@ -74,7 +74,7 @@ pub fn InFlight.reconcile_actor<A>(mut f: InFlight, a: Actor<A>) -> u64 {
 }
 
 /// InFlight.finish removes and closes the cancellation handle for a completed effect `pos`.
-pub fn InFlight.finish(mut f: InFlight, pos: EffectPosition) {
+pub fn InFlight.finish(mut f: InFlight, pos: EffectPos) {
     let kept: Vec<FlightEntry> = Vec.new_linear<FlightEntry>()
     let old: Vec<FlightEntry> = std.mem.replace<Vec<FlightEntry>>(
         mut f.entries,

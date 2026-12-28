@@ -88,7 +88,7 @@ pub layer BenchTools: tardigrade.agent.Tools {
 pub fn bench_agent() -> tardigrade.agent.Program {
     tardigrade.agent.Program {
         system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
-        compaction: tardigrade.agent.CompactConfig {
+        compaction: tardigrade.agent.Compaction {
             max_messages: 1_000_000,
             keep_recent: 4,
         },
@@ -100,7 +100,7 @@ pub fn println(s: str) needs { std.sys.Stdio } {
 }
 
 pub fn run_turn(
-    mut a: tardigrade.Actor<tardigrade.agent.AgentAtoms>,
+    mut a: tardigrade.Actor<tardigrade.agent.Atoms>,
     prompt: str,
 ) -> () needs { std.tasks.Tasks, tardigrade.services.EventLog, tardigrade.agent.Model, tardigrade.agent.Tools } {
     let _ = try {

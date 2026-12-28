@@ -1,9 +1,9 @@
 namespace tardigrade.agent
 
-/// TaskRequest is the effect payload for one asynchronous background AgentTask.
+/// TaskRequest is the effect payload for one asynchronous background Task.
 @derive(bind.Pack)
 pub struct TaskRequest {
-    pub task: AgentTask,
+    pub task: Task,
 }
 
 impl tardigrade.Command for TaskRequest {
@@ -71,19 +71,19 @@ impl tardigrade.Reducer<Vec<TaskRecord>, TaskEvent> for TasksReducer {
 pub struct TasksEffect {}
 
 impl tardigrade.Effect<Vec<TaskRecord>, u64> for TasksEffect {
-    fn compute(records: Vec<TaskRecord>) -> tardigrade.EffectOut<u64> {
-        let specs: Vec<tardigrade.EffectSpec> = Vec.new<tardigrade.EffectSpec>()
+    fn compute(records: Vec<TaskRecord>) -> tardigrade.Output<u64> {
+        let specs: Vec<tardigrade.Cmd> = Vec.new<tardigrade.Cmd>()
         let running: u64 = 0
         for i in 0..records.len() {
             if records[i].status is .Running {
                 let port: str = records[i].task.id.clone()
-                specs.push(tardigrade.EffectSpec.of(port, TaskRequest {
+                specs.push(tardigrade.Cmd.of(port, TaskRequest {
                     task: records[i].task.clone(),
                 }))
                 running = running + 1
             }
         }
-        tardigrade.EffectOut { view: running, effects: move specs }
+        tardigrade.Output.commands(running, move specs)
     }
 }
 

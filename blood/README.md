@@ -69,39 +69,28 @@ Effect atoms derive a view and propose effects from current state. The counter p
 
 ```blood
 @derive(Copy, Eq, Show, bind.Pack)
-pub struct NotifyPayload {
+pub struct NotifyCmd {
     pub count: i64,
 }
 
-impl tardigrade.Command for NotifyPayload {
+impl tardigrade.Command for NotifyCmd {
     fn name() -> str { "notify" }
-}
-
-pub service Notify {
-    fn send(count: i64) -> ()
-}
-
-pub layer NotifyLive: Notify needs { std.sys.Stdio } {
-    fn send(count: i64) -> () {
-        let _ = try { std.sys.Stdio.write_out("$count is even!\n")? } catch { _ => () }
-    }
 }
 
 pub struct EvenNotify {}
 
 impl tardigrade.Effect<i64, i64> for EvenNotify {
-    fn compute(count: i64) -> tardigrade.EffectOut<i64> {
+    fn compute(count: i64) -> tardigrade.Output<i64> {
         if count > 0 && count % 2 == 0 {
-            let spec = tardigrade.EffectSpec.of("notify", NotifyPayload { count })
-            tardigrade.EffectOut.with_effect(move count, move spec)
+            tardigrade.Output.command(move count, "notify", NotifyCmd { count })
         } else {
-            tardigrade.EffectOut.view(move count)
+            tardigrade.Output.view(move count)
         }
     }
 }
 ```
 
-Supply `NotifyLive` in a `provide` block to execute proposed notification effects.
+A Blood service and layer execute proposed commands when the actor drains pending effects.
 
 ### Define methods
 
@@ -159,13 +148,28 @@ See [examples/counter/main.blood](examples/counter/main.blood) for the complete 
 The `tardigrade.agent.Program` composes the agent atoms with defaults you can override.
 
 ```blood
-let agent = tardigrade.Actor.wake(tardigrade.agent.Program {
+let meeseeks = tardigrade.agent.Program {
     system: "You are Meeseeks. Your purpose is to help the user complete their task.",
-    compaction: tardigrade.agent.CompactConfig {
+    compaction: tardigrade.agent.Compaction {
         max_messages: 5,
         keep_recent: 2,
     },
-})?
+}
+```
+
+Provide the event log, model, and tool layers to wake the agent and run a turn:
+
+```blood
+provide {
+    std.tasks.PoolTasks,
+    tardigrade.platform.native.SqliteEventLog("./meeseeks.db"),
+    ModelLive,
+    ToolsLive,
+} {
+    let agent = tardigrade.Actor.wake(meeseeks)?
+    let reply = tardigrade.agent.message(mut agent, "Help me take two strokes off my golf game.")?
+    agent.checkpoint()?
+}
 ```
 
 See [examples/agent/main.blood](examples/agent/main.blood) for the full agent example.
@@ -208,12 +212,6 @@ export class AgentDO extends TardigradeDO<Env> {
 ```
 
 `TardigradeDO` stores events and checkpoints in Durable Object SQLite, runs the Wasm state machine, and uses alarms to recover active turns.
-
-```text
-Worker -> AgentDO [DO SQLite]
-            ├── Blood Wasm
-            └── Watchdog Alarm
-```
 
 Run locally or deploy:
 

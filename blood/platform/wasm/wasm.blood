@@ -5,10 +5,10 @@ namespace tardigrade.wasm
 // - Wasm owns the O(1) reactive Graph (MessagesIndex, PendingTools, Compact, Infer, Tools).
 // - JS host owns the warm full Message[] history, DO SQLite, and Model/Tool IO.
 
-priv fn build_wasm_agent(mut g: tardigrade.Graph) -> tardigrade.agent.AgentAtoms {
+priv fn build_wasm_agent(mut g: tardigrade.Graph) -> tardigrade.agent.Atoms {
     tardigrade.agent.build_agent(mut g, tardigrade.agent.Program {
         system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
-        compaction: tardigrade.agent.CompactConfig {
+        compaction: tardigrade.agent.Compaction {
             max_messages: 1_000_000,
             keep_recent: 4,
         },
@@ -59,9 +59,9 @@ pub struct StepInput {
     pub has_settle: bool = false,
 }
 
-priv fn restore_graph(cp_in: [u8]) -> (tardigrade.Graph, tardigrade.agent.AgentAtoms) {
+priv fn restore_graph(cp_in: [u8]) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
     let g: tardigrade.Graph = tardigrade.Graph.new()
-    let handles: tardigrade.agent.AgentAtoms = build_wasm_agent(mut g)
+    let handles: tardigrade.agent.Atoms = build_wasm_agent(mut g)
     if cp_in.len() > 0 {
         let cp_opt: Option<tardigrade.Checkpoint> = try {
             let r: bind.Reader = bind.reader(cp_in)?
@@ -97,8 +97,8 @@ pub fn tdg_step(
     }
     let .Some(step) = step_opt else { return -2 }
 
-    let ev: tardigrade.agent.AgentEvent = if step.kind == "user" {
-        tardigrade.agent.AgentEvent.MessageReceived { text: step.text.clone() }
+    let ev: tardigrade.agent.Event = if step.kind == "user" {
+        tardigrade.agent.Event.MessageReceived { text: step.text.clone() }
     } else if step.kind == "model" {
         let calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
         for i in 0..step.tool_calls.len() {
@@ -111,19 +111,19 @@ pub fn tdg_step(
                 arg: step.tool_arg.clone(),
             })
         }
-        tardigrade.agent.AgentEvent.ModelReturned {
+        tardigrade.agent.Event.ModelReturned {
             text: step.text.clone(),
             tool_calls: move calls,
         }
     } else {
-        tardigrade.agent.AgentEvent.ToolReturned {
+        tardigrade.agent.Event.ToolReturned {
             call_id: step.call_id.clone(),
             output: step.text.clone(),
         }
     }
 
     let rec: tardigrade.EventRecord = if step.has_settle {
-        let pos = tardigrade.EffectPosition {
+        let pos = tardigrade.EffectPos {
             seq: step.settle_seq,
             atom: step.settle_atom.clone(),
             port: step.settle_port.clone(),
@@ -155,13 +155,13 @@ pub fn tdg_step(
         },
         .None => wire.push(0u8),
     }
-    // 3. pending effects (each with EffectPosition + tag)
+    // 3. pending effects (each with EffectPos + name)
     push_u32_le(mut wire, pending.len().to_u32())
     for i in 0..pending.len() {
         push_u64_le(mut wire, pending[i].pos.seq)
         push_str_lp(mut wire, pending[i].pos.atom)
         push_str_lp(mut wire, pending[i].pos.port)
-        push_str_lp(mut wire, pending[i].tag)
+        push_str_lp(mut wire, pending[i].name)
     }
     // 4. earliest domain alarm deadline (if any)
     match g.next_alarm_ms() {

@@ -3,8 +3,8 @@ namespace tardigrade.agent
 /// MessagesIndexReducer tracks O(1) message metadata directly from the "messages" event stream.
 pub struct MessagesIndexReducer {}
 
-impl tardigrade.Reducer<MessagesIndex, AgentEvent> for MessagesIndexReducer {
-    fn reduce(idx: MessagesIndex, ev: AgentEvent) -> MessagesIndex {
+impl tardigrade.Reducer<MessagesIndex, Event> for MessagesIndexReducer {
+    fn reduce(idx: MessagesIndex, ev: Event) -> MessagesIndex {
         match ev {
             .MessageReceived { text } => MessagesIndex {
                 count: idx.count + 1,
@@ -52,7 +52,7 @@ impl tardigrade.Reducer<MessagesIndex, AgentEvent> for MessagesIndexReducer {
 /// messages_atom registers the constant-size MessagesIndex reducer on port "messages".
 pub fn messages_atom(
     mut g: tardigrade.Graph,
-) -> tardigrade.State<MessagesIndex, AgentEvent> {
+) -> tardigrade.State<MessagesIndex, Event> {
     g.reduce(
         "messages",
         MessagesIndex {
@@ -79,7 +79,7 @@ pub fn decode_message_events(
     let end: u64 = if to < records.len() { to } else { records.len() }
     let start: u64 = if from < end { from } else { end }
     for i in start..end {
-        let ev_opt: Option<AgentEvent> = try {
+        let ev_opt: Option<Event> = try {
             let r: bind.Reader = bind.reader(records[i].payload.view_of())?
             Option.Some(bind.Pack.unpack(records[i].payload.view_of(), mut r)?)
         } catch {

@@ -3,8 +3,8 @@ namespace tardigrade
 /// CheckpointEffect is a single active effect stored inside a Checkpoint.
 @derive(bind.Pack)
 pub struct CheckpointEffect {
-    pub pos: EffectPosition,
-    pub tag: str,
+    pub pos: EffectPos,
+    pub name: str,
     pub payload: buf<u8>,
     pub settled: bool,
 }
@@ -34,7 +34,7 @@ pub fn Graph.checkpoint(g: Graph) -> Checkpoint {
         for j in 0..g.effects[i].active.len() {
             active.push(CheckpointEffect {
                 pos: g.effects[i].active[j].pos.clone(),
-                tag: g.effects[i].active[j].tag.clone(),
+                name: g.effects[i].active[j].name.clone(),
                 payload: g.effects[i].active[j].payload.clone(),
                 settled: g.effects[i].active[j].settled,
             })
@@ -76,7 +76,7 @@ pub fn Graph.restore(mut g: Graph, cp: Checkpoint) -> bool {
         for j in 0..cp.effects[i].active.len() {
             active.push(ActiveEffect {
                 pos: cp.effects[i].active[j].pos.clone(),
-                tag: cp.effects[i].active[j].tag.clone(),
+                name: cp.effects[i].active[j].name.clone(),
                 payload: cp.effects[i].active[j].payload.clone(),
                 settled: cp.effects[i].active[j].settled,
             })

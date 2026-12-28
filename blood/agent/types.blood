@@ -20,9 +20,9 @@ pub struct ToolDef {
     pub parameters_json: str = DEFAULT_TOOL_PARAMETERS_JSON,
 }
 
-/// CompactConfig controls when and how conversation history is summarized.
+/// Compaction controls when and how conversation history is summarized.
 @derive(Copy, Eq, Show, bind.Pack)
-pub struct CompactConfig {
+pub struct Compaction {
     pub max_messages: u64 = DEFAULT_MAX_MESSAGES,
     pub keep_recent: u64 = DEFAULT_KEEP_RECENT,
 }
@@ -31,7 +31,7 @@ pub struct CompactConfig {
 @derive(Eq, Show, bind.Pack)
 pub struct Program {
     pub system: str = "You are a helpful assistant.",
-    pub compaction: CompactConfig = CompactConfig {},
+    pub compaction: Compaction = Compaction {},
 }
 
 /// ToolCall is one model-requested tool invocation.
@@ -112,9 +112,9 @@ pub enum Message {
     Tool { call_id: str, output: str },
 }
 
-/// AgentEvent is a domain event applied to the durable messages atom.
+/// Event is a domain event applied to the durable messages atom.
 @derive(Eq, Show, bind.Pack)
-pub enum AgentEvent {
+pub enum Event {
     MessageReceived { text: str },
     UserPartsReceived { parts: Vec<ContentPart> },
     ModelReturned {
@@ -126,8 +126,8 @@ pub enum AgentEvent {
     TurnCancelled,
 }
 
-impl tardigrade.Event for AgentEvent {
-    fn name(ev: AgentEvent) -> str {
+impl tardigrade.Event for Event {
+    fn name(ev: Event) -> str {
         match ev {
             .MessageReceived { .. } => "MessageReceived",
             .UserPartsReceived { .. } => "UserPartsReceived",
@@ -201,15 +201,15 @@ pub enum StreamDelta {
     Done { finish_reason: Option<str> },
 }
 
-/// AgentTask is one asynchronous background task tracked independently of the foreground turn.
+/// Task is one asynchronous background task tracked independently of the foreground turn.
 @derive(Eq, Show, std.Json, bind.Pack)
-pub struct AgentTask {
+pub struct Task {
     pub id: str,
     pub name: str,
     pub arg: str,
 }
 
-/// TaskStatus tracks the durable lifecycle state of an AgentTask.
+/// TaskStatus tracks the durable lifecycle state of an Task.
 @derive(Eq, Show, std.Json, bind.Pack)
 pub enum TaskStatus {
     Running,
@@ -217,17 +217,17 @@ pub enum TaskStatus {
     Cancelled,
 }
 
-/// TaskRecord pairs an AgentTask with its current durable TaskStatus.
+/// TaskRecord pairs an Task with its current durable TaskStatus.
 @derive(Eq, Show, std.Json, bind.Pack)
 pub struct TaskRecord {
-    pub task: AgentTask,
+    pub task: Task,
     pub status: TaskStatus,
 }
 
 /// TaskEvent updates the durable background tasks atom on port "tasks".
 @derive(Eq, Show, bind.Pack)
 pub enum TaskEvent {
-    TaskStarted { task: AgentTask },
+    TaskStarted { task: Task },
     TaskCompleted { id: str, output: str },
     TaskCancelled { id: str },
 }

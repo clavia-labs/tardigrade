@@ -17,7 +17,7 @@ pub struct EventRecord {
     pub port: str,
     pub name: str,
     pub payload: buf<u8>,
-    pub settles: Option<EffectPosition>,
+    pub settles: Option<EffectPos>,
 }
 
 /// Reducer reduces incoming events of type `E` into persistent atom state.
@@ -99,7 +99,7 @@ pub fn Graph.apply(
     mut g: Graph,
     port: str,
     payload: [u8],
-    settles: Option<EffectPosition>,
+    settles: Option<EffectPos>,
 ) -> bool {
     g.log_seq = g.log_seq + 1
     if settles is .Some(pos) {

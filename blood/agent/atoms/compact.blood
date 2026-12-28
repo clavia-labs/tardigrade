@@ -32,29 +32,29 @@ impl tardigrade.Reducer<CompactionState, CompactionEvent> for CompactionReducer 
 /// CompactEffect proposes a summarize effect in O(1) when uncompacted messages exceed `cfg.max_messages`.
 pub struct CompactEffect {}
 
-impl tardigrade.Effect<(MessagesIndex, (CompactionState, (Vec<ToolCall>, CompactConfig))), bool> for CompactEffect {
+impl tardigrade.Effect<(MessagesIndex, (CompactionState, (Vec<ToolCall>, Compaction))), bool> for CompactEffect {
     fn compute(
-        input: (MessagesIndex, (CompactionState, (Vec<ToolCall>, CompactConfig))),
-    ) -> tardigrade.EffectOut<bool> {
+        input: (MessagesIndex, (CompactionState, (Vec<ToolCall>, Compaction))),
+    ) -> tardigrade.Output<bool> {
         let idx: MessagesIndex = input.0.clone()
         let comp: CompactionState = input.1.0.clone()
         let pending_tools: Vec<ToolCall> = input.1.1.0.clone()
-        let cfg: CompactConfig = input.1.1.1
+        let cfg: Compaction = input.1.1.1
 
         if pending_tools.len() > 0 {
-            return tardigrade.EffectOut.view(false)
+            return tardigrade.Output.view(false)
         }
         if idx.count <= comp.compacted_up_to {
-            return tardigrade.EffectOut.view(false)
+            return tardigrade.Output.view(false)
         }
         let uncompacted: u64 = idx.count - comp.compacted_up_to
         if uncompacted <= cfg.max_messages || idx.count <= cfg.keep_recent {
-            return tardigrade.EffectOut.view(false)
+            return tardigrade.Output.view(false)
         }
 
         let target_up_to: u64 = idx.count - cfg.keep_recent
         if target_up_to <= comp.compacted_up_to {
-            return tardigrade.EffectOut.view(false)
+            return tardigrade.Output.view(false)
         }
 
         let req = CompactRequest {
@@ -62,8 +62,7 @@ impl tardigrade.Effect<(MessagesIndex, (CompactionState, (Vec<ToolCall>, Compact
             up_to: target_up_to,
             prior_summary: comp.summary.clone(),
         }
-        let spec = tardigrade.EffectSpec.of("summarize", req)
-        tardigrade.EffectOut.with_effect(true, move spec)
+        tardigrade.Output.command(true, "summarize", req)
     }
 }
 
@@ -76,9 +75,9 @@ pub struct CompactAtoms {
 /// compact_atoms registers compaction state and O(1) summarize effect atom.
 pub fn compact_atoms(
     mut g: tardigrade.Graph,
-    messages: tardigrade.State<MessagesIndex, AgentEvent>,
+    messages: tardigrade.State<MessagesIndex, Event>,
     pending_tools: atoms.Atom<Vec<ToolCall>>,
-    cfg: CompactConfig,
+    cfg: Compaction,
 ) -> CompactAtoms {
     let state = g.reduce(
         "compaction",

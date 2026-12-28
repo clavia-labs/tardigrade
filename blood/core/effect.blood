@@ -1,8 +1,8 @@
 namespace tardigrade
 
-/// EffectPosition is the 3D coordinate `(seq, atom, port)` uniquely locating one IO across time.
+/// EffectPos is the 3D coordinate `(seq, atom, port)` uniquely locating one IO across time.
 @derive(Eq, bind.Pack)
-pub struct EffectPosition {
+pub struct EffectPos {
     pub seq: u64,
     pub atom: str,
     pub port: str,
@@ -13,56 +13,65 @@ pub trait Command {
     fn name() -> str
 }
 
-/// EffectSpec is a desired IO proposed by an effect atom before stamping its EffectPosition.
+/// Cmd is a packed Command proposed by an effect atom before stamping its EffectPos.
 @derive(bind.Pack)
-pub struct EffectSpec {
+pub struct Cmd {
     pub port: str,
-    pub tag: str,
+    pub name: str,
     pub payload: buf<u8>,
 }
 
-/// EffectSpec.of packs a Command value into an EffectSpec on `port`.
-pub fn EffectSpec.of<C: Command + bind.Pack>(port: str, cmd: C) -> EffectSpec {
-    EffectSpec {
+/// Cmd.of packs a Command value into a Cmd on `port`.
+pub fn Cmd.of<C: Command + bind.Pack>(port: str, cmd: C) -> Cmd {
+    Cmd {
         port: port.clone(),
-        tag: Command.name<C>(),
+        name: Command.name<C>(),
         payload: atoms.pack(cmd),
     }
 }
 
-/// EffectOut is the pure output of an effect atom: its view value and proposed effects.
-pub struct EffectOut<View> {
+/// Output is the pure output of an effect atom: its view value and proposed commands.
+pub struct Output<View> {
     pub view: View,
-    pub effects: Vec<EffectSpec>,
+    pub commands: Vec<Cmd>,
 }
 
-/// EffectOut.view returns a view with no proposed effects.
-pub fn EffectOut.view<View>(move v: View) -> EffectOut<View> {
-    EffectOut { view: move v, effects: Vec.new<EffectSpec>() }
+/// Output.view returns a view with no proposed commands.
+pub fn Output.view<View>(move v: View) -> Output<View> {
+    Output { view: move v, commands: Vec.new<Cmd>() }
 }
 
-/// EffectOut.with_effect returns a view with one proposed effect.
-pub fn EffectOut.with_effect<View>(move v: View, move spec: EffectSpec) -> EffectOut<View> {
-    let list: Vec<EffectSpec> = Vec.new<EffectSpec>()
-    list.push(move spec)
-    EffectOut { view: move v, effects: move list }
+/// Output.command returns a view with one proposed Command on `port`.
+pub fn Output.command<View, C: Command + bind.Pack>(
+    move v: View,
+    port: str,
+    cmd: C,
+) -> Output<View> {
+    let list: Vec<Cmd> = Vec.new<Cmd>()
+    list.push(Cmd.of(port, cmd))
+    Output { view: move v, commands: move list }
+}
+
+/// Output.commands returns a view with a list of proposed Cmds.
+pub fn Output.commands<View>(move v: View, move cmds: Vec<Cmd>) -> Output<View> {
+    Output { view: move v, commands: move cmds }
 }
 
 /// Effect computes a view value and desired effects from upstream atom inputs.
 pub trait Effect<In, View> {
-    fn compute(input: In) -> EffectOut<View>
+    fn compute(input: In) -> Output<View>
 }
 
 /// PendingEffect is a stamped, unsettled IO waiting to be executed by the runtime.
 pub struct PendingEffect {
-    pub pos: EffectPosition,
-    pub tag: str,
+    pub pos: EffectPos,
+    pub name: str,
     pub payload: buf<u8>,
 }
 
 priv struct ActiveEffect {
-    pos: EffectPosition,
-    tag: str,
+    pos: EffectPos,
+    name: str,
     payload: buf<u8>,
     settled: bool,
 }
@@ -97,7 +106,7 @@ priv fn eval_effect_slot(
 }
 
 /// Graph.is_active reports whether `pos` is currently in an active slot and unsettled.
-pub fn Graph.is_active(g: Graph, pos: EffectPosition) -> bool {
+pub fn Graph.is_active(g: Graph, pos: EffectPos) -> bool {
     for i in 0..g.effects.len() {
         for j in 0..g.effects[i].active.len() {
             if g.effects[i].active[j].pos == pos {
@@ -108,7 +117,7 @@ pub fn Graph.is_active(g: Graph, pos: EffectPosition) -> bool {
     false
 }
 
-priv fn mark_settled(mut g: Graph, pos: EffectPosition) -> bool {
+priv fn mark_settled(mut g: Graph, pos: EffectPos) -> bool {
     for i in 0..g.effects.len() {
         for j in 0..g.effects[i].active.len() {
             if g.effects[i].active[j].pos == pos {
@@ -125,7 +134,7 @@ priv fn mark_settled(mut g: Graph, pos: EffectPosition) -> bool {
 
 priv fn reconcile_active(
     prev: [ActiveEffect],
-    move next: Vec<EffectSpec>,
+    move next: Vec<Cmd>,
     atom: str,
     log_seq: u64,
 ) -> Vec<ActiveEffect> {
@@ -135,7 +144,7 @@ priv fn reconcile_active(
         let kept_settled: bool = false
         for i in 0..prev.len() {
             if prev[i].pos.port == spec.port
-                && prev[i].tag == spec.tag
+                && prev[i].name == spec.name
                 && atoms.bytes_eq(prev[i].payload.view_of(), spec.payload.view_of())
             {
                 kept_seq = Option.Some(prev[i].pos.seq)
@@ -147,8 +156,8 @@ priv fn reconcile_active(
             .None => log_seq,
         }
         out.push(ActiveEffect {
-            pos: EffectPosition { seq, atom: atom.clone(), port: move spec.port },
-            tag: move spec.tag,
+            pos: EffectPos { seq, atom: atom.clone(), port: move spec.port },
+            name: move spec.name,
             payload: move spec.payload,
             settled: kept_settled,
         })
@@ -170,12 +179,12 @@ priv fn eval_effect<I: atoms.Inputs<In>, In, View: bind.Pack, E: Effect<In, View
     }
     let .Some(input) = maybe_in else { return false }
 
-    let out: EffectOut<View> = Effect.compute<E>(input)
-    let EffectOut { view, effects } = move out
+    let out: Output<View> = Effect.compute<E>(input)
+    let Output { view, commands } = move out
 
     let next_active: Vec<ActiveEffect> = reconcile_active(
         slot.active.view_of(),
-        move effects,
+        move commands,
         slot.atom,
         log_seq,
     )
@@ -227,7 +236,7 @@ pub fn Graph.log_seq(g: Graph) -> u64 {
 /// Graph.settle atomically marks `pos` settled and delivers a domain event to `state`.
 pub fn Graph.settle<S, E: Event + bind.Pack>(
     mut g: Graph,
-    pos: EffectPosition,
+    pos: EffectPos,
     state: State<S, E>,
     event: E,
 ) -> EventRecord {
@@ -244,7 +253,7 @@ pub fn Graph.settle<S, E: Event + bind.Pack>(
 }
 
 /// Graph.settle_only marks a fire-and-forget effect `pos` settled without emitting a domain event.
-pub fn Graph.settle_only(mut g: Graph, pos: EffectPosition) -> EventRecord {
+pub fn Graph.settle_only(mut g: Graph, pos: EffectPos) -> EventRecord {
     let empty: buf<u8> = std.buf.new<u8>()
     let _ = g.apply("", empty.view_of(), Option.Some(pos.clone()))
     EventRecord {
@@ -264,7 +273,7 @@ pub fn Graph.pending_effects(g: Graph) -> Vec<PendingEffect> {
             if !g.effects[i].active[j].settled {
                 out.push(PendingEffect {
                     pos: g.effects[i].active[j].pos.clone(),
-                    tag: g.effects[i].active[j].tag.clone(),
+                    name: g.effects[i].active[j].name.clone(),
                     payload: g.effects[i].active[j].payload.clone(),
                 })
             }

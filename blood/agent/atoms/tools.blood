@@ -13,8 +13,8 @@ impl tardigrade.Command for ToolRequest {
 /// PendingToolsReducer tracks unsettled tool calls directly from the "messages" event stream in O(1).
 pub struct PendingToolsReducer {}
 
-impl tardigrade.Reducer<Vec<ToolCall>, AgentEvent> for PendingToolsReducer {
-    fn reduce(pending: Vec<ToolCall>, ev: AgentEvent) -> Vec<ToolCall> {
+impl tardigrade.Reducer<Vec<ToolCall>, Event> for PendingToolsReducer {
+    fn reduce(pending: Vec<ToolCall>, ev: Event) -> Vec<ToolCall> {
         match ev {
             .MessageReceived { .. } | .UserPartsReceived { .. } => Vec.new<ToolCall>(),
             .ModelReturned { tool_calls, .. } => tool_calls.clone(),
@@ -36,14 +36,14 @@ impl tardigrade.Reducer<Vec<ToolCall>, AgentEvent> for PendingToolsReducer {
 pub struct ToolsEffect {}
 
 impl tardigrade.Effect<Vec<ToolCall>, u64> for ToolsEffect {
-    fn compute(calls: Vec<ToolCall>) -> tardigrade.EffectOut<u64> {
+    fn compute(calls: Vec<ToolCall>) -> tardigrade.Output<u64> {
         let count: u64 = calls.len()
-        let specs: Vec<tardigrade.EffectSpec> = Vec.new<tardigrade.EffectSpec>()
+        let specs: Vec<tardigrade.Cmd> = Vec.new<tardigrade.Cmd>()
         for i in 0..count {
             let port: str = calls[i].id.clone()
-            specs.push(tardigrade.EffectSpec.of(port, ToolRequest { call: calls[i].clone() }))
+            specs.push(tardigrade.Cmd.of(port, ToolRequest { call: calls[i].clone() }))
         }
-        tardigrade.EffectOut { view: count, effects: move specs }
+        tardigrade.Output.commands(count, move specs)
     }
 }
 

@@ -18,7 +18,7 @@ pub struct InferEffect {}
 impl tardigrade.Effect<(str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, bool)))), u64> for InferEffect {
     fn compute(
         input: (str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, bool)))),
-    ) -> tardigrade.EffectOut<u64> {
+    ) -> tardigrade.Output<u64> {
         let system: str = input.0.clone()
         let idx: MessagesIndex = input.1.0.clone()
         let comp: CompactionState = input.1.1.0.clone()
@@ -27,7 +27,7 @@ impl tardigrade.Effect<(str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, b
 
         let n: u64 = idx.count
         if n == 0 || pending_tools.len() > 0 || needs_compact {
-            return tardigrade.EffectOut.view(move n)
+            return tardigrade.Output.view(move n)
         }
 
         let should_infer: bool = match idx.last_role {
@@ -43,10 +43,9 @@ impl tardigrade.Effect<(str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, b
                 compaction: move comp,
                 msg_count: n,
             }
-            let spec = tardigrade.EffectSpec.of("llm", req)
-            tardigrade.EffectOut.with_effect(move n, move spec)
+            tardigrade.Output.command(move n, "llm", req)
         } else {
-            tardigrade.EffectOut.view(move n)
+            tardigrade.Output.view(move n)
         }
     }
 }
@@ -55,7 +54,7 @@ impl tardigrade.Effect<(str, (MessagesIndex, (CompactionState, (Vec<ToolCall>, b
 pub fn infer_atom(
     mut g: tardigrade.Graph,
     system: atoms.Atom<str>,
-    messages: tardigrade.State<MessagesIndex, AgentEvent>,
+    messages: tardigrade.State<MessagesIndex, Event>,
     compaction: tardigrade.State<CompactionState, CompactionEvent>,
     pending_tools: atoms.Atom<Vec<ToolCall>>,
     needs_compact: atoms.Atom<bool>,

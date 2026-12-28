@@ -32,7 +32,7 @@ pub fn Graph.next_alarm_ms(g: Graph) -> Option<u64> {
     for i in 0..g.effects.len() {
         for j in 0..g.effects[i].active.len() {
             let eff = g.effects[i].active[j]
-            if !eff.settled && eff.tag == "alarm" {
+            if !eff.settled && eff.name == "alarm" {
                 if decode_alarm_ms(eff.payload.view_of()) is .Some(ms) {
                     earliest = match earliest {
                         .Some(cur) => if ms < cur { Option.Some(ms) } else { Option.Some(cur) },
@@ -51,12 +51,12 @@ pub fn Graph.due_alarms(g: Graph, now_ms: u64) -> Vec<PendingEffect> {
     for i in 0..g.effects.len() {
         for j in 0..g.effects[i].active.len() {
             let eff = g.effects[i].active[j]
-            if !eff.settled && eff.tag == "alarm" {
+            if !eff.settled && eff.name == "alarm" {
                 if decode_alarm_ms(eff.payload.view_of()) is .Some(ms) {
                     if ms <= now_ms {
                         out.push(PendingEffect {
                             pos: eff.pos.clone(),
-                            tag: eff.tag.clone(),
+                            name: eff.name.clone(),
                             payload: eff.payload.clone(),
                         })
                     }

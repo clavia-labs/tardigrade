@@ -56,12 +56,11 @@ pub layer NotifyLive: Notify needs { std.sys.Stdio } {
 pub struct EvenNotify {}
 
 impl tardigrade.Effect<i64, i64> for EvenNotify {
-    fn compute(count: i64) -> tardigrade.EffectOut<i64> {
+    fn compute(count: i64) -> tardigrade.Output<i64> {
         if count > 0 && count % 2 == 0 {
-            let spec = tardigrade.EffectSpec.of("notify", NotifyPayload { count })
-            tardigrade.EffectOut.with_effect(move count, move spec)
+            tardigrade.Output.command(move count, "notify", NotifyPayload { count })
         } else {
-            tardigrade.EffectOut.view(move count)
+            tardigrade.Output.view(move count)
         }
     }
 }
@@ -110,7 +109,7 @@ priv fn drain_effects(
     let pending = actor.pending_effects()
     for i in 0..pending.len() {
         let p = pending[i]
-        if p.tag == "notify" {
+        if p.name == "notify" {
             let r_opt: Option<NotifyPayload> = try {
                 let reader = bind.reader(p.payload.view_of())?
                 Option.Some(bind.Pack.unpack(p.payload.view_of(), mut reader)?)

@@ -5,9 +5,9 @@ pub const DEFAULT_MAX_DRAIN_ROUNDS: u64 = 16
 
 /// EffectOutcome describes how one executed PendingEffect settles back into the Actor.
 pub enum EffectOutcome {
-    SettleOnly { pos: EffectPosition },
+    SettleOnly { pos: EffectPos },
     SettleEvent {
-        pos: EffectPosition,
+        pos: EffectPos,
         port: str,
         name: str,
         payload: buf<u8>,
@@ -16,13 +16,13 @@ pub enum EffectOutcome {
 }
 
 /// EffectOutcome.only settles a fire-and-forget effect with no domain event.
-pub fn EffectOutcome.only(pos: EffectPosition) -> EffectOutcome {
+pub fn EffectOutcome.only(pos: EffectPos) -> EffectOutcome {
     EffectOutcome.SettleOnly { pos: pos.clone() }
 }
 
 /// EffectOutcome.event prepares an atomic settle carrying a typed domain event on `port`.
 pub fn EffectOutcome.event<E: Event + bind.Pack>(
-    pos: EffectPosition,
+    pos: EffectPos,
     port: str,
     ev: E,
 ) -> EffectOutcome {

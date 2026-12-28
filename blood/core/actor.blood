@@ -50,7 +50,7 @@ pub fn Actor.send<A, S, E: Event + bind.Pack>(
 }
 
 /// Actor.is_active reports whether `pos` is currently proposed and unsettled.
-pub fn Actor.is_active<A>(a: Actor<A>, pos: EffectPosition) -> bool {
+pub fn Actor.is_active<A>(a: Actor<A>, pos: EffectPos) -> bool {
     a.graph.is_active(pos)
 }
 
@@ -58,7 +58,7 @@ pub fn Actor.is_active<A>(a: Actor<A>, pos: EffectPosition) -> bool {
 /// Returns `false` without writing to EventLog if `pos` is no longer active.
 pub fn Actor.settle<A, S, E: Event + bind.Pack>(
     mut a: Actor<A>,
-    pos: EffectPosition,
+    pos: EffectPos,
     state: State<S, E>,
     event: E,
 ) -> bool needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
@@ -74,7 +74,7 @@ pub fn Actor.settle<A, S, E: Event + bind.Pack>(
 /// Returns `false` without writing to EventLog if `pos` is no longer active.
 pub fn Actor.settle_raw<A>(
     mut a: Actor<A>,
-    pos: EffectPosition,
+    pos: EffectPos,
     move port: str,
     move name: str,
     move payload: buf<u8>,
@@ -97,7 +97,7 @@ pub fn Actor.settle_raw<A>(
 /// Returns `false` without writing to EventLog if `pos` is no longer active.
 pub fn Actor.settle_only<A>(
     mut a: Actor<A>,
-    pos: EffectPosition,
+    pos: EffectPos,
 ) -> bool needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
     if !a.graph.is_active(pos) {
         return false
