@@ -4,7 +4,6 @@ export {
 	buildWorkflowModuleSource,
 	normalizeCode,
 	runWorkflowInDynamicWorker,
-	runWorkflowScript,
 	type CallOutcome,
 	type CallResult,
 	type RunScriptRequest,
