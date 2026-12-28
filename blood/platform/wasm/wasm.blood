@@ -5,12 +5,18 @@ namespace tardigrade.wasm
 // - Wasm owns the O(1) reactive Graph (MessagesIndex, PendingTools, Compact, Infer, Tools).
 // - JS host owns the warm full Message[] history, DO SQLite, and Model/Tool IO.
 
-priv fn build_wasm_agent(mut g: tardigrade.Graph) -> tardigrade.agent.Atoms {
+priv fn build_wasm_agent(
+    mut g: tardigrade.Graph,
+    max_messages: u64,
+    keep_recent: u64,
+) -> tardigrade.agent.Atoms {
+    let eff_max: u64 = if max_messages > 0 { max_messages } else { tardigrade.agent.DEFAULT_MAX_MESSAGES }
+    let eff_keep: u64 = if keep_recent > 0 { keep_recent } else { tardigrade.agent.DEFAULT_KEEP_RECENT }
     tardigrade.agent.build_agent(mut g, tardigrade.agent.Program {
-        system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
+        system: DEFAULT_SYSTEM_PROMPT,
         compaction: tardigrade.agent.Compaction {
-            max_messages: 1_000_000,
-            keep_recent: 4,
+            max_messages: eff_max,
+            keep_recent: eff_keep,
         },
     })
 }
@@ -53,15 +59,21 @@ pub struct StepInput {
     pub tool_arg: str = "",
     pub has_tool: bool = false,
     @std.Json(default: true) pub tool_calls: Vec<tardigrade.agent.ToolCall>,
+    pub compact_max_messages: u64 = 0,
+    pub compact_keep_recent: u64 = 0,
     pub settle_seq: u64 = 0,
     pub settle_atom: str = "",
     pub settle_port: str = "",
     pub has_settle: bool = false,
 }
 
-priv fn restore_graph(cp_in: [u8]) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
+priv fn restore_graph(
+    cp_in: [u8],
+    max_messages: u64 = 0,
+    keep_recent: u64 = 0,
+) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
     let g: tardigrade.Graph = tardigrade.Graph.new()
-    let handles: tardigrade.agent.Atoms = build_wasm_agent(mut g)
+    let handles: tardigrade.agent.Atoms = build_wasm_agent(mut g, max_messages, keep_recent)
     if cp_in.len() > 0 {
         let cp_opt: Option<tardigrade.Checkpoint> = try {
             let r: bind.Reader = bind.reader(cp_in)?
@@ -87,8 +99,6 @@ pub fn tdg_step(
     mut out: [u8],
     mut needed: u64,
 ) -> i32 {
-    let (g, handles) = restore_graph(cp_in)
-
     let json_str: str = std.text.from_utf8(step_json.to_vec()) ?? "{}"
     let step_opt: Option<StepInput> = try {
         Option.Some(std.json.decode<StepInput>(json_str)?)
@@ -96,6 +106,8 @@ pub fn tdg_step(
         _ => Option.None,
     }
     let .Some(step) = step_opt else { return -2 }
+
+    let (g, handles) = restore_graph(cp_in, step.compact_max_messages, step.compact_keep_recent)
 
     let ev: tardigrade.agent.Event = if step.kind == "user" {
         tardigrade.agent.Event.MessageReceived { text: step.text.clone() }
@@ -182,6 +194,7 @@ pub fn root(flag: u32) -> u32 {
         let out: [u8; 1] = [0u8]
         let needed: u64 = 0
         let _ = tdg_step(empty, empty, mut out, mut needed)
+        let _ = tdg_drive(empty, empty, mut out, mut needed)
     }
     0x5444_4731
 }

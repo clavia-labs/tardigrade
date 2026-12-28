@@ -1,0 +1,253 @@
+namespace tardigrade.wasm
+
+// Pure caps:[] OpenAI Chat Completions JSON codec and error classifier for Wasm.
+
+@derive(std.Json)
+priv struct OaiRespFn {
+    @std.Json(default: true) name: Option<str>,
+    @std.Json(default: true) arguments: Option<str>,
+}
+
+@derive(std.Json)
+priv struct OaiRespToolCall {
+    @std.Json(default: true) id: Option<str>,
+    @std.Json(default: true) function: Option<OaiRespFn>,
+}
+
+@derive(std.Json)
+priv struct OaiRespMessage {
+    @std.Json(default: true) content: Option<str>,
+    @std.Json(default: true) tool_calls: Option<Vec<OaiRespToolCall>>,
+}
+
+@derive(std.Json)
+priv struct OaiRespChoice {
+    @std.Json(default: true) message: Option<OaiRespMessage>,
+}
+
+@derive(std.Json)
+priv struct OaiResp {
+    @std.Json(default: true) id: Option<str>,
+    @std.Json(default: true) choices: Vec<OaiRespChoice>,
+}
+
+pub struct ParsedModelError {
+    pub kind: str,
+    pub retryable: bool,
+    pub http_status: u16,
+    pub message: str,
+}
+
+pub fn classify_http_error(status: u16, body: str) -> ParsedModelError {
+    let snippet: str = if body.len() > 500 { body[0..500].clone() } else { body.clone() }
+    if status == 0 {
+        return ParsedModelError {
+            kind: "transport",
+            retryable: true,
+            http_status: 502,
+            message: "OpenAI request failed: $snippet",
+        }
+    }
+    if status == 408 || status == 504 {
+        return ParsedModelError {
+            kind: "timeout",
+            retryable: true,
+            http_status: 504,
+            message: "OpenAI request timed out: $snippet",
+        }
+    }
+    if status == 401 || status == 403 {
+        return ParsedModelError {
+            kind: "auth",
+            retryable: false,
+            http_status: 502,
+            message: "OpenAI API $status: $snippet",
+        }
+    }
+    if status == 429 {
+        return ParsedModelError {
+            kind: "rate_limit",
+            retryable: true,
+            http_status: 502,
+            message: "OpenAI API $status: $snippet",
+        }
+    }
+    if status >= 500 {
+        return ParsedModelError {
+            kind: "server",
+            retryable: true,
+            http_status: 502,
+            message: "OpenAI API $status: $snippet",
+        }
+    }
+    ParsedModelError {
+        kind: "invalid_request",
+        retryable: false,
+        http_status: 400,
+        message: "OpenAI API $status: $snippet",
+    }
+}
+
+pub fn encode_openai_message(msg: tardigrade.agent.Message) -> str {
+    match msg {
+        .System { text } => {
+            let enc_t = std.json.encode(text)
+            "{\"role\":\"system\",\"content\":$enc_t}"
+        },
+        .User { text } => {
+            let enc_t = std.json.encode(text)
+            "{\"role\":\"user\",\"content\":$enc_t}"
+        },
+        .UserParts { parts } => {
+            let first: str = ""
+            for i in 0..parts.len() {
+                if parts[i] is .Text { text } {
+                    first = text.clone()
+                    break
+                }
+            }
+            let enc_t = std.json.encode(first)
+            "{\"role\":\"user\",\"content\":$enc_t}"
+        },
+        .Assistant { text, tool_calls, .. } => {
+            let out: str = "{\"role\":\"assistant\",\"content\":"
+            if text == "" && tool_calls.len() > 0 {
+                out.push("null")
+            } else {
+                out.push(std.json.encode(text))
+            }
+            if tool_calls.len() > 0 {
+                out.push(",\"tool_calls\":[")
+                for i in 0..tool_calls.len() {
+                    if i > 0 { out.push(",") }
+                    let tc = tool_calls[i]
+                    let id_j = std.json.encode(tc.id)
+                    let name_j = std.json.encode(tc.name)
+                    let arg_s = if tc.arg == "" { "{}" } else { tc.arg.clone() }
+                    let arg_j = std.json.encode(arg_s)
+                    out.push("{\"id\":$id_j,\"type\":\"function\",\"function\":{\"name\":$name_j,\"arguments\":$arg_j}}")
+                }
+                out.push("]")
+            }
+            out.push("}")
+            out
+        },
+        .Tool { call_id, output } => {
+            let id_j = std.json.encode(call_id)
+            let out_j = std.json.encode(output)
+            "{\"role\":\"tool\",\"tool_call_id\":$id_j,\"content\":$out_j}"
+        },
+    }
+}
+
+pub fn build_openai_chat_body(
+    model: str,
+    system_prompt: str,
+    summary: str,
+    messages: [tardigrade.agent.Message],
+    tools_json: str,
+) -> str {
+    let out: str = "{\"model\":"
+    out.push(std.json.encode(model))
+    out.push(",\"messages\":[")
+    out.push(encode_openai_message(tardigrade.agent.Message.System { text: system_prompt.clone() }))
+    if summary != "" {
+        out.push(",")
+        out.push(encode_openai_message(tardigrade.agent.Message.System { text: "Conversation summary: $summary" }))
+    }
+    for i in 0..messages.len() {
+        out.push(",")
+        out.push(encode_openai_message(messages[i].clone()))
+    }
+    out.push("]")
+    if tools_json != "" {
+        out.push(",\"tools\":")
+        out.push(tools_json)
+    }
+    out.push("}")
+    out
+}
+
+pub fn build_openai_summarize_body(
+    model: str,
+    prior_summary: str,
+    messages: [tardigrade.agent.Message],
+) -> str {
+    let transcript: str = ""
+    for i in 0..messages.len() {
+        if i > 0 { transcript.push("\n") }
+        match messages[i] {
+            .User { text } => {
+                transcript.push("User: ")
+                transcript.push(text)
+            },
+            .Assistant { text, .. } => {
+                transcript.push("Assistant: ")
+                transcript.push(text)
+            },
+            .Tool { call_id, output } => {
+                transcript.push("Tool(")
+                transcript.push(call_id)
+                transcript.push("): ")
+                transcript.push(output)
+            },
+            _ => {},
+        }
+    }
+    let prompt: str = if prior_summary != "" {
+        "Prior summary:\n$prior_summary\n\nNew messages to merge:\n$transcript"
+    } else {
+        "Messages to summarize:\n$transcript"
+    }
+    let sys: str = "Summarize the conversation concisely, preserving key facts, IDs, and decisions."
+    let msgs: Vec<tardigrade.agent.Message> = [
+        tardigrade.agent.Message.User { text: move prompt },
+    ]
+    build_openai_chat_body(model, sys, "", msgs.view_of(), "")
+}
+
+pub fn parse_openai_response(body: str) -> Option<tardigrade.agent.ModelReply> {
+    let resp_opt: Option<OaiResp> = try {
+        Option.Some(std.json.decode<OaiResp>(body)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(resp) = resp_opt else { return Option.None }
+    if resp.choices.len() == 0 {
+        return Option.Some(tardigrade.agent.ModelReply {
+            text: "",
+            tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
+        })
+    }
+    let resp_id: str = resp.id ?? "resp"
+    let msg_opt = resp.choices[0].message
+    let .Some(msg) = msg_opt else {
+        return Option.Some(tardigrade.agent.ModelReply {
+            text: "",
+            tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
+        })
+    }
+    let text: str = match msg.content {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    let calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
+    if msg.tool_calls is .Some(raw_calls) {
+        for i in 0..raw_calls.len() {
+            let rc = raw_calls[i]
+            let id: str = match rc.id {
+                .Some(s) => s.clone(),
+                .None => "${resp_id}_tool_$i",
+            }
+            let (name, arg): (str, str) = match rc.function {
+                .Some(f) => (
+                    match f.name { .Some(s) => s.clone(), .None => "unknown_tool" },
+                    match f.arguments { .Some(s) => s.clone(), .None => "{}" },
+                ),
+                .None => ("unknown_tool", "{}"),
+            }
+            calls.push(tardigrade.agent.ToolCall { id, name, arg })
+        }
+    }
+    Option.Some(tardigrade.agent.ModelReply { text, tool_calls: move calls })
+}
