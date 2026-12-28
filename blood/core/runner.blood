@@ -10,7 +10,7 @@ pub enum EffectOutcome {
         pos: EffectPos,
         port: str,
         name: str,
-        payload: buf<u8>,
+        payload: str,
     },
     Ignore,
 }
@@ -20,8 +20,8 @@ pub fn EffectOutcome.only(pos: EffectPos) -> EffectOutcome {
     EffectOutcome.SettleOnly { pos: pos.clone() }
 }
 
-/// EffectOutcome.event prepares an atomic settle carrying a typed domain event on `port`.
-pub fn EffectOutcome.event<E: Event + bind.Pack>(
+/// EffectOutcome.event prepares an atomic settle carrying a JSON-encoded domain event on `port`.
+pub fn EffectOutcome.event<E: Event + std.Json>(
     pos: EffectPos,
     port: str,
     ev: E,
@@ -30,7 +30,7 @@ pub fn EffectOutcome.event<E: Event + bind.Pack>(
         pos: pos.clone(),
         port: port.clone(),
         name: Event.name<E>(ev),
-        payload: atoms.pack(ev),
+        payload: std.json.encode(ev),
     }
 }
 

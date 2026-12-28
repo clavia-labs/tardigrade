@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Fs, .Stdio]
     deps: [
         Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
+        Dep { name: "tardigrade.libraries", source: .Path { path: "../../libraries" }, caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

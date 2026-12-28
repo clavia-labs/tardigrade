@@ -5,7 +5,7 @@ pub linear struct SqliteLog {
     db: bsqlite.Database,
 }
 
-priv const SCHEMA_SQL: str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, port TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL, settle_seq INTEGER, settle_atom TEXT, settle_port TEXT); CREATE UNIQUE INDEX IF NOT EXISTS uniq_settle ON events (settle_seq, settle_atom, settle_port) WHERE settle_seq IS NOT NULL; CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, payload BLOB NOT NULL);"
+priv const SCHEMA_SQL: str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, port TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, settle_seq INTEGER, settle_atom TEXT, settle_port TEXT); CREATE UNIQUE INDEX IF NOT EXISTS uniq_settle ON events (settle_seq, settle_atom, settle_port) WHERE settle_seq IS NOT NULL; CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(name, payload, content='events', content_rowid='seq'); CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN INSERT INTO events_fts(rowid, name, payload) VALUES (new.seq, new.name, new.payload); END; CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, payload BLOB NOT NULL);"
 
 priv const INSERT_SQL: str = "INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)"
 
@@ -40,7 +40,7 @@ pub fn SqliteLog.append(
 ) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
     let port_val: bsqlite.OwnedVal = bsqlite.OwnedVal.Text(std.bytes.of_str(rec.port))
     let name_val: bsqlite.OwnedVal = bsqlite.OwnedVal.Text(std.bytes.of_str(rec.name))
-    let payload_val: bsqlite.OwnedVal = bsqlite.OwnedVal.Blob(rec.payload.view_of().to_vec())
+    let payload_val: bsqlite.OwnedVal = bsqlite.OwnedVal.Text(std.bytes.of_str(rec.payload))
     let (s_seq, s_atom, s_port): (bsqlite.OwnedVal, bsqlite.OwnedVal, bsqlite.OwnedVal) = match rec.settles {
         .Some(pos) => (
             bsqlite.OwnedVal.Int(pos.seq.to_i64()),
@@ -75,13 +75,9 @@ priv fn decode_event_rows(rows: bsqlite.RowSet) -> Vec<tardigrade.EventRecord> {
             .Some(v) => v.as_str() ?? "",
             .None => "",
         }
-        let payload: buf<u8> = std.buf.new<u8>()
-        if rows.cell(i, 2) is .Some(v) {
-            if v.as_blob() is .Some(b) {
-                for j in 0..b.len() {
-                    payload.push(b[j])
-                }
-            }
+        let payload: str = match rows.cell(i, 2) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
         }
         let settles: Option<tardigrade.EffectPos> = match rows.cell(i, 3) {
             .Some(v) => match v.as_i64() {

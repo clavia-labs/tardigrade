@@ -20,6 +20,35 @@ interface Env {
 const DEFAULT_MODEL_TIMEOUT_MS = 120_000;
 const WORKFLOW_LIBRARIES = ["time", "math", "notes"];
 
+type ModelErrorKind =
+	| "auth"
+	| "rate_limit"
+	| "invalid_request"
+	| "server"
+	| "timeout"
+	| "transport";
+
+class ModelCallError extends Error {
+	readonly kind: ModelErrorKind;
+	readonly upstreamStatus?: number;
+	readonly retryable: boolean;
+
+	constructor(kind: ModelErrorKind, message: string, upstreamStatus?: number) {
+		super(message);
+		this.name = "ModelCallError";
+		this.kind = kind;
+		this.upstreamStatus = upstreamStatus;
+		this.retryable = kind === "rate_limit" || kind === "server" || kind === "timeout" || kind === "transport";
+	}
+}
+
+function classifyHttpStatus(status: number): ModelErrorKind {
+	if (status === 401 || status === 403) return "auth";
+	if (status === 429) return "rate_limit";
+	if (status >= 500) return "server";
+	return "invalid_request";
+}
+
 const SYSTEM_PROMPT =
 	"You are a concise durable agent running on Tardigrade (Blood Wasm + Cloudflare Durable Objects). Use tools when helpful. When asked to write or run a durable workflow, call workflow_run with a JavaScript async body using the libraries time.get(), math.add({ a, b }), notes.set({ key, value }), notes.get({ key }), Promise.all([...]), await sleep(ms), await receive(name, { timeoutMs }), await now(), and return a JSON-serializable result.";
 
@@ -81,6 +110,54 @@ const TOOL_DEFS = [
 					input: { type: "object", description: "Optional JSON input object." },
 				},
 				required: ["script"],
+			},
+		},
+	},
+	{
+		type: "function",
+		function: {
+			name: "threads_describe",
+			description: "Inspect columns, distinct event types, counts, and seq ranges in this thread's EventLog.",
+			parameters: {
+				type: "object",
+				properties: {
+					event_type: { type: "string" },
+					limit: { type: "integer" },
+				},
+			},
+		},
+	},
+	{
+		type: "function",
+		function: {
+			name: "threads_search",
+			description: "Run an SQLite FTS5 full-text search over this thread's durable EventLog.",
+			parameters: {
+				type: "object",
+				properties: {
+					query: { type: "string" },
+					event_type: { type: "string" },
+					from_seq: { type: "integer" },
+					through_seq: { type: "integer" },
+					limit: { type: "integer" },
+				},
+				required: ["query"],
+			},
+		},
+	},
+	{
+		type: "function",
+		function: {
+			name: "threads_query",
+			description: "Execute a read-only SQL SELECT query over this thread's events table (columns: seq, port, name, payload, settle_seq, settle_atom, settle_port).",
+			parameters: {
+				type: "object",
+				properties: {
+					sql: { type: "string" },
+					max_rows: { type: "integer" },
+					max_bytes: { type: "integer" },
+				},
+				required: ["sql"],
 			},
 		},
 	},
@@ -377,6 +454,42 @@ export class AgentDO extends TardigradeDO<Env> {
 				eventCount: wf.events.length,
 			});
 		}
+		if (tc.name === "threads_describe") {
+			return JSON.stringify(
+				this.describeThread(
+					typeof parsed.event_type === "string" ? parsed.event_type : undefined,
+					typeof parsed.limit === "number" ? parsed.limit : undefined,
+				),
+			);
+		}
+		if (tc.name === "threads_search") {
+			try {
+				return JSON.stringify(
+					this.searchThread({
+						query: String(parsed.query ?? ""),
+						event_type: typeof parsed.event_type === "string" ? parsed.event_type : undefined,
+						from_seq: typeof parsed.from_seq === "number" ? parsed.from_seq : undefined,
+						through_seq: typeof parsed.through_seq === "number" ? parsed.through_seq : undefined,
+						limit: typeof parsed.limit === "number" ? parsed.limit : undefined,
+					}),
+				);
+			} catch (err) {
+				return JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
+			}
+		}
+		if (tc.name === "threads_query") {
+			try {
+				return JSON.stringify(
+					this.queryThread({
+						sql: String(parsed.sql ?? ""),
+						max_rows: typeof parsed.max_rows === "number" ? parsed.max_rows : undefined,
+						max_bytes: typeof parsed.max_bytes === "number" ? parsed.max_bytes : undefined,
+					}),
+				);
+			} catch (err) {
+				return JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
+			}
+		}
 		return `unknown tool: ${tc.name}`;
 	}
 
@@ -385,17 +498,29 @@ export class AgentDO extends TardigradeDO<Env> {
 		baseUrlOverride?: string,
 	): Promise<{ text: string; tool_calls: ToolCall[] }> {
 		const apiKey = this.env.OPENAI_API_KEY;
-		if (!apiKey) throw new Error("OPENAI_API_KEY secret is not configured on this Worker");
+		if (!apiKey) {
+			throw new ModelCallError("auth", "OPENAI_API_KEY secret is not configured on this Worker");
+		}
 		const baseUrl = (baseUrlOverride || this.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
 		const model = modelOverride || this.env.OPENAI_MODEL || "gpt-4o-mini";
 
-		const resp = await fetch(`${baseUrl}/chat/completions`, {
-			method: "POST",
-			signal: AbortSignal.timeout(DEFAULT_MODEL_TIMEOUT_MS),
-			headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-			body: JSON.stringify({ model, messages: toOpenAiMessages(this.messages), tools: TOOL_DEFS }),
-		});
-		if (!resp.ok) throw new Error(`OpenAI API ${resp.status}: ${(await resp.text()).slice(0, 500)}`);
+		let resp: Response;
+		try {
+			resp = await fetch(`${baseUrl}/chat/completions`, {
+				method: "POST",
+				signal: AbortSignal.timeout(DEFAULT_MODEL_TIMEOUT_MS),
+				headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+				body: JSON.stringify({ model, messages: toOpenAiMessages(this.messages), tools: TOOL_DEFS }),
+			});
+		} catch (err) {
+			const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+			const msg = err instanceof Error ? err.message : String(err);
+			throw new ModelCallError(isTimeout ? "timeout" : "transport", `OpenAI request failed: ${msg}`);
+		}
+		if (!resp.ok) {
+			const body = (await resp.text()).slice(0, 500);
+			throw new ModelCallError(classifyHttpStatus(resp.status), `OpenAI API ${resp.status}: ${body}`, resp.status);
+		}
 
 		const data = (await resp.json()) as {
 			id?: string;
@@ -441,6 +566,11 @@ export class AgentDO extends TardigradeDO<Env> {
 				this.cp = step.cp;
 				this.persist(step.rec, asstMsg);
 				await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
+			} catch (err) {
+				if (err instanceof ModelCallError && !err.retryable) {
+					await this.ctx.storage.deleteAlarm();
+				}
+				console.error("AgentDO alarm failed:", err);
 			} finally {
 				this.inFlight = false;
 			}
@@ -450,138 +580,171 @@ export class AgentDO extends TardigradeDO<Env> {
 	}
 
 	override async fetch(request: Request): Promise<Response> {
-		this.ensureHydrated();
-		const url = new URL(request.url);
+		try {
+			this.ensureHydrated();
+			const url = new URL(request.url);
 
-		if (request.method === "GET" && url.pathname.endsWith("/history")) {
-			return Response.json({
-				events: this.eventCount(),
-				checkpointBytes: this.cp.byteLength,
-				wasmMemoryBytes: this.ex.memory.buffer.byteLength,
-				messages: this.messages,
-			});
-		}
+			if (request.method === "GET" && url.pathname.endsWith("/history")) {
+				return Response.json({
+					events: this.eventCount(),
+					checkpointBytes: this.cp.byteLength,
+					wasmMemoryBytes: this.ex.memory.buffer.byteLength,
+					messages: this.messages,
+				});
+			}
 
-		if (request.method === "GET" && url.pathname.endsWith("/workflow")) {
-			return Response.json(this.reduceWorkflow());
-		}
+			if (request.method === "GET" && url.pathname.endsWith("/workflow")) {
+				return Response.json(this.reduceWorkflow());
+			}
 
-		if (request.method === "POST" && url.pathname.endsWith("/workflow/signal")) {
-			const body = (await request.json()) as { name?: string; payload?: unknown };
-			const name = body.name ?? "";
-			if (!name) return Response.json({ error: "missing signal name" }, { status: 400 });
-			this.appendWorkflowEvent("SignalReceived", { name, payload: body.payload ?? null });
-			const wf = await this.driveWorkflow();
-			return Response.json(wf);
-		}
+			if (request.method === "POST" && url.pathname.endsWith("/workflow/signal")) {
+				const body = (await request.json()) as { name?: string; payload?: unknown };
+				const name = body.name ?? "";
+				if (!name) return Response.json({ error: "missing signal name" }, { status: 400 });
+				this.appendWorkflowEvent("SignalReceived", { name, payload: body.payload ?? null });
+				const wf = await this.driveWorkflow();
+				return Response.json(wf);
+			}
 
-		if (request.method === "DELETE") {
-			this.ctx.storage.sql.exec("DELETE FROM notes; DELETE FROM workflow_events;");
-			await this.clearState();
-			return Response.json({ ok: true, cleared: true });
-		}
+			if (request.method === "DELETE") {
+				this.ctx.storage.sql.exec("DELETE FROM notes; DELETE FROM workflow_events;");
+				await this.clearState();
+				return Response.json({ ok: true, cleared: true });
+			}
 
-		if (request.method === "POST" && url.pathname.endsWith("/message")) {
-			const t0 = performance.now();
-			const body = (await request.json()) as { text?: string; model?: string; base_url?: string };
-			const text = body.text ?? "";
-			if (!text) return Response.json({ error: "missing text" }, { status: 400 });
+			if (request.method === "POST" && url.pathname.endsWith("/message")) {
+				const t0 = performance.now();
+				let body: { text?: string; model?: string; base_url?: string };
+				try {
+					body = (await request.json()) as { text?: string; model?: string; base_url?: string };
+				} catch {
+					return Response.json({ error: "invalid JSON body", kind: "invalid_request" }, { status: 400 });
+				}
+				const text = body.text ?? "";
+				if (!text) return Response.json({ error: "missing text", kind: "invalid_request" }, { status: 400 });
 
-			const userMsg: StoredMessage = { role: "user", text };
-			this.messages.push(userMsg);
-			let step = this.wasmStep({ kind: "user", text });
-			this.cp = step.cp;
-			this.persist(step.rec, userMsg);
-			await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
+				const userMsg: StoredMessage = { role: "user", text };
+				this.messages.push(userMsg);
+				let step = this.wasmStep({ kind: "user", text });
+				this.cp = step.cp;
+				this.persist(step.rec, userMsg);
+				await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
 
-			let rounds = 0;
-			const executedTools: Array<{ name: string; arg: string; output: string }> = [];
-			let lastToolCalls: ToolCall[] = [];
+				let rounds = 0;
+				const executedTools: Array<{ name: string; arg: string; output: string }> = [];
+				let lastToolCalls: ToolCall[] = [];
 
-			this.inFlight = true;
-			try {
-				for (let r = 0; r < 16 && step.pending.length > 0; r++) {
-					rounds++;
-					const pending = step.pending;
-					if (pending[0]?.tag === "model") {
-						const eff = pending[0];
-						const reply = await this.callOpenAi(body.model, body.base_url);
-						lastToolCalls = reply.tool_calls;
-						const asstMsg: StoredMessage = { role: "assistant", text: reply.text, tool_calls: reply.tool_calls };
-						this.messages.push(asstMsg);
-						step = this.wasmStep({
-							kind: "model",
-							text: reply.text,
-							tool_calls: reply.tool_calls,
-							has_settle: true,
-							settle_seq: eff.seq,
-							settle_atom: eff.atom,
-							settle_port: eff.port,
-						});
-						this.cp = step.cp;
-						this.persist(step.rec, asstMsg);
-						await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
-					} else {
-						for (const eff of pending) {
-							if (eff.tag !== "tool") continue;
-							const tc = lastToolCalls.find((c) => c.id === eff.port) ?? { id: eff.port, name: "unknown_tool", arg: "{}" };
-							const output = await this.runTool(tc);
-							executedTools.push({ name: tc.name, arg: tc.arg, output });
-							const toolMsg: StoredMessage = { role: "tool", call_id: tc.id, output };
-							this.messages.push(toolMsg);
+				this.inFlight = true;
+				try {
+					for (let r = 0; r < 16 && step.pending.length > 0; r++) {
+						rounds++;
+						const pending = step.pending;
+						if (pending[0]?.tag === "model") {
+							const eff = pending[0];
+							const reply = await this.callOpenAi(body.model, body.base_url);
+							lastToolCalls = reply.tool_calls;
+							const asstMsg: StoredMessage = { role: "assistant", text: reply.text, tool_calls: reply.tool_calls };
+							this.messages.push(asstMsg);
 							step = this.wasmStep({
-								kind: "tool",
-								call_id: tc.id,
-								text: output,
+								kind: "model",
+								text: reply.text,
+								tool_calls: reply.tool_calls,
 								has_settle: true,
 								settle_seq: eff.seq,
 								settle_atom: eff.atom,
 								settle_port: eff.port,
 							});
 							this.cp = step.cp;
-							this.persist(step.rec, toolMsg);
+							this.persist(step.rec, asstMsg);
 							await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
+						} else {
+							for (const eff of pending) {
+								if (eff.tag !== "tool") continue;
+								const tc = lastToolCalls.find((c) => c.id === eff.port) ?? { id: eff.port, name: "unknown_tool", arg: "{}" };
+								const output = await this.runTool(tc);
+								executedTools.push({ name: tc.name, arg: tc.arg, output });
+								const toolMsg: StoredMessage = { role: "tool", call_id: tc.id, output };
+								this.messages.push(toolMsg);
+								step = this.wasmStep({
+									kind: "tool",
+									call_id: tc.id,
+									text: output,
+									has_settle: true,
+									settle_seq: eff.seq,
+									settle_atom: eff.atom,
+									settle_port: eff.port,
+								});
+								this.cp = step.cp;
+								this.persist(step.rec, toolMsg);
+								await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
+							}
 						}
 					}
+				} catch (err) {
+					if (err instanceof ModelCallError) {
+						if (!err.retryable) await this.ctx.storage.deleteAlarm();
+						const status = err.kind === "timeout" ? 504 : err.kind === "invalid_request" ? 400 : 502;
+						return Response.json(
+							{
+								error: err.message,
+								kind: err.kind,
+								upstreamStatus: err.upstreamStatus ?? null,
+								retryable: err.retryable,
+								rounds,
+								events: this.eventCount(),
+								elapsedMs: Math.round(performance.now() - t0),
+							},
+							{ status },
+						);
+					}
+					throw err;
+				} finally {
+					this.inFlight = false;
 				}
-			} finally {
-				this.inFlight = false;
+
+				const lastMsg = this.messages[this.messages.length - 1];
+				return Response.json({
+					reply: lastMsg?.role === "assistant" ? lastMsg.text : "",
+					rounds,
+					events: this.eventCount(),
+					checkpointBytes: this.cp.byteLength,
+					wasmMemoryBytes: this.ex.memory.buffer.byteLength,
+					toolCalls: executedTools,
+					elapsedMs: Math.round(performance.now() - t0),
+				});
 			}
 
-			const lastMsg = this.messages[this.messages.length - 1];
-			return Response.json({
-				reply: lastMsg?.role === "assistant" ? lastMsg.text : "",
-				rounds,
-				events: this.eventCount(),
-				checkpointBytes: this.cp.byteLength,
-				wasmMemoryBytes: this.ex.memory.buffer.byteLength,
-				toolCalls: executedTools,
-				elapsedMs: Math.round(performance.now() - t0),
-			});
+			return Response.json({ error: "not found" }, { status: 404 });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return Response.json({ error: msg, kind: "internal" }, { status: 500 });
 		}
-
-		return Response.json({ error: "not found" }, { status: 404 });
 	}
 }
 
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
-		const url = new URL(request.url);
-		if (url.pathname === "/health" || url.pathname === "/") {
-			return Response.json({
-				ok: true,
-				runtime: "tardigrade-blood-wasm-do",
-				endpoints: [
-					"POST /agent/:id/message",
-					"GET /agent/:id/history",
-					"GET /agent/:id/workflow",
-					"POST /agent/:id/workflow/signal",
-					"DELETE /agent/:id",
-				],
-			});
+		try {
+			const url = new URL(request.url);
+			if (url.pathname === "/health" || url.pathname === "/") {
+				return Response.json({
+					ok: true,
+					runtime: "tardigrade-blood-wasm-do",
+					endpoints: [
+						"POST /agent/:id/message",
+						"GET /agent/:id/history",
+						"GET /agent/:id/workflow",
+						"POST /agent/:id/workflow/signal",
+						"DELETE /agent/:id",
+					],
+				});
+			}
+			const match = url.pathname.match(/^\/agent\/([^/]+)(\/.*)?$/);
+			if (match) return await env.AGENT.getByName(match[1]!).fetch(request);
+			return Response.json({ error: "not found" }, { status: 404 });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return Response.json({ error: msg, kind: "internal" }, { status: 500 });
 		}
-		const match = url.pathname.match(/^\/agent\/([^/]+)(\/.*)?$/);
-		if (match) return env.AGENT.getByName(match[1]!).fetch(request);
-		return Response.json({ error: "not found" }, { status: 404 });
 	},
 };

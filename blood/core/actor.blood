@@ -40,7 +40,7 @@ pub fn Actor.checkpoint<A>(
 }
 
 /// Actor.send applies a domain event to `state` and persists its EventRecord to EventLog.
-pub fn Actor.send<A, S, E: Event + bind.Pack>(
+pub fn Actor.send<A, S, E: Event + std.Json>(
     mut a: Actor<A>,
     state: State<S, E>,
     event: E,
@@ -56,7 +56,7 @@ pub fn Actor.is_active<A>(a: Actor<A>, pos: EffectPos) -> bool {
 
 /// Actor.settle marks `pos` settled, delivers a domain event to `state`, and persists to EventLog.
 /// Returns `false` without writing to EventLog if `pos` is no longer active.
-pub fn Actor.settle<A, S, E: Event + bind.Pack>(
+pub fn Actor.settle<A, S, E: Event + std.Json>(
     mut a: Actor<A>,
     pos: EffectPos,
     state: State<S, E>,
@@ -70,19 +70,19 @@ pub fn Actor.settle<A, S, E: Event + bind.Pack>(
     true
 }
 
-/// Actor.settle_raw marks `pos` settled, applies a pre-packed domain payload to `port`, and persists.
+/// Actor.settle_raw marks `pos` settled, applies a pre-encoded JSON domain payload to `port`, and persists.
 /// Returns `false` without writing to EventLog if `pos` is no longer active.
 pub fn Actor.settle_raw<A>(
     mut a: Actor<A>,
     pos: EffectPos,
     move port: str,
     move name: str,
-    move payload: buf<u8>,
+    move payload: str,
 ) -> bool needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
     if !a.graph.is_active(pos) {
         return false
     }
-    let _ = a.graph.apply(port, payload.view_of(), Option.Some(pos.clone()))
+    let _ = a.graph.apply(port, payload, Option.Some(pos.clone()))
     let rec: EventRecord = EventRecord {
         port: move port,
         name: move name,

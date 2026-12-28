@@ -233,8 +233,8 @@ pub fn Graph.log_seq(g: Graph) -> u64 {
     g.log_seq
 }
 
-/// Graph.settle atomically marks `pos` settled and delivers a domain event to `state`.
-pub fn Graph.settle<S, E: Event + bind.Pack>(
+/// Graph.settle atomically marks `pos` settled and delivers a JSON-encoded domain event to `state`.
+pub fn Graph.settle<S, E: Event + std.Json>(
     mut g: Graph,
     pos: EffectPos,
     state: State<S, E>,
@@ -242,8 +242,8 @@ pub fn Graph.settle<S, E: Event + bind.Pack>(
 ) -> EventRecord {
     let port: str = g.subs[state.input.id.to_u64()].port.clone()
     let name: str = Event.name<E>(event)
-    let payload: buf<u8> = atoms.pack(event)
-    let _ = g.apply(port, payload.view_of(), Option.Some(pos.clone()))
+    let payload: str = std.json.encode(event)
+    let _ = g.apply(port, payload, Option.Some(pos.clone()))
     EventRecord {
         port: move port,
         name: move name,
@@ -254,12 +254,11 @@ pub fn Graph.settle<S, E: Event + bind.Pack>(
 
 /// Graph.settle_only marks a fire-and-forget effect `pos` settled without emitting a domain event.
 pub fn Graph.settle_only(mut g: Graph, pos: EffectPos) -> EventRecord {
-    let empty: buf<u8> = std.buf.new<u8>()
-    let _ = g.apply("", empty.view_of(), Option.Some(pos.clone()))
+    let _ = g.apply("", "", Option.Some(pos.clone()))
     EventRecord {
         port: "",
         name: "Settled",
-        payload: move empty,
+        payload: "",
         settles: Option.Some(pos.clone()),
     }
 }
