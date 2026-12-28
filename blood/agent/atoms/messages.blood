@@ -170,10 +170,127 @@ pub fn snap_compaction_boundary(
     clamped
 }
 
+priv fn utf8_floor_boundary(s: str, pos: u64) -> u64 {
+    let p: u64 = if pos < s.len() { pos } else { s.len() }
+    while p > 0 && p < s.len() && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p = p - 1
+    }
+    p
+}
+
+priv fn utf8_ceil_boundary(s: str, pos: u64) -> u64 {
+    let p: u64 = if pos < s.len() { pos } else { s.len() }
+    while p < s.len() && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p = p + 1
+    }
+    p
+}
+
+priv fn format_clip_footer(
+    label: str,
+    omitted_toks: u64,
+    from_b: u64,
+    to_b: u64,
+    total: u64,
+    token_limit: u64,
+    seq: Option<u64>,
+    read_offset: u64,
+) -> str {
+    let seq_hint: str = match seq {
+        .Some(s) => "events.seq=$s",
+        .None => "the durable event log",
+    }
+    let read_hint: str = match seq {
+        .Some(s) => "$label: threads_read(seq=$s, offset=$read_offset, limit=8192) or search: threads_search(query=\"...\", from_seq=$s, through_seq=$s)",
+        .None => "Inspect with threads_search or threads_query",
+    }
+    "[truncated: omitted $omitted_toks tokens (bytes $from_b..$to_b of $total) at $seq_hint (limit $token_limit tokens). $read_hint]"
+}
+
+/// clip_projected_text applies `strategy` (default 50/50 head+tail) when `text` exceeds
+/// `token_limit * chars_per_token`, inserting a middle seam and a bottom recovery footer
+/// referencing `seq` for `threads_read` and `threads_search`.
+pub fn clip_projected_text(
+    text: str,
+    token_limit: u64,
+    chars_per_token: u64,
+    strategy: ClipStrategy,
+    seq: Option<u64>,
+) -> str {
+    let cpt: u64 = if chars_per_token > 0 { chars_per_token } else { DEFAULT_CHARS_PER_TOKEN }
+    if token_limit == 0 {
+        return text.clone()
+    }
+    let max_bytes: u64 = token_limit * cpt
+    let total: u64 = text.len()
+    if total <= max_bytes {
+        return text.clone()
+    }
+
+    match strategy {
+        .Head => {
+            let cut: u64 = utf8_floor_boundary(text, max_bytes)
+            let omitted_toks: u64 = (total - cut + cpt - 1) / cpt
+            let footer = format_clip_footer("Read more", omitted_toks, cut, total, total, token_limit, seq, cut)
+            "${text[0..cut]}\n\n$footer"
+        },
+        .Tail => {
+            let start: u64 = utf8_ceil_boundary(text, total - max_bytes)
+            let omitted_toks: u64 = (start + cpt - 1) / cpt
+            let footer = format_clip_footer("Read earlier", omitted_toks, 0, start, total, token_limit, seq, 0)
+            "[... $omitted_toks tokens omitted ...]\n\n${text[start..total]}\n\n$footer"
+        },
+        .HeadTail => {
+            let half: u64 = max_bytes / 2
+            let head_end: u64 = utf8_floor_boundary(text, half)
+            let tail_start: u64 = utf8_ceil_boundary(text, total - (max_bytes - half))
+            let omitted_bytes: u64 = if tail_start > head_end { tail_start - head_end } else { 0 }
+            let omitted_toks: u64 = (omitted_bytes + cpt - 1) / cpt
+            let footer = format_clip_footer("Read middle", omitted_toks, head_end, tail_start, total, token_limit, seq, head_end)
+            "${text[0..head_end]}\n\n[... $omitted_toks tokens omitted ...]\n\n${text[tail_start..total]}\n\n$footer"
+        },
+    }
+}
+
+/// project_messages applies `policy` to User and Tool messages without mutating EventLog.
+/// Assistant messages are left uncapped.
+pub fn project_messages(
+    move messages: Vec<Message>,
+    policy: ProjectionPolicy,
+) -> Vec<Message> {
+    let out: Vec<Message> = Vec.new<Message>()
+    for m in move messages {
+        match m {
+            .User { text } => out.push(Message.User {
+                text: clip_projected_text(
+                    text,
+                    policy.user_message_token_limit,
+                    policy.chars_per_token,
+                    policy.strategy,
+                    Option.None,
+                ),
+            }),
+            .Tool { call_id, output } => out.push(Message.Tool {
+                call_id: move call_id,
+                output: clip_projected_text(
+                    output,
+                    policy.tool_output_token_limit,
+                    policy.chars_per_token,
+                    policy.strategy,
+                    Option.None,
+                ),
+            }),
+            other => out.push(move other),
+        }
+    }
+    out
+}
+
 /// load_context materializes the active model context from EventLog starting at `compacted_up_to`.
 pub fn load_context(
     system: str,
     comp: CompactionState,
+    policy: ProjectionPolicy = ProjectionPolicy {},
 ) -> Vec<Message> needs { tardigrade.services.EventLog } fails { tardigrade.services.EventLogError } {
     let records: Vec<tardigrade.EventRecord> = tardigrade.services.EventLog.load_port("messages")?
     let out: Vec<Message> = Vec.new<Message>()
@@ -183,7 +300,10 @@ pub fn load_context(
     if comp.summary != "" {
         out.push(Message.System { text: "Conversation summary: ${comp.summary}" })
     }
-    let tail: Vec<Message> = decode_message_events(records.view_of(), comp.compacted_up_to, records.len())
+    let tail: Vec<Message> = project_messages(
+        move decode_message_events(records.view_of(), comp.compacted_up_to, records.len()),
+        policy,
+    )
     for m in move tail {
         out.push(move m)
     }

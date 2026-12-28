@@ -117,9 +117,10 @@ pub layer SqliteThreadQuery(path: str): tardigrade.libraries.ThreadQuery needs {
             .Some(v) => v.to_i64(),
             .None => 9_000_000_000_000_000_000i64,
         }
+        let snippet_toks: u64 = tardigrade.libraries.DEFAULT_SNIPPET_TOKENS
         let sql: str = match req.event_type {
-            .Some(_) => "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
-            .None => "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
+            .Some(_) => "SELECT e.seq, e.port, e.name, snippet(events_fts, 1, '>>', '<<', '...', $snippet_toks) AS snippet, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
+            .None => "SELECT e.seq, e.port, e.name, snippet(events_fts, 1, '>>', '<<', '...', $snippet_toks) AS snippet, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
         }
         let params: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.Text(std.bytes.of_str(req.query)),
@@ -131,6 +132,32 @@ pub layer SqliteThreadQuery(path: str): tardigrade.libraries.ThreadQuery needs {
         }
         params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
         run_ro_query(path, sql, params.view_of(), limit, tardigrade.libraries.DEFAULT_QUERY_MAX_BYTES)?
+    }
+
+    fn read(req: tardigrade.libraries.ReadReq) -> str fails { tardigrade.libraries.ThreadQueryError } {
+        let db_res = try { bsqlite.Database.open(path)? }
+        let .Ok(db) = move db_res else {
+            fail tardigrade.libraries.ThreadQueryError { message: "failed to open sqlite read-only: $path" }
+        }
+        defer bsqlite.Database.close(move db)
+
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(req.seq.to_i64())]
+        let rows_res = try {
+            db.query_params("SELECT COALESCE(json_extract(payload, '$.ToolReturned.output'), json_extract(payload, '$.MessageReceived.text'), payload) AS text FROM events WHERE seq = ?", params.view_of())?
+        }
+        let .Ok(rows) = move rows_res else {
+            fail tardigrade.libraries.ThreadQueryError { message: "failed to read event seq=${req.seq}" }
+        }
+        if rows.len() == 0 {
+            fail tardigrade.libraries.ThreadQueryError { message: "event seq=${req.seq} not found" }
+        }
+        let text: str = match rows.cell(0, 0) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let offset: u64 = req.offset ?? 0
+        let limit: u64 = req.limit ?? tardigrade.libraries.DEFAULT_READ_LIMIT
+        tardigrade.libraries.slice_event_text(req.seq, text, offset, limit, req.find)
     }
 
     fn query(req: tardigrade.libraries.QueryReq) -> str fails { tardigrade.libraries.ThreadQueryError } {

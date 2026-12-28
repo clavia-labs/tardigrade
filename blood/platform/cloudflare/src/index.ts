@@ -13,6 +13,10 @@ export {
 } from "./sandbox.ts";
 
 export const DEFAULT_MODEL_TIMEOUT_MS = 120_000;
+export const DEFAULT_CHARS_PER_TOKEN = 4;
+export const DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT = 10_000;
+export const DEFAULT_USER_MESSAGE_TOKEN_LIMIT = 262_144;
+export const DEFAULT_READ_LIMIT = 8_192;
 
 export interface BloodExports {
 	memory: WebAssembly.Memory;
@@ -45,6 +49,8 @@ type HostIo =
 			system: string;
 			summary: string;
 			compacted_up_to: number;
+			tool_output_token_limit?: number;
+			user_message_token_limit?: number;
 			tools: unknown[];
 	  }
 	| { op: "tool"; id: string; name: string; arg: string }
@@ -55,11 +61,45 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const COMMA_BYTES = enc.encode(",");
 
-function encodeEventAsOpenAiBytes(name: string, payload: string): Uint8Array | null {
+function utf8Floor(bytes: Uint8Array, pos: number): number {
+	let p = Math.min(pos, bytes.length);
+	while (p > 0 && p < bytes.length && (bytes[p]! & 0xc0) === 0x80) p--;
+	return p;
+}
+
+function utf8Ceil(bytes: Uint8Array, pos: number): number {
+	let p = Math.min(pos, bytes.length);
+	while (p < bytes.length && (bytes[p]! & 0xc0) === 0x80) p++;
+	return p;
+}
+
+function clipHeadTail(text: string, tokenLimit: number, seq: number): string {
+	if (tokenLimit <= 0) return text;
+	const maxBytes = tokenLimit * DEFAULT_CHARS_PER_TOKEN;
+	const bytes = enc.encode(text);
+	if (bytes.length <= maxBytes) return text;
+	const half = Math.floor(maxBytes / 2);
+	const headEnd = utf8Floor(bytes, half);
+	const tailStart = utf8Ceil(bytes, bytes.length - (maxBytes - half));
+	const omittedBytes = Math.max(0, tailStart - headEnd);
+	const omittedTokens = Math.ceil(omittedBytes / DEFAULT_CHARS_PER_TOKEN);
+	const head = dec.decode(bytes.subarray(0, headEnd));
+	const tail = dec.decode(bytes.subarray(tailStart));
+	return `${head}\n\n[... ${omittedTokens} tokens omitted ...]\n\n${tail}\n\n[truncated: omitted ${omittedTokens} tokens (bytes ${headEnd}..${tailStart} of ${bytes.length}) at events.seq=${seq} (limit ${tokenLimit} tokens). Read middle: threads_read(seq=${seq}, offset=${headEnd}, limit=${DEFAULT_READ_LIMIT}) or search: threads_search(query="...", from_seq=${seq}, through_seq=${seq})]`;
+}
+
+function encodeEventAsOpenAiBytes(
+	seq: number,
+	name: string,
+	payload: string,
+	toolTokenLimit: number,
+	userTokenLimit: number,
+): Uint8Array | null {
 	try {
 		const obj = JSON.parse(payload) as Record<string, Record<string, unknown>>;
 		if (name === "MessageReceived" && obj.MessageReceived) {
-			return enc.encode(JSON.stringify({ role: "user", content: String(obj.MessageReceived.text ?? "") }));
+			const raw = String(obj.MessageReceived.text ?? "");
+			return enc.encode(JSON.stringify({ role: "user", content: clipHeadTail(raw, userTokenLimit, seq) }));
 		}
 		if (name === "ModelReturned" && obj.ModelReturned) {
 			const rawCalls = Array.isArray(obj.ModelReturned.tool_calls) ? obj.ModelReturned.tool_calls : [];
@@ -81,11 +121,12 @@ function encodeEventAsOpenAiBytes(name: string, payload: string): Uint8Array | n
 			return enc.encode(JSON.stringify(msg));
 		}
 		if (name === "ToolReturned" && obj.ToolReturned) {
+			const raw = String(obj.ToolReturned.output ?? "");
 			return enc.encode(
 				JSON.stringify({
 					role: "tool",
 					tool_call_id: String(obj.ToolReturned.call_id ?? ""),
-					content: String(obj.ToolReturned.output ?? ""),
+					content: clipHeadTail(raw, toolTokenLimit, seq),
 				}),
 			);
 		}
@@ -120,6 +161,7 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 	private ftsReady = false;
 	private encodedMsgs: Uint8Array[] = [];
 	private encodedFrom = -1;
+	private encodedPolicyKey = "";
 	private outCap = 131072;
 	private outPtr = 0;
 	private neededPtr = 0;
@@ -238,20 +280,26 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 		return this.ctx.storage.sql.exec(sql, ...params).toArray();
 	}
 
-	private syncEncodedMessages(compactedUpTo: number): Uint8Array[] {
-		if (this.encodedFrom !== compactedUpTo) {
+	private syncEncodedMessages(
+		compactedUpTo: number,
+		toolTokenLimit: number,
+		userTokenLimit: number,
+	): Uint8Array[] {
+		const policyKey = `${toolTokenLimit}:${userTokenLimit}`;
+		if (this.encodedFrom !== compactedUpTo || this.encodedPolicyKey !== policyKey) {
 			this.encodedMsgs = [];
 			this.encodedFrom = compactedUpTo;
+			this.encodedPolicyKey = policyKey;
 		}
 		const offset = this.encodedFrom + this.encodedMsgs.length;
 		const rows = this.ctx.storage.sql
-			.exec<{ name: string; payload: string }>(
-				"SELECT name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT -1 OFFSET ?",
+			.exec<{ seq: number; name: string; payload: string }>(
+				"SELECT seq, name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT -1 OFFSET ?",
 				offset,
 			)
 			.toArray();
 		for (const r of rows) {
-			const b = encodeEventAsOpenAiBytes(r.name, r.payload);
+			const b = encodeEventAsOpenAiBytes(r.seq, r.name, r.payload, toolTokenLimit, userTokenLimit);
 			if (b) this.encodedMsgs.push(b);
 		}
 		return this.encodedMsgs;
@@ -325,7 +373,11 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 			} else if (io.op === "fetch") {
 				input = await this.runFetch(io.url, io.body);
 			} else if (io.op === "fetch_chat") {
-				const msgs = this.syncEncodedMessages(io.compacted_up_to);
+				const msgs = this.syncEncodedMessages(
+					io.compacted_up_to,
+					io.tool_output_token_limit ?? DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT,
+					io.user_message_token_limit ?? DEFAULT_USER_MESSAGE_TOKEN_LIMIT,
+				);
 				const head = enc.encode(
 					`{"model":${JSON.stringify(io.model)},"messages":[${JSON.stringify({ role: "system", content: io.system })}`,
 				);

@@ -6,6 +6,12 @@ pub const DEFAULT_DESCRIBE_LIMIT: u64 = 50
 /// DEFAULT_SEARCH_LIMIT is the default maximum number of matches returned by threads.search.
 pub const DEFAULT_SEARCH_LIMIT: u64 = 20
 
+/// DEFAULT_SNIPPET_TOKENS is the default FTS5 snippet token window returned by threads.search.
+pub const DEFAULT_SNIPPET_TOKENS: u64 = 64
+
+/// DEFAULT_READ_LIMIT is the default byte window returned by threads.read.
+pub const DEFAULT_READ_LIMIT: u64 = 8_192
+
 /// DEFAULT_QUERY_MAX_ROWS is the default row cap applied to threads.query results.
 pub const DEFAULT_QUERY_MAX_ROWS: u64 = 100
 
@@ -37,6 +43,16 @@ pub struct SearchReq {
     @std.Json(default: true) pub limit: Option<u64>,
 }
 
+/// ReadReq requests a bounded byte slice (or centered `find` window) from one event's text.
+@derive(std.Json, Eq, Show)
+pub struct ReadReq {
+    @std.Json(default: true) pub thread: Option<str>,
+    pub seq: u64,
+    @std.Json(default: true) pub offset: Option<u64>,
+    @std.Json(default: true) pub limit: Option<u64>,
+    @std.Json(default: true) pub find: Option<str>,
+}
+
 /// QueryReq requests a read-only SQL query over a thread's EventLog.
 @derive(std.Json, Eq, Show)
 pub struct QueryReq {
@@ -50,6 +66,7 @@ pub struct QueryReq {
 pub shareable service ThreadQuery {
     fn describe(req: DescribeReq) -> str fails { ThreadQueryError }
     fn search(req: SearchReq) -> str fails { ThreadQueryError }
+    fn read(req: ReadReq) -> str fails { ThreadQueryError }
     fn query(req: QueryReq) -> str fails { ThreadQueryError }
 }
 
@@ -57,7 +74,7 @@ pub shareable service ThreadQuery {
 pub fn threads_contract() -> LibraryContract {
     LibraryContract {
         name: "threads",
-        description: "Discover, full-text search (FTS5), and run read-only SQL over durable thread event logs.",
+        description: "Discover, full-text search (FTS5 snippets), page event slices, and run read-only SQL over durable thread event logs.",
         methods: [
             MethodSpec {
                 name: "describe",
@@ -67,8 +84,14 @@ pub fn threads_contract() -> LibraryContract {
             },
             MethodSpec {
                 name: "search",
-                description: "Run an FTS5 full-text search over a thread's durable event history.",
+                description: "Run an FTS5 full-text search over a thread's durable event history, returning ranked snippets.",
                 parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"through_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+                hints: MethodHints { read_only: true, idempotent: true },
+            },
+            MethodSpec {
+                name: "read",
+                description: "Read a bounded byte window from a single event by seq, either from offset or centered on a find substring.",
+                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"find\":{\"type\":\"string\"}},\"required\":[\"seq\"]}",
                 hints: MethodHints { read_only: true, idempotent: true },
             },
             MethodSpec {
@@ -106,6 +129,9 @@ pub fn dispatch_threads(
         if method == "search" {
             return ThreadQuery.search(decode_req<SearchReq>("search", raw)?)?
         }
+        if method == "read" {
+            return ThreadQuery.read(decode_req<ReadReq>("read", raw)?)?
+        }
         if method == "query" {
             return ThreadQuery.query(decode_req<QueryReq>("query", raw)?)?
         }
@@ -116,4 +142,86 @@ pub fn dispatch_threads(
         _ => ?,
     }
     fail LibraryError.UnknownMethod { library: "threads", method: method.clone() }
+}
+
+priv fn utf8_floor(s: str, pos: u64) -> u64 {
+    let p: u64 = if pos < s.len() { pos } else { s.len() }
+    while p > 0 && p < s.len() && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p = p - 1
+    }
+    p
+}
+
+priv fn utf8_ceil(s: str, pos: u64) -> u64 {
+    let p: u64 = if pos < s.len() { pos } else { s.len() }
+    while p < s.len() && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p = p + 1
+    }
+    p
+}
+
+priv fn find_substr_from(haystack: str, needle: str, start: u64) -> Option<u64> {
+    if needle.len() == 0 || start + needle.len() > haystack.len() {
+        return Option.None
+    }
+    let last: u64 = haystack.len() - needle.len()
+    let i: u64 = start
+    while i <= last {
+        let matched: bool = true
+        for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+/// slice_event_text extracts a UTF-8-safe byte window from `text`, optionally centered on `find`
+/// starting at `offset`, and formats the JSON response for `threads.read`.
+pub fn slice_event_text(
+    seq: u64,
+    text: str,
+    offset: u64,
+    limit: u64,
+    find: Option<str>,
+) -> str {
+    let total: u64 = text.len()
+    let eff_limit: u64 = if limit > 0 { limit } else { DEFAULT_READ_LIMIT }
+    let start_pos: u64 = if offset < total { offset } else { total }
+    let next_match: Option<u64> = Option.None
+
+    if find is .Some(needle) {
+        if needle != "" {
+            match find_substr_from(text, needle, start_pos) {
+                .Some(hit) => {
+                    let half: u64 = eff_limit / 2
+                    start_pos = if hit > half { hit - half } else { 0 }
+                    next_match = find_substr_from(text, needle, hit + needle.len())
+                },
+                .None => {
+                    let next_j: str = "null"
+                    return "{\"seq\":$seq,\"offset\":$start_pos,\"length\":0,\"total_bytes\":$total,\"has_more\":false,\"next_match_offset\":$next_j,\"text\":\"\"}"
+                },
+            }
+        }
+    }
+
+    let safe_start: u64 = utf8_ceil(text, start_pos)
+    let raw_end: u64 = if safe_start + eff_limit < total { safe_start + eff_limit } else { total }
+    let safe_end: u64 = utf8_floor(text, raw_end)
+    let slice: str = if safe_end > safe_start { text[safe_start..safe_end].clone() } else { "" }
+    let has_more: bool = safe_end < total
+    let slice_len: u64 = slice.len()
+    let text_j: str = std.json.encode(slice)
+    let next_j: str = match next_match {
+        .Some(pos) => "$pos",
+        .None => "null",
+    }
+    "{\"seq\":$seq,\"offset\":$safe_start,\"length\":$slice_len,\"total_bytes\":$total,\"has_more\":$has_more,\"next_match_offset\":$next_j,\"text\":$text_j}"
 }
