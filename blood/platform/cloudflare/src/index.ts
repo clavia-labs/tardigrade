@@ -12,142 +12,123 @@ export {
 	type WorkflowCall,
 } from "./sandbox.ts";
 
-export const DEFAULT_WATCHDOG_LEASE_MS = 60_000;
-export const DEFAULT_DESCRIBE_LIMIT = 50;
-export const DEFAULT_SEARCH_LIMIT = 20;
-export const DEFAULT_QUERY_MAX_ROWS = 100;
-export const DEFAULT_QUERY_MAX_BYTES = 16_384;
+export const DEFAULT_MODEL_TIMEOUT_MS = 120_000;
 
 export interface BloodExports {
 	memory: WebAssembly.Memory;
 	blood_alloc(size: number, align: number): number;
 	blood_free(ptr: number, size: number): void;
-	tdg_step(
-		cpPtr: number,
-		cpLen: number,
-		stepPtr: number,
-		stepLen: number,
+	tdg_drive(
+		sessPtr: number,
+		sessLen: number,
+		inPtr: number,
+		inLen: number,
 		outPtr: number,
 		outLen: number,
 		neededPtr: number,
 	): number;
 }
 
-export interface ToolCall {
-	id: string;
-	name: string;
-	arg: string;
+export interface TardigradeEnv {
+	OPENAI_API_KEY?: string;
+	OPENAI_BASE_URL?: string;
+	OPENAI_MODEL?: string;
 }
 
-export type StoredMessage =
-	| { role: "user"; text: string }
-	| { role: "assistant"; text: string; tool_calls: ToolCall[] }
-	| { role: "tool"; call_id: string; output: string };
-
-export interface PendingEff {
-	seq: number;
-	atom: string;
-	port: string;
-	tag: string;
-}
-
-export interface StepWire {
-	cp: Uint8Array;
-	rec: {
-		port: string;
-		name: string;
-		payload: string;
-		settleSeq: number | null;
-		settleAtom: string | null;
-		settlePort: string | null;
-	};
-	pending: PendingEff[];
-	nextAlarmMs: number | null;
-}
+type HostIo =
+	| { op: "sql"; sql: string; params: unknown[]; fts?: boolean }
+	| { op: "fetch"; url: string; body: string }
+	| {
+			op: "fetch_chat";
+			url: string;
+			model: string;
+			system: string;
+			summary: string;
+			compacted_up_to: number;
+			tools: unknown[];
+	  }
+	| { op: "tool"; id: string; name: string; arg: string }
+	| { op: "alarm"; at_ms: number | null }
+	| { op: "respond"; status: number; body: string };
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const COMMA_BYTES = enc.encode(",");
 
-export function decodeStepWire(buf: Uint8Array): StepWire {
+function encodeEventAsOpenAiBytes(name: string, payload: string): Uint8Array | null {
+	try {
+		const obj = JSON.parse(payload) as Record<string, Record<string, unknown>>;
+		if (name === "MessageReceived" && obj.MessageReceived) {
+			return enc.encode(JSON.stringify({ role: "user", content: String(obj.MessageReceived.text ?? "") }));
+		}
+		if (name === "ModelReturned" && obj.ModelReturned) {
+			const rawCalls = Array.isArray(obj.ModelReturned.tool_calls) ? obj.ModelReturned.tool_calls : [];
+			const text = String(obj.ModelReturned.text ?? "");
+			const msg: Record<string, unknown> = {
+				role: "assistant",
+				content: text === "" && rawCalls.length > 0 ? null : text,
+			};
+			if (rawCalls.length > 0) {
+				msg.tool_calls = rawCalls.map((tc) => {
+					const t = tc as Record<string, unknown>;
+					return {
+						id: String(t.id ?? ""),
+						type: "function",
+						function: { name: String(t.name ?? ""), arguments: String(t.arg ?? "{}") },
+					};
+				});
+			}
+			return enc.encode(JSON.stringify(msg));
+		}
+		if (name === "ToolReturned" && obj.ToolReturned) {
+			return enc.encode(
+				JSON.stringify({
+					role: "tool",
+					tool_call_id: String(obj.ToolReturned.call_id ?? ""),
+					content: String(obj.ToolReturned.output ?? ""),
+				}),
+			);
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+function decodeDriveWire(buf: Uint8Array): { session: Uint8Array; io: HostIo } {
 	const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 	let at = 0;
-	const readU32 = () => {
-		const v = dv.getUint32(at, true);
-		at += 4;
-		return v;
-	};
-	const readU64 = () => {
-		const v = Number(dv.getBigUint64(at, true));
-		at += 8;
-		return v;
-	};
-	const readBytes = () => {
-		const n = readU32();
-		const s = buf.slice(at, at + n);
-		at += n;
-		return s;
-	};
-	const readStr = () => {
-		const n = readU32();
-		const s = dec.decode(buf.subarray(at, at + n));
-		at += n;
-		return s;
-	};
-
-	const cp = readBytes();
-	const port = readStr();
-	const name = readStr();
-	const evPayload = readStr();
-	const hasSettle = buf[at++] === 1;
-	let settleSeq: number | null = null;
-	let settleAtom: string | null = null;
-	let settlePort: string | null = null;
-	if (hasSettle) {
-		settleSeq = readU64();
-		settleAtom = readStr();
-		settlePort = readStr();
-	}
-	const pCount = readU32();
-	const pending: PendingEff[] = [];
-	for (let i = 0; i < pCount; i++) {
-		pending.push({
-			seq: readU64(),
-			atom: readStr(),
-			port: readStr(),
-			tag: readStr(),
-		});
-	}
-	let nextAlarmMs: number | null = null;
-	if (at < buf.length && buf[at++] === 1) {
-		nextAlarmMs = readU64();
-	}
-	return {
-		cp,
-		rec: { port, name, payload: evPayload, settleSeq, settleAtom, settlePort },
-		pending,
-		nextAlarmMs,
-	};
+	const sessLen = dv.getUint32(at, true);
+	at += 4;
+	const session = buf.slice(at, at + sessLen);
+	at += sessLen;
+	const opLen = dv.getUint32(at, true);
+	at += 4;
+	const io = JSON.parse(dec.decode(buf.subarray(at, at + opLen))) as HostIo;
+	return { session, io };
 }
 
 /**
- * TardigradeDO is the reusable Cloudflare Durable Object base class backed by
- * Blood Wasm (`tdg_step`), DO SQLite (`events` + `checkpoints`), and a single-slot
- * multiplexed watchdog alarm (`setAlarm` / `deleteAlarm`).
+ * TardigradeDO is the thin Cloudflare Durable Object transport shell over Blood Wasm (`tdg_drive`).
+ * Blood Wasm owns the actor graph, OpenAI codec, compaction, and threads SQL;
+ * this class only executes `sql`, `fetch`, `fetch_chat`, `alarm`, and `respond` HostIo commands.
  */
-export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
+export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> extends DurableObject<E> {
+	static wasm: WebAssembly.Module;
 	protected ex: BloodExports;
-	protected cp: Uint8Array = new Uint8Array(0);
-	protected messages: StoredMessage[] = [];
-	protected hydrated = false;
-	protected inFlight = false;
-	protected watchdogLeaseMs = DEFAULT_WATCHDOG_LEASE_MS;
+	protected modelTimeoutMs = DEFAULT_MODEL_TIMEOUT_MS;
+	private ftsReady = false;
+	private encodedMsgs: Uint8Array[] = [];
+	private encodedFrom = -1;
 	private outCap = 131072;
 	private outPtr = 0;
 	private neededPtr = 0;
 
-	constructor(ctx: DurableObjectState, env: E, wasmModule: WebAssembly.Module) {
+	constructor(ctx: DurableObjectState, env: E, wasmModule?: WebAssembly.Module) {
 		super(ctx, env);
-		const inst = new WebAssembly.Instance(wasmModule, {});
+		const mod = wasmModule ?? (new.target as typeof TardigradeDO).wasm;
+		if (!mod) throw new Error(`${new.target.name}.wasm WebAssembly.Module is not set`);
+		const inst = new WebAssembly.Instance(mod, {});
 		this.ex = inst.exports as unknown as BloodExports;
 		this.outPtr = this.ex.blood_alloc(this.outCap, 16);
 		this.neededPtr = this.ex.blood_alloc(8, 8);
@@ -157,7 +138,6 @@ export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
 				port TEXT NOT NULL,
 				name TEXT NOT NULL,
 				payload TEXT NOT NULL,
-				msg_json TEXT,
 				settle_seq INTEGER,
 				settle_atom TEXT,
 				settle_port TEXT
@@ -165,33 +145,25 @@ export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
 			CREATE UNIQUE INDEX IF NOT EXISTS uniq_settle
 				ON events (settle_seq, settle_atom, settle_port)
 				WHERE settle_seq IS NOT NULL;
+			CREATE INDEX IF NOT EXISTS idx_events_port_seq ON events (port, seq);
+			CREATE TABLE IF NOT EXISTS checkpoints (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				payload TEXT NOT NULL
+			);
+		`);
+	}
+
+	private ensureFts() {
+		if (this.ftsReady) return;
+		this.ctx.storage.sql.exec(`
 			CREATE VIRTUAL TABLE IF NOT EXISTS events_fts
 				USING fts5(name, payload, content='events', content_rowid='seq');
 			CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
 				INSERT INTO events_fts(rowid, name, payload) VALUES (new.seq, new.name, new.payload);
 			END;
-			CREATE TABLE IF NOT EXISTS checkpoints (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				payload BLOB NOT NULL
-			);
+			INSERT INTO events_fts(events_fts) VALUES('rebuild');
 		`);
-	}
-
-	protected ensureHydrated() {
-		if (this.hydrated) return;
-		const cpRows = this.ctx.storage.sql
-			.exec<{ payload: ArrayBuffer }>("SELECT payload FROM checkpoints WHERE id = 1")
-			.toArray();
-		if (cpRows.length > 0 && cpRows[0]?.payload) {
-			this.cp = new Uint8Array(cpRows[0].payload);
-		}
-		const msgRows = this.ctx.storage.sql
-			.exec<{ msg_json: string }>(
-				"SELECT msg_json FROM events WHERE msg_json IS NOT NULL ORDER BY seq ASC",
-			)
-			.toArray();
-		this.messages = msgRows.map((r) => JSON.parse(r.msg_json) as StoredMessage);
-		this.hydrated = true;
+		this.ftsReady = true;
 	}
 
 	private ensureOut(size: number) {
@@ -201,21 +173,21 @@ export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
 		this.outPtr = this.ex.blood_alloc(this.outCap, 16);
 	}
 
-	protected wasmStep(stepObj: Record<string, unknown>): StepWire {
-		const stepBytes = enc.encode(JSON.stringify(stepObj));
-		const cpPtr = this.cp.length > 0 ? this.ex.blood_alloc(this.cp.length, 16) : 0;
-		const stepPtr = this.ex.blood_alloc(Math.max(1, stepBytes.length), 16);
+	private wasmDrive(session: Uint8Array, inputJson: string): { session: Uint8Array; io: HostIo } {
+		const inBytes = enc.encode(inputJson);
+		const sessPtr = session.length > 0 ? this.ex.blood_alloc(session.length, 16) : 0;
+		const inPtr = this.ex.blood_alloc(Math.max(1, inBytes.length), 16);
 		try {
-			if (this.cp.length > 0) {
-				new Uint8Array(this.ex.memory.buffer, cpPtr, this.cp.length).set(this.cp);
+			if (session.length > 0) {
+				new Uint8Array(this.ex.memory.buffer, sessPtr, session.length).set(session);
 			}
-			new Uint8Array(this.ex.memory.buffer, stepPtr, stepBytes.length).set(stepBytes);
+			new Uint8Array(this.ex.memory.buffer, inPtr, inBytes.length).set(inBytes);
 
-			let rc = this.ex.tdg_step(
-				cpPtr,
-				this.cp.length,
-				stepPtr,
-				stepBytes.length,
+			let rc = this.ex.tdg_drive(
+				sessPtr,
+				session.length,
+				inPtr,
+				inBytes.length,
 				this.outPtr,
 				this.outCap,
 				this.neededPtr,
@@ -224,151 +196,266 @@ export abstract class TardigradeDO<E = unknown> extends DurableObject<E> {
 			let needed = Number(dv.getBigUint64(this.neededPtr, true));
 			if (rc === -1) {
 				this.ensureOut(needed);
-				rc = this.ex.tdg_step(
-					cpPtr,
-					this.cp.length,
-					stepPtr,
-					stepBytes.length,
+				rc = this.ex.tdg_drive(
+					sessPtr,
+					session.length,
+					inPtr,
+					inBytes.length,
 					this.outPtr,
 					this.outCap,
 					this.neededPtr,
 				);
-				const dv2 = new DataView(this.ex.memory.buffer);
-				needed = Number(dv2.getBigUint64(this.neededPtr, true));
+				needed = Number(new DataView(this.ex.memory.buffer).getBigUint64(this.neededPtr, true));
 			}
-			if (rc !== 0) throw new Error(`tdg_step failed with code ${rc}`);
-			const wire = new Uint8Array(this.ex.memory.buffer, this.outPtr, needed).slice();
-			return decodeStepWire(wire);
+			if (rc !== 0) throw new Error(`tdg_drive failed with code ${rc}`);
+			return decodeDriveWire(new Uint8Array(this.ex.memory.buffer, this.outPtr, needed).slice());
 		} finally {
-			if (cpPtr !== 0) this.ex.blood_free(cpPtr, this.cp.length);
-			this.ex.blood_free(stepPtr, Math.max(1, stepBytes.length));
+			if (sessPtr !== 0) this.ex.blood_free(sessPtr, session.length);
+			this.ex.blood_free(inPtr, Math.max(1, inBytes.length));
 		}
 	}
 
-	protected persist(rec: StepWire["rec"], msg: StoredMessage) {
-		this.ctx.storage.sql.exec(
-			`INSERT INTO events (port, name, payload, msg_json, settle_seq, settle_atom, settle_port)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			rec.port,
-			rec.name,
-			rec.payload,
-			JSON.stringify(msg),
-			rec.settleSeq,
-			rec.settleAtom,
-			rec.settlePort,
-		);
-		this.ctx.storage.sql.exec(
-			"INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)",
-			this.cp,
-		);
-	}
-
-	protected async syncAlarm(hasPending: boolean, domainAlarmMs: number | null) {
-		const watchdogMs = hasPending ? Date.now() + this.watchdogLeaseMs : null;
-		let target: number | null = null;
-		if (watchdogMs !== null && domainAlarmMs !== null) {
-			target = Math.min(watchdogMs, domainAlarmMs);
-		} else {
-			target = watchdogMs ?? domainAlarmMs;
+	private execSql(sql: string, params: unknown[], fts?: boolean): unknown[] {
+		if (fts) this.ensureFts();
+		if (params.length === 0) {
+			return this.ctx.storage.sql.exec(sql).toArray();
 		}
-		if (target !== null) {
-			await this.ctx.storage.setAlarm(target);
-		} else {
-			await this.ctx.storage.deleteAlarm();
+		if (sql.includes("; ")) {
+			let rows: unknown[] = [];
+			this.ctx.storage.transactionSync(() => {
+				let offset = 0;
+				for (const stmt of sql.split("; ")) {
+					const trimmed = stmt.trim();
+					if (!trimmed) continue;
+					const count = (trimmed.match(/\?/g) ?? []).length;
+					const slice = params.slice(offset, offset + count);
+					offset += count;
+					rows = this.ctx.storage.sql.exec(trimmed, ...slice).toArray();
+				}
+			});
+			return rows;
+		}
+		return this.ctx.storage.sql.exec(sql, ...params).toArray();
+	}
+
+	private syncEncodedMessages(compactedUpTo: number): Uint8Array[] {
+		if (this.encodedFrom !== compactedUpTo) {
+			this.encodedMsgs = [];
+			this.encodedFrom = compactedUpTo;
+		}
+		const offset = this.encodedFrom + this.encodedMsgs.length;
+		const rows = this.ctx.storage.sql
+			.exec<{ name: string; payload: string }>(
+				"SELECT name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT -1 OFFSET ?",
+				offset,
+			)
+			.toArray();
+		for (const r of rows) {
+			const b = encodeEventAsOpenAiBytes(r.name, r.payload);
+			if (b) this.encodedMsgs.push(b);
+		}
+		return this.encodedMsgs;
+	}
+
+	private async runFetch(url: string, body: string | ReadableStream<Uint8Array>): Promise<string> {
+		const isLocal = url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost");
+		const apiKey = this.env.OPENAI_API_KEY || (isLocal ? "local" : "");
+		if (!apiKey) {
+			return JSON.stringify({ kind: "http", status: 401, body: "OPENAI_API_KEY secret is not configured on this Worker" });
+		}
+		try {
+			const resp = await fetch(url, {
+				method: "POST",
+				signal: AbortSignal.timeout(this.modelTimeoutMs),
+				headers: {
+					"content-type": "application/json",
+					authorization: `Bearer ${apiKey}`,
+				},
+				body,
+			});
+			return JSON.stringify({ kind: "http", status: resp.status, body: await resp.text() });
+		} catch (err) {
+			const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+			return JSON.stringify({
+				kind: "http",
+				status: isTimeout ? 504 : 0,
+				body: err instanceof Error ? err.message : String(err),
+			});
 		}
 	}
 
-	protected eventCount(): number {
-		return this.ctx.storage.sql
-			.exec<{ c: number }>("SELECT COUNT(*) AS c FROM events")
-			.one().c;
-	}
-
-	protected describeThread(eventType?: string, limit = DEFAULT_DESCRIBE_LIMIT) {
-		const rows = eventType
-			? this.ctx.storage.sql
-					.exec(
-						"SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events WHERE name = ? GROUP BY port, name ORDER BY count DESC LIMIT ?",
-						eventType,
-						limit,
-					)
-					.toArray()
-			: this.ctx.storage.sql
-					.exec(
-						"SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events GROUP BY port, name ORDER BY count DESC LIMIT ?",
-						limit,
-					)
-					.toArray();
-		return {
-			columns: ["seq", "port", "name", "payload", "settle_seq", "settle_atom", "settle_port"],
-			event_types: rows,
-		};
-	}
-
-	protected searchThread(opts: {
-		query: string;
-		event_type?: string;
-		from_seq?: number;
-		through_seq?: number;
-		limit?: number;
-	}) {
-		const from = opts.from_seq ?? 0;
-		const through = opts.through_seq ?? Number.MAX_SAFE_INTEGER;
-		const limit = opts.limit ?? DEFAULT_SEARCH_LIMIT;
-		const rows = opts.event_type
-			? this.ctx.storage.sql
-					.exec(
-						"SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
-						opts.query,
-						from,
-						through,
-						opts.event_type,
-						limit,
-					)
-					.toArray()
-			: this.ctx.storage.sql
-					.exec(
-						"SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
-						opts.query,
-						from,
-						through,
-						limit,
-					)
-					.toArray();
-		return { matches: rows };
-	}
-
-	protected queryThread(opts: { sql: string; max_rows?: number; max_bytes?: number }) {
-		const trimmed = opts.sql.trim();
-		if (!/^(?:SELECT|WITH)\b/i.test(trimmed)) {
-			throw new Error("threads.query only permits read-only SELECT / WITH statements");
+	protected async drive(initialReq: Record<string, unknown>): Promise<Response> {
+		if (initialReq.kind === "delete") {
+			this.encodedMsgs = [];
+			this.encodedFrom = -1;
 		}
-		const maxRows = opts.max_rows ?? DEFAULT_QUERY_MAX_ROWS;
-		const maxBytes = opts.max_bytes ?? DEFAULT_QUERY_MAX_BYTES;
-		const all = this.ctx.storage.sql.exec(trimmed).toArray();
-		const rows: unknown[] = [];
-		let bytes = 2;
-		let truncated = false;
-		for (const row of all) {
-			if (rows.length >= maxRows) {
-				truncated = true;
-				break;
+		let session: Uint8Array = new Uint8Array(0);
+		let input = JSON.stringify({
+			now_ms: Date.now(),
+			now_iso: new Date().toISOString(),
+			model: this.env.OPENAI_MODEL || "gpt-4o-mini",
+			base_url: this.env.OPENAI_BASE_URL || "https://api.openai.com/v1",
+			...initialReq,
+		});
+
+		for (let step = 0; step < 256; step++) {
+			const next = this.wasmDrive(session, input);
+			session = next.session;
+			const io = next.io;
+
+			if (io.op === "respond") {
+				return new Response(io.body, {
+					status: io.status,
+					headers: {
+						"content-type": "application/json",
+						"x-wasm-memory-bytes": String(this.ex.memory.buffer.byteLength),
+					},
+				});
 			}
-			const encoded = JSON.stringify(row);
-			if (bytes + encoded.length + 1 > maxBytes && rows.length > 0) {
-				truncated = true;
-				break;
+			if (io.op === "sql") {
+				try {
+					const rows = this.execSql(io.sql, io.params ?? [], io.fts);
+					input = JSON.stringify({ kind: "sql", rows_json: JSON.stringify(rows) });
+				} catch (err) {
+					input = JSON.stringify({
+						kind: "sql_err",
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
+			} else if (io.op === "fetch") {
+				input = await this.runFetch(io.url, io.body);
+			} else if (io.op === "fetch_chat") {
+				const msgs = this.syncEncodedMessages(io.compacted_up_to);
+				const head = enc.encode(
+					`{"model":${JSON.stringify(io.model)},"messages":[${JSON.stringify({ role: "system", content: io.system })}`,
+				);
+				const sumBytes = io.summary
+					? enc.encode(JSON.stringify({ role: "system", content: `Conversation summary: ${io.summary}` }))
+					: null;
+				const tail = enc.encode(`],"tools":${JSON.stringify(io.tools)}}`);
+				const count = msgs.length;
+				const body = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(head);
+						if (sumBytes) {
+							controller.enqueue(COMMA_BYTES);
+							controller.enqueue(sumBytes);
+						}
+						for (let i = 0; i < count; i++) {
+							controller.enqueue(COMMA_BYTES);
+							controller.enqueue(msgs[i]!);
+						}
+						controller.enqueue(tail);
+						controller.close();
+					},
+				});
+				input = await this.runFetch(io.url, body);
+			} else if (io.op === "tool") {
+				const output = await this.handleTool(io.name, io.arg);
+				input = JSON.stringify({ kind: "tool", body: output });
+			} else if (io.op === "alarm") {
+				if (io.at_ms !== null) {
+					await this.ctx.storage.setAlarm(io.at_ms);
+				} else {
+					await this.ctx.storage.deleteAlarm();
+				}
+				input = JSON.stringify({ kind: "ok" });
 			}
-			rows.push(row);
-			bytes += encoded.length + 1;
 		}
-		return { rows, row_count: rows.length, total_rows: all.length, truncated };
+		return Response.json({ error: "host io limit exceeded", kind: "internal" }, { status: 500 });
 	}
 
-	protected async clearState() {
-		this.ctx.storage.sql.exec("DELETE FROM events; DELETE FROM checkpoints; INSERT INTO events_fts(events_fts) VALUES('rebuild');");
-		this.cp = new Uint8Array(0);
-		this.messages = [];
-		await this.ctx.storage.deleteAlarm();
+	protected async handleTool(name: string, _arg: string): Promise<string> {
+		return `unknown tool: ${name}`;
 	}
+
+	async call<T = unknown>(kind: string, payload: Record<string, unknown> = {}): Promise<T> {
+		const resp = await this.drive({ kind, ...payload });
+		const data = (await resp.json()) as T;
+		if (!resp.ok) {
+			const msg =
+				typeof data === "object" && data !== null && "error" in data
+					? String((data as { error: unknown }).error)
+					: `actor call "${kind}" failed with status ${resp.status}`;
+			throw new Error(msg);
+		}
+		return data;
+	}
+
+	override async alarm(): Promise<void> {
+		await this.drive({ kind: "alarm" });
+	}
+
+	override async fetch(request: Request): Promise<Response> {
+		try {
+			const url = new URL(request.url);
+			if (request.method === "GET" && url.pathname.endsWith("/history")) {
+				const limit = Number(url.searchParams.get("limit")) || 0;
+				return await this.drive({ kind: "history", limit });
+			}
+			if (request.method === "DELETE") {
+				return await this.drive({ kind: "delete" });
+			}
+			if (request.method === "POST") {
+				let body: Record<string, unknown>;
+				try {
+					body = (await request.json()) as Record<string, unknown>;
+				} catch {
+					return Response.json({ error: "invalid JSON body", kind: "invalid_request" }, { status: 400 });
+				}
+				const action = url.pathname.split("/").filter(Boolean).pop() ?? "message";
+				return await this.drive({ kind: action, ...body });
+			}
+			return Response.json({ error: "not found" }, { status: 404 });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return Response.json({ error: msg, kind: "internal" }, { status: 500 });
+		}
+	}
+}
+
+export const DEFAULT_ACTOR_BINDING = "ACTORS";
+export const DEFAULT_ACTOR_PREFIX = "/v1/actors";
+
+export interface HostOptions {
+	binding?: string;
+	prefix?: string;
+}
+
+/**
+ * host wraps a compiled Blood actor WebAssembly module as a Cloudflare Worker
+ * exporting a SQLite-backed Durable Object class (`ActorObject`) and a `fetch` handler.
+ * Use `export default worker` for standalone HTTP hosting, or export only `ActorObject`
+ * and invoke it via native Cloudflare DO RPC (`stub.call(kind, payload)`).
+ */
+export function host(wasmModule: WebAssembly.Module, options: HostOptions = {}) {
+	const binding = options.binding ?? DEFAULT_ACTOR_BINDING;
+	const cleanPrefix = (options.prefix ?? DEFAULT_ACTOR_PREFIX).replace(/\/+$/, "");
+	const re = new RegExp(`^${cleanPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/([^/]+)(/.*)?$`);
+
+	class ActorObject<E extends TardigradeEnv = TardigradeEnv> extends TardigradeDO<E> {
+		static override wasm = wasmModule;
+	}
+
+	return {
+		ActorObject,
+		async fetch(request: Request, env: Record<string, unknown>): Promise<Response> {
+			try {
+				const url = new URL(request.url);
+				if (url.pathname === "/health" || url.pathname === "/") {
+					return Response.json({ ok: true, runtime: "tardigrade-blood-wasm-do", prefix: cleanPrefix });
+				}
+				const match = url.pathname.match(re);
+				if (match) {
+					const ns = env[binding] as DurableObjectNamespace | undefined;
+					if (!ns) return Response.json({ error: `missing binding: ${binding}` }, { status: 500 });
+					return await ns.getByName(match[1]!).fetch(request);
+				}
+				return Response.json({ error: "not found" }, { status: 404 });
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return Response.json({ error: msg, kind: "internal" }, { status: 500 });
+			}
+		},
+	};
 }

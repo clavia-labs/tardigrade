@@ -1,0 +1,770 @@
+namespace tardigrade.wasm
+
+// Wasm-native HostIo state machine for Tardigrade Durable Objects.
+// Blood Wasm owns the reactive agent Graph, OpenAI codec,
+// threads query SQL, compaction, and tool routing.
+// The JS host is a thin transport shell executing: sql, fetch, fetch_chat, alarm, respond.
+
+pub const DEFAULT_SYSTEM_PROMPT: str = "You are a concise durable agent running on Tardigrade (Blood Wasm + Cloudflare Durable Objects). Use tools when helpful."
+
+pub const DEFAULT_TOOLS_JSON: str = "[{\"type\":\"function\",\"function\":{\"name\":\"threads_describe\",\"description\":\"Inspect event types, counts, and seq ranges in this thread's EventLog.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"event_type\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_search\",\"description\":\"Run an FTS5 full-text search over this thread's EventLog.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"through_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_query\",\"description\":\"Execute a read-only SQL SELECT over this thread's events table.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}}}]"
+
+pub const DEFAULT_MAX_ROUNDS: u64 = 16
+pub const DEFAULT_HISTORY_LIMIT: u64 = 100
+pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
+
+@derive(std.Json)
+priv struct DriveReq {
+    pub kind: str, // "message" | "history" | "delete" | "alarm"
+    @std.Json(default: true) pub text: str,
+    @std.Json(default: true) pub model: str,
+    @std.Json(default: true) pub base_url: str,
+    @std.Json(default: true) pub now_ms: u64,
+    @std.Json(default: true) pub now_iso: str,
+    @std.Json(default: true) pub limit: u64,
+    @std.Json(default: true) pub compact_max_messages: u64,
+    @std.Json(default: true) pub compact_keep_recent: u64,
+}
+
+@derive(std.Json)
+priv struct HostReply {
+    pub kind: str, // "sql" | "sql_err" | "http" | "tool" | "ok"
+    @std.Json(default: true) pub rows_json: str,
+    @std.Json(default: true) pub status: u16,
+    @std.Json(default: true) pub body: str,
+    @std.Json(default: true) pub error: str,
+}
+
+@derive(std.Json)
+priv struct SqlEventRow {
+    @std.Json(default: true) pub seq: u64,
+    @std.Json(default: true) pub port: str,
+    @std.Json(default: true) pub name: str,
+    @std.Json(default: true) pub payload: str,
+}
+
+@derive(std.Json)
+priv struct SqlCheckpointRow {
+    @std.Json(default: true) pub payload: str,
+}
+
+@derive(std.Json)
+priv struct SqlCountRow {
+    @std.Json(default: true) pub c: u64,
+}
+
+@derive(bind.Pack)
+priv struct ExecutedTool {
+    pub name: str,
+    pub arg: str,
+    pub output: str,
+}
+
+@derive(Copy, Eq, bind.Pack)
+priv enum Phase {
+    LoadCheckpoint,
+    WaitPersist,
+    WaitCompactRows,
+    WaitCompactHttp,
+    WaitModelHttp,
+    WaitToolSql,
+    WaitToolHost,
+    WaitToolPersist,
+    WaitFinalAlarm,
+    WaitFinalCount,
+    WaitHistoryRows,
+    WaitHistoryCount,
+    WaitDeleteSql,
+    WaitDeleteAlarm,
+    WaitErrorAlarm,
+    Done,
+}
+
+@derive(bind.Pack)
+priv struct Session {
+    pub phase: Phase,
+    pub is_alarm: bool,
+    pub text: str,
+    pub model: str,
+    pub base_url: str,
+    pub now_ms: u64,
+    pub now_iso: str,
+    pub history_limit: u64,
+    pub compact_max: u64,
+    pub compact_keep: u64,
+    pub rounds: u64,
+    pub compacted: bool,
+    pub compacted_up_to: u64,
+    pub message_count: u64,
+    pub summary: str,
+    pub cp: buf<u8>,
+    pub active_eff_seq: u64,
+    pub active_eff_atom: str,
+    pub active_eff_port: str,
+    pub active_eff_tag: str,
+    pub pending_tools: Vec<tardigrade.agent.ToolCall>,
+    pub tool_idx: u64,
+    pub tool_eff_seqs: Vec<u64>,
+    pub tool_eff_atoms: Vec<str>,
+    pub tool_eff_ports: Vec<str>,
+    pub current_tool_output: str,
+    pub executed_tools: Vec<ExecutedTool>,
+    pub last_reply: str,
+    pub compact_target: u64,
+    pub err_status: u16,
+    pub err_body: str,
+    pub history_json: str,
+}
+
+priv fn empty_session() -> Session {
+    Session {
+        phase: Phase.LoadCheckpoint,
+        is_alarm: false,
+        text: "",
+        model: "gpt-4o-mini",
+        base_url: "https://api.openai.com/v1",
+        now_ms: 0,
+        now_iso: "",
+        history_limit: DEFAULT_HISTORY_LIMIT,
+        compact_max: tardigrade.agent.DEFAULT_MAX_MESSAGES,
+        compact_keep: tardigrade.agent.DEFAULT_KEEP_RECENT,
+        rounds: 0,
+        compacted: false,
+        compacted_up_to: 0,
+        message_count: 0,
+        summary: "",
+        cp: std.buf.new<u8>(),
+        active_eff_seq: 0,
+        active_eff_atom: "",
+        active_eff_port: "",
+        active_eff_tag: "",
+        pending_tools: Vec.new<tardigrade.agent.ToolCall>(),
+        tool_idx: 0,
+        tool_eff_seqs: Vec.new<u64>(),
+        tool_eff_atoms: Vec.new<str>(),
+        tool_eff_ports: Vec.new<str>(),
+        current_tool_output: "",
+        executed_tools: Vec.new<ExecutedTool>(),
+        last_reply: "",
+        compact_target: 0,
+        err_status: 500,
+        err_body: "",
+        history_json: "[]",
+    }
+}
+
+priv fn op_sql(sql: str, params_json: str) -> str {
+    let sql_j = std.json.encode(sql)
+    "{\"op\":\"sql\",\"sql\":$sql_j,\"params\":$params_json}"
+}
+
+priv fn op_sql_fts(sql: str, params_json: str) -> str {
+    let sql_j = std.json.encode(sql)
+    "{\"op\":\"sql\",\"fts\":true,\"sql\":$sql_j,\"params\":$params_json}"
+}
+
+priv fn op_fetch(url: str, body: str) -> str {
+    let url_j = std.json.encode(url)
+    let body_j = std.json.encode(body)
+    "{\"op\":\"fetch\",\"url\":$url_j,\"body\":$body_j}"
+}
+
+priv fn op_fetch_chat(
+    url: str,
+    model: str,
+    system: str,
+    summary: str,
+    compacted_up_to: u64,
+    tools_json: str,
+) -> str {
+    let url_j = std.json.encode(url)
+    let model_j = std.json.encode(model)
+    let sys_j = std.json.encode(system)
+    let sum_j = std.json.encode(summary)
+    "{\"op\":\"fetch_chat\",\"url\":$url_j,\"model\":$model_j,\"system\":$sys_j,\"summary\":$sum_j,\"compacted_up_to\":$compacted_up_to,\"tools\":$tools_json}"
+}
+
+priv fn op_tool(id: str, name: str, arg: str) -> str {
+    let id_j = std.json.encode(id)
+    let name_j = std.json.encode(name)
+    let arg_j = std.json.encode(arg)
+    "{\"op\":\"tool\",\"id\":$id_j,\"name\":$name_j,\"arg\":$arg_j}"
+}
+
+priv fn op_alarm(at_ms: Option<u64>) -> str {
+    match at_ms {
+        .Some(ms) => "{\"op\":\"alarm\",\"at_ms\":$ms}",
+        .None => "{\"op\":\"alarm\",\"at_ms\":null}",
+    }
+}
+
+priv fn op_respond(status: u16, body: str) -> str {
+    let body_j = std.json.encode(body)
+    "{\"op\":\"respond\",\"status\":$status,\"body\":$body_j}"
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+priv fn build_persist_sql(rec: tardigrade.EventRecord, cp: [u8]) -> str {
+    let cp_b64: str = std.enc.base64_str(cp, std.enc.Base64.Standard)
+    let p_port = std.json.encode(rec.port)
+    let p_name = std.json.encode(rec.name)
+    let p_pay = std.json.encode(rec.payload)
+    let p_cp = std.json.encode(cp_b64)
+    match rec.settles {
+        .Some(pos) => {
+            let p_atom = std.json.encode(pos.atom)
+            let p_sport = std.json.encode(pos.port)
+            op_sql(
+                "INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?); INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)",
+                "[$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport,$p_cp]",
+            )
+        },
+        .None => {
+            op_sql(
+                "INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL); INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)",
+                "[$p_port,$p_name,$p_pay,$p_cp]",
+            )
+        },
+    }
+}
+
+priv fn sync_graph_meta(g: tardigrade.Graph, handles: tardigrade.agent.Atoms, mut sess: Session) {
+    let cp_out: tardigrade.Checkpoint = g.checkpoint()
+    let cp_bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(cp_out, mut cp_bytes)
+    sess.cp = move cp_bytes
+
+    sess.message_count = try {
+        let idx: tardigrade.agent.MessagesIndex = g.read(handles.messages)?
+        idx.count
+    } catch {
+        _ => sess.message_count,
+    }
+    let comp_opt: Option<tardigrade.agent.CompactionState> = try {
+        Option.Some(g.read(handles.compaction)?)
+    } catch {
+        _ => Option.None,
+    }
+    if comp_opt is .Some(c) {
+        sess.compacted_up_to = c.compacted_up_to
+        sess.summary = c.summary.clone()
+    }
+
+    let pending: Vec<tardigrade.PendingEffect> = g.pending_effects()
+    sess.active_eff_tag = ""
+    sess.tool_eff_seqs = Vec.new<u64>()
+    sess.tool_eff_atoms = Vec.new<str>()
+    sess.tool_eff_ports = Vec.new<str>()
+    if pending.len() > 0 {
+        sess.active_eff_seq = pending[0].pos.seq
+        sess.active_eff_atom = pending[0].pos.atom.clone()
+        sess.active_eff_port = pending[0].pos.port.clone()
+        sess.active_eff_tag = pending[0].name.clone()
+        for i in 0..pending.len() {
+            if pending[i].name == "tool" {
+                sess.tool_eff_seqs.push(pending[i].pos.seq)
+                sess.tool_eff_atoms.push(pending[i].pos.atom.clone())
+                sess.tool_eff_ports.push(pending[i].pos.port.clone())
+            }
+        }
+    }
+}
+
+priv fn advance_loop(mut sess: Session) -> str {
+    if sess.active_eff_tag == "" || sess.rounds >= DEFAULT_MAX_ROUNDS {
+        sess.phase = Phase.WaitFinalAlarm
+        let alarm_at: Option<u64> = if sess.active_eff_tag != "" {
+            Option.Some(sess.now_ms + DEFAULT_WATCHDOG_LEASE_MS)
+        } else {
+            Option.None
+        }
+        return op_alarm(alarm_at)
+    }
+
+    sess.rounds = sess.rounds + 1
+
+    if sess.active_eff_tag == "compact" {
+        sess.phase = Phase.WaitCompactRows
+        return op_sql(
+            "SELECT seq, port, name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT -1 OFFSET ?",
+            "[${sess.compacted_up_to}]",
+        )
+    }
+
+    if sess.active_eff_tag == "model" {
+        sess.phase = Phase.WaitModelHttp
+        return op_fetch_chat(
+            "${sess.base_url}/chat/completions",
+            sess.model,
+            DEFAULT_SYSTEM_PROMPT,
+            sess.summary,
+            sess.compacted_up_to,
+            DEFAULT_TOOLS_JSON,
+        )
+    }
+
+    if sess.active_eff_tag == "tool" && sess.tool_eff_ports.len() > 0 {
+        sess.tool_idx = 0
+        return dispatch_current_tool(mut sess)
+    }
+
+    sess.phase = Phase.WaitFinalAlarm
+    op_alarm(Option.None)
+}
+
+priv fn find_tool_call(sess: Session, port: str) -> tardigrade.agent.ToolCall {
+    for i in 0..sess.pending_tools.len() {
+        if sess.pending_tools[i].id == port {
+            return sess.pending_tools[i].clone()
+        }
+    }
+    tardigrade.agent.ToolCall { id: port.clone(), name: "unknown_tool", arg: "{}" }
+}
+
+priv fn finish_tool_output(mut sess: Session, raw_output: str) -> str {
+    sess.current_tool_output = raw_output.clone()
+    settle_current_tool(mut sess)
+}
+
+priv fn settle_current_tool(mut sess: Session) -> str {
+    let idx: u64 = sess.tool_idx
+    let port: str = sess.tool_eff_ports[idx].clone()
+    let tc = find_tool_call(sess, port)
+    sess.executed_tools.push(ExecutedTool {
+        name: tc.name.clone(),
+        arg: tc.arg.clone(),
+        output: sess.current_tool_output.clone(),
+    })
+
+    let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
+    let pos = tardigrade.EffectPos {
+        seq: sess.tool_eff_seqs[idx],
+        atom: sess.tool_eff_atoms[idx].clone(),
+        port: move port,
+    }
+    let rec = g.settle(pos, handles.messages, tardigrade.agent.Event.ToolReturned {
+        call_id: tc.id.clone(),
+        output: sess.current_tool_output.clone(),
+    })
+    sync_graph_meta(g, handles, mut sess)
+    sess.phase = Phase.WaitToolPersist
+    build_persist_sql(rec, sess.cp.view_of())
+}
+
+priv fn is_readonly_sql(sql: str) -> bool {
+    let i: u64 = 0
+    while i < sql.len() && (sql.byte(i) == 32u8 || sql.byte(i) == 9u8 || sql.byte(i) == 10u8 || sql.byte(i) == 13u8) {
+        i = i + 1
+    }
+    let rem: str = sql[i..sql.len()]
+    if rem.len() >= 6 {
+        let h6: str = rem[0..6]
+        if h6 == "SELECT" || h6 == "select" || h6 == "Select" { return true }
+    }
+    if rem.len() >= 4 {
+        let h4: str = rem[0..4]
+        if h4 == "WITH" || h4 == "with" || h4 == "With" { return true }
+    }
+    false
+}
+
+priv fn dispatch_current_tool(mut sess: Session) -> str {
+    let port: str = sess.tool_eff_ports[sess.tool_idx].clone()
+    let tc = find_tool_call(sess, port)
+    let raw_arg: str = if tc.arg == "" { "{}" } else { tc.arg.clone() }
+
+    if tc.name == "threads_describe" {
+        let parsed: Option<tardigrade.libraries.DescribeReq> = try {
+            Option.Some(std.json.decode<tardigrade.libraries.DescribeReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let limit: u64 = match parsed {
+            .Some(r) => r.limit ?? tardigrade.libraries.DEFAULT_DESCRIBE_LIMIT,
+            .None => tardigrade.libraries.DEFAULT_DESCRIBE_LIMIT,
+        }
+        let ev_type: Option<str> = match parsed {
+            .Some(r) => r.event_type,
+            .None => Option.None,
+        }
+        sess.phase = Phase.WaitToolSql
+        sess.current_tool_output = "threads_describe"
+        return match ev_type {
+            .Some(t) => {
+                let tj = std.json.encode(t)
+                op_sql(
+                    "SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events WHERE name = ? GROUP BY port, name ORDER BY count DESC LIMIT ?",
+                    "[$tj,$limit]",
+                )
+            },
+            .None => op_sql(
+                "SELECT port, name, COUNT(*) AS count, MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events GROUP BY port, name ORDER BY count DESC LIMIT ?",
+                "[$limit]",
+            ),
+        }
+    }
+    if tc.name == "threads_search" {
+        let parsed: Option<tardigrade.libraries.SearchReq> = try {
+            Option.Some(std.json.decode<tardigrade.libraries.SearchReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let .Some(r) = parsed else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid threads_search args\"}")
+        }
+        let from_seq: u64 = r.from_seq ?? 0
+        let through_seq: u64 = r.through_seq ?? 9_000_000_000_000_000_000
+        let limit: u64 = r.limit ?? tardigrade.libraries.DEFAULT_SEARCH_LIMIT
+        let qj = std.json.encode(r.query)
+        sess.phase = Phase.WaitToolSql
+        sess.current_tool_output = "threads_search"
+        return match r.event_type {
+            .Some(t) => {
+                let tj = std.json.encode(t)
+                op_sql_fts(
+                    "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? AND e.name = ? ORDER BY rank ASC LIMIT ?",
+                    "[$qj,$from_seq,$through_seq,$tj,$limit]",
+                )
+            },
+            .None => op_sql_fts(
+                "SELECT e.seq, e.port, e.name, e.payload, bm25(events_fts) AS rank FROM events_fts JOIN events e ON e.seq = events_fts.rowid WHERE events_fts MATCH ? AND e.seq >= ? AND e.seq <= ? ORDER BY rank ASC LIMIT ?",
+                "[$qj,$from_seq,$through_seq,$limit]",
+            ),
+        }
+    }
+    if tc.name == "threads_query" {
+        let parsed: Option<tardigrade.libraries.QueryReq> = try {
+            Option.Some(std.json.decode<tardigrade.libraries.QueryReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let .Some(r) = parsed else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid threads_query args\"}")
+        }
+        if !is_readonly_sql(r.sql) {
+            return finish_tool_output(mut sess, "{\"error\":\"threads.query only permits read-only SELECT / WITH statements\"}")
+        }
+        sess.phase = Phase.WaitToolSql
+        sess.current_tool_output = "threads_query"
+        return op_sql(r.sql, "[]")
+    }
+    sess.phase = Phase.WaitToolHost
+    op_tool(tc.id, tc.name, raw_arg)
+}
+
+priv fn rows_to_event_records(rows_json: str) -> Vec<tardigrade.EventRecord> {
+    let parsed: Option<Vec<SqlEventRow>> = try {
+        Option.Some(std.json.decode<Vec<SqlEventRow>>(rows_json)?)
+    } catch { _ => Option.None }
+    let out: Vec<tardigrade.EventRecord> = Vec.new<tardigrade.EventRecord>()
+    if parsed is .Some(rows) {
+        for i in 0..rows.len() {
+            out.push(tardigrade.EventRecord {
+                port: rows[i].port.clone(),
+                name: rows[i].name.clone(),
+                payload: rows[i].payload.clone(),
+                settles: Option.None,
+            })
+        }
+    }
+    out
+}
+
+priv fn fail_http(mut sess: Session, status: u16, body: str) -> str {
+    let err = classify_http_error(status, body)
+    let msg_j = std.json.encode(err.message)
+    sess.err_status = err.http_status
+    sess.err_body = "{\"error\":$msg_j,\"kind\":\"${err.kind}\",\"upstreamStatus\":$status,\"retryable\":${err.retryable},\"rounds\":${sess.rounds}}"
+    if !err.retryable {
+        sess.phase = Phase.WaitErrorAlarm
+        return op_alarm(Option.None)
+    }
+    sess.phase = Phase.Done
+    op_respond(sess.err_status, sess.err_body.clone())
+}
+
+priv fn format_executed_tools(tools: [ExecutedTool]) -> str {
+    let out: str = "["
+    for i in 0..tools.len() {
+        if i > 0 { out.push(",") }
+        let nj = std.json.encode(tools[i].name)
+        let aj = std.json.encode(tools[i].arg)
+        let oj = std.json.encode(tools[i].output)
+        out.push("{\"name\":$nj,\"arg\":$aj,\"output\":$oj}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn drive_step(mut sess: Session, input_str: str) -> str {
+    if sess.phase == Phase.LoadCheckpoint && sess.text == "" && !sess.is_alarm {
+        // Initial request entry
+        let req_opt: Option<DriveReq> = try {
+            Option.Some(std.json.decode<DriveReq>(input_str)?)
+        } catch { _ => Option.None }
+        let .Some(req) = req_opt else {
+            sess.phase = Phase.Done
+            return op_respond(400, "{\"error\":\"invalid request\",\"kind\":\"invalid_request\"}")
+        }
+        if req.model != "" { sess.model = req.model.clone() }
+        if req.base_url != "" { sess.base_url = strip_trailing_slash(req.base_url) }
+        sess.now_ms = req.now_ms
+        sess.now_iso = req.now_iso.clone()
+        if req.compact_max_messages > 0 { sess.compact_max = req.compact_max_messages }
+        if req.compact_keep_recent > 0 { sess.compact_keep = req.compact_keep_recent }
+        if req.limit > 0 { sess.history_limit = req.limit }
+
+        if req.kind == "delete" {
+            sess.phase = Phase.WaitDeleteSql
+            return op_sql("DELETE FROM events; DELETE FROM checkpoints;", "[]")
+        }
+        if req.kind == "history" {
+            sess.phase = Phase.WaitHistoryRows
+            return op_sql(
+                "SELECT seq, port, name, payload FROM (SELECT seq, port, name, payload FROM events WHERE port = 'messages' ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
+                "[${sess.history_limit}]",
+            )
+        }
+        if req.kind == "message" {
+            if req.text == "" {
+                sess.phase = Phase.Done
+                return op_respond(400, "{\"error\":\"missing text\",\"kind\":\"invalid_request\"}")
+            }
+            sess.text = req.text.clone()
+            sess.phase = Phase.LoadCheckpoint
+            return op_sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
+        }
+        if req.kind == "alarm" {
+            sess.is_alarm = true
+            sess.phase = Phase.LoadCheckpoint
+            return op_sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
+        }
+        sess.phase = Phase.Done
+        return op_respond(404, "{\"error\":\"not found\"}")
+    }
+
+    let reply_opt: Option<HostReply> = try {
+        Option.Some(std.json.decode<HostReply>(input_str)?)
+    } catch { _ => Option.None }
+    let .Some(hr) = reply_opt else {
+        sess.phase = Phase.Done
+        return op_respond(500, "{\"error\":\"invalid host reply\",\"kind\":\"internal\"}")
+    }
+
+    match sess.phase {
+        .LoadCheckpoint => {
+            let cp_rows: Option<Vec<SqlCheckpointRow>> = try {
+                Option.Some(std.json.decode<Vec<SqlCheckpointRow>>(hr.rows_json)?)
+            } catch { _ => Option.None }
+            if cp_rows is .Some(rows) {
+                if rows.len() > 0 && rows[0].payload != "" {
+                    let b: buf<u8> = std.buf.new<u8>()
+                    let ok: bool = try {
+                        let _ = std.enc.base64_decode(
+                            std.bytes.of_str(rows[0].payload).view_of(),
+                            std.enc.Base64.Standard,
+                            mut b,
+                        )?
+                        true
+                    } catch { _ => false }
+                    if ok {
+                        sess.cp = move b
+                    }
+                }
+            }
+            let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
+            if sess.is_alarm {
+                sync_graph_meta(g, handles, mut sess)
+                return advance_loop(mut sess)
+            }
+            let rec = g.send(handles.messages, tardigrade.agent.Event.MessageReceived { text: sess.text.clone() })
+            sync_graph_meta(g, handles, mut sess)
+            sess.phase = Phase.WaitPersist
+            build_persist_sql(rec, sess.cp.view_of())
+        },
+        .WaitPersist => advance_loop(mut sess),
+        .WaitCompactRows => {
+            let recs = rows_to_event_records(hr.rows_json)
+            let rel_target: u64 = if recs.len() > sess.compact_keep { recs.len() - sess.compact_keep } else { 0 }
+            let snapped: u64 = tardigrade.agent.snap_compaction_boundary(recs.view_of(), 0, rel_target)
+            sess.compact_target = sess.compacted_up_to + snapped
+            let slice = tardigrade.agent.decode_message_events(recs.view_of(), 0, snapped)
+            let body = build_openai_summarize_body(sess.model, sess.summary, slice.view_of())
+            sess.phase = Phase.WaitCompactHttp
+            op_fetch("${sess.base_url}/chat/completions", body)
+        },
+        .WaitCompactHttp => {
+            if hr.status < 200 || hr.status >= 300 {
+                return fail_http(mut sess, hr.status, hr.body)
+            }
+            let summary: str = match parse_openai_response(hr.body) {
+                .Some(r) => if r.text != "" { r.text } else { sess.summary.clone() },
+                .None => sess.summary.clone(),
+            }
+            let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
+            let pos = tardigrade.EffectPos {
+                seq: sess.active_eff_seq,
+                atom: sess.active_eff_atom.clone(),
+                port: sess.active_eff_port.clone(),
+            }
+            let rec = g.settle(pos, handles.compaction, tardigrade.agent.CompactionEvent.Compacted {
+                up_to: sess.compact_target,
+                summary: move summary,
+            })
+            sync_graph_meta(g, handles, mut sess)
+            sess.compacted = true
+            sess.phase = Phase.WaitPersist
+            build_persist_sql(rec, sess.cp.view_of())
+        },
+        .WaitModelHttp => {
+            if hr.status < 200 || hr.status >= 300 {
+                return fail_http(mut sess, hr.status, hr.body)
+            }
+            let reply = parse_openai_response(hr.body) ?? tardigrade.agent.ModelReply {
+                text: "",
+                tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
+            }
+            sess.last_reply = reply.text.clone()
+            sess.pending_tools = Vec.new<tardigrade.agent.ToolCall>()
+            for i in 0..reply.tool_calls.len() {
+                sess.pending_tools.push(reply.tool_calls[i].clone())
+            }
+            let (g, handles) = restore_graph(sess.cp.view_of(), sess.compact_max, sess.compact_keep)
+            let pos = tardigrade.EffectPos {
+                seq: sess.active_eff_seq,
+                atom: sess.active_eff_atom.clone(),
+                port: sess.active_eff_port.clone(),
+            }
+            let rec = g.settle(pos, handles.messages, tardigrade.agent.Event.ModelReturned {
+                text: move reply.text,
+                tool_calls: move reply.tool_calls,
+            })
+            sync_graph_meta(g, handles, mut sess)
+            sess.phase = Phase.WaitPersist
+            build_persist_sql(rec, sess.cp.view_of())
+        },
+        .WaitToolSql => {
+            if hr.kind == "sql_err" {
+                let ej = std.json.encode(hr.error)
+                return finish_tool_output(mut sess, "{\"error\":$ej}")
+            }
+            if sess.current_tool_output == "threads_describe" {
+                let out = "{\"columns\":[\"seq\",\"port\",\"name\",\"payload\",\"settle_seq\",\"settle_atom\",\"settle_port\"],\"event_types\":${hr.rows_json}}"
+                return finish_tool_output(mut sess, out)
+            }
+            if sess.current_tool_output == "threads_search" {
+                let out = "{\"matches\":${hr.rows_json}}"
+                return finish_tool_output(mut sess, out)
+            }
+            if sess.current_tool_output == "threads_query" {
+                let out = "{\"rows\":${hr.rows_json}}"
+                return finish_tool_output(mut sess, out)
+            }
+            finish_tool_output(mut sess, sess.current_tool_output.clone())
+        },
+        .WaitToolHost => finish_tool_output(mut sess, hr.body),
+        .WaitToolPersist => {
+            if sess.tool_idx + 1 < sess.tool_eff_ports.len() {
+                sess.tool_idx = sess.tool_idx + 1
+                return dispatch_current_tool(mut sess)
+            }
+            advance_loop(mut sess)
+        },
+        .WaitFinalAlarm => {
+            sess.phase = Phase.WaitFinalCount
+            op_sql("SELECT COUNT(*) AS c FROM events", "[]")
+        },
+        .WaitFinalCount => {
+            let count_opt: Option<Vec<SqlCountRow>> = try {
+                Option.Some(std.json.decode<Vec<SqlCountRow>>(hr.rows_json)?)
+            } catch { _ => Option.None }
+            let ev_count: u64 = match count_opt {
+                .Some(r) => if r.len() > 0 { r[0].c } else { 0 },
+                .None => 0,
+            }
+            let reply_j = std.json.encode(sess.last_reply)
+            let tools_j = format_executed_tools(sess.executed_tools.view_of())
+            let cp_len: u64 = sess.cp.len()
+            sess.phase = Phase.Done
+            op_respond(
+                200,
+                "{\"reply\":$reply_j,\"rounds\":${sess.rounds},\"compacted\":${sess.compacted},\"compactedUpTo\":${sess.compacted_up_to},\"events\":$ev_count,\"checkpointBytes\":$cp_len,\"toolCalls\":$tools_j}",
+            )
+        },
+        .WaitHistoryRows => {
+            let recs = rows_to_event_records(hr.rows_json)
+            let msgs = tardigrade.agent.decode_message_events(recs.view_of(), 0, recs.len())
+            let arr: str = "["
+            for i in 0..msgs.len() {
+                if i > 0 { arr.push(",") }
+                arr.push(encode_openai_message(msgs[i].clone()))
+            }
+            arr.push("]")
+            sess.history_json = move arr
+            sess.phase = Phase.WaitHistoryCount
+            op_sql("SELECT COUNT(*) AS c FROM events", "[]")
+        },
+        .WaitHistoryCount => {
+            let count_opt: Option<Vec<SqlCountRow>> = try {
+                Option.Some(std.json.decode<Vec<SqlCountRow>>(hr.rows_json)?)
+            } catch { _ => Option.None }
+            let ev_count: u64 = match count_opt {
+                .Some(r) => if r.len() > 0 { r[0].c } else { 0 },
+                .None => 0,
+            }
+            sess.phase = Phase.Done
+            op_respond(200, "{\"events\":$ev_count,\"messages\":${sess.history_json}}")
+        },
+        .WaitDeleteSql => {
+            sess.phase = Phase.WaitDeleteAlarm
+            op_alarm(Option.None)
+        },
+        .WaitDeleteAlarm => {
+            sess.phase = Phase.Done
+            op_respond(200, "{\"ok\":true,\"cleared\":true}")
+        },
+        .WaitErrorAlarm => {
+            sess.phase = Phase.Done
+            op_respond(sess.err_status, sess.err_body.clone())
+        },
+        .Done => op_respond(200, "{\"ok\":true}"),
+    }
+}
+
+/// tdg_drive advances the Wasm-native HostIo state machine by one step.
+/// Wire output: [next_session_bytes: lp][op_json: lp]
+@export("tdg_drive")
+pub fn tdg_drive(
+    sess_in: [u8],
+    input_json: [u8],
+    mut out: [u8],
+    mut needed: u64,
+) -> i32 {
+    let sess: Session = if sess_in.len() > 0 {
+        let s_opt: Option<Session> = try {
+            let r: bind.Reader = bind.reader(sess_in)?
+            Option.Some(bind.Pack.unpack(sess_in, mut r)?)
+        } catch {
+            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+        }
+        match s_opt {
+            .Some(s) => move s,
+            .None => empty_session(),
+        }
+    } else {
+        empty_session()
+    }
+
+    let input_str: str = std.text.from_utf8(input_json.to_vec()) ?? "{}"
+    let op_json: str = drive_step(mut sess, input_str)
+
+    let next_sess_bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(sess, mut next_sess_bytes)
+
+    let wire: buf<u8> = std.buf.new<u8>()
+    push_bytes_lp(mut wire, next_sess_bytes.view_of())
+    push_str_lp(mut wire, op_json)
+
+    copy_out(wire.view_of(), mut out, mut needed)
+}
