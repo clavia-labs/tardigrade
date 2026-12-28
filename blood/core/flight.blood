@@ -113,12 +113,28 @@ pub fn run_under_cancel<R>(
     move source: std.tasks.CancelSource,
     body: || -> R,
 ) -> R needs { std.tasks.Tasks } {
+    run_under_cancel_timeout(move source, 0u64, body)
+}
+
+/// run_under_cancel_timeout executes `body` inside a Blood task scope wired to `source` and an
+/// optional in-memory deadline `timeout_ms` (`0` disables the timeout). One watcher task parks
+/// with zero CPU until either `source.cancel()` fires or `timeout_ms` elapses.
+@inline
+pub fn run_under_cancel_timeout<R>(
+    move source: std.tasks.CancelSource,
+    timeout_ms: u64,
+    body: || -> R,
+) -> R needs { std.tasks.Tasks } {
     defer std.tasks.CancelSource.close(move source)
     scope {
         let scope_tok: std.tasks.CancelToken = std.tasks.scope_token()
         let watcher = fork {
             let src_tok: std.tasks.CancelToken = source.token()
-            src_tok.wait()
+            if timeout_ms > 0u64 {
+                let _ = src_tok.wait_timeout(timeout_ms * 1_000_000u64)
+            } else {
+                src_tok.wait()
+            }
             scope_tok.cancel()
         }
         let res: R = body()

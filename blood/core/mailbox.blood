@@ -13,11 +13,13 @@ pub enum Inbox<Cmd> {
 pub struct LoopConfig {
     pub checkpoint_on_idle: bool = true,
     pub watchdog_lease_ms: u64 = DEFAULT_WATCHDOG_LEASE_MS,
+    pub effect_timeout_ms: u64 = 0,
 }
 
 priv linear struct WorkItem {
     pending: PendingEffect,
     source: std.tasks.CancelSource,
+    timeout_ms: u64,
 }
 
 priv linear struct WorkerEntry {
@@ -26,13 +28,13 @@ priv linear struct WorkerEntry {
 }
 
 priv fn drop_work_item(move item: WorkItem) {
-    let WorkItem { pending: _, source } = move item
+    let WorkItem { pending: _, source, timeout_ms: _ } = move item
     std.tasks.CancelSource.close(move source)
 }
 
 priv fn release_work_ch(move ch: std.sync.Channel<WorkItem>) {
     ch.close_drain(|move item: WorkItem| {
-        let WorkItem { pending: _, source } = move item
+        let WorkItem { pending: _, source, timeout_ms: _ } = move item
         std.tasks.CancelSource.close(move source)
     })
 }
@@ -79,9 +81,9 @@ priv fn run_one_effect<Cmd: std.Portable + std.Shareable>(
 ) needs { std.tasks.Tasks, Effects } {
     let item_res = try { work_ch.recv()? }
     if move item_res is .Ok(item) {
-        let WorkItem { pending, source } = move item
+        let WorkItem { pending, source, timeout_ms } = move item
         let done_pos: EffectPosition = pending.pos.clone()
-        let outcome: EffectOutcome = run_under_cancel(move source, || {
+        let outcome: EffectOutcome = run_under_cancel_timeout(move source, timeout_ms, || {
             Effects.run(pending)
         })
         let _ = inbox.send(Inbox.EffectDone {
@@ -135,6 +137,7 @@ pub fn Actor.run_loop<A, Cmd: std.Portable + std.Shareable>(
                             payload: p.payload.clone(),
                         },
                         source: move worker_src,
+                        timeout_ms: cfg.effect_timeout_ms,
                     })
                     match move sent {
                         .Ok => {

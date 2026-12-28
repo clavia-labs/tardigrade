@@ -57,6 +57,7 @@ interface StepWire {
 }
 
 const DEFAULT_WATCHDOG_LEASE_MS = 60_000;
+const DEFAULT_MODEL_TIMEOUT_MS = 120_000;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -219,6 +220,7 @@ export class AgentDO extends DurableObject<Env> {
 	private cp: Uint8Array = new Uint8Array(0);
 	private messages: StoredMessage[] = [];
 	private hydrated = false;
+	private inFlight = false;
 	private outCap = 131072;
 	private outPtr = 0;
 	private neededPtr = 0;
@@ -357,7 +359,37 @@ export class AgentDO extends DurableObject<Env> {
 
 	override async alarm(): Promise<void> {
 		this.ensureHydrated();
-		// Watchdog wake: if the DO was evicted mid-turn, clear stale alarm once hydrated and idle.
+		if (this.inFlight) {
+			// Healthy long-running turn: renew watchdog lease without interrupting in-flight work.
+			await this.ctx.storage.setAlarm(Date.now() + DEFAULT_WATCHDOG_LEASE_MS);
+			return;
+		}
+		// Recovered after eviction/crash: if last persisted turn is waiting on model, resume it.
+		const last = this.messages[this.messages.length - 1];
+		if (last && (last.role === "user" || last.role === "tool")) {
+			this.inFlight = true;
+			try {
+				await this.ctx.storage.setAlarm(Date.now() + DEFAULT_WATCHDOG_LEASE_MS);
+				const reply = await this.callOpenAi();
+				const asstMsg: StoredMessage = {
+					role: "assistant",
+					text: reply.text,
+					tool_calls: reply.tool_calls,
+				};
+				this.messages.push(asstMsg);
+				const step = this.wasmStep({
+					kind: "model",
+					text: reply.text,
+					tool_calls: reply.tool_calls,
+				});
+				this.cp = step.cp;
+				this.persist(step.rec, asstMsg);
+				await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
+			} finally {
+				this.inFlight = false;
+			}
+			return;
+		}
 		await this.ctx.storage.deleteAlarm();
 	}
 
@@ -412,6 +444,7 @@ export class AgentDO extends DurableObject<Env> {
 
 		const resp = await fetch(`${baseUrl}/chat/completions`, {
 			method: "POST",
+			signal: AbortSignal.timeout(DEFAULT_MODEL_TIMEOUT_MS),
 			headers: {
 				"content-type": "application/json",
 				authorization: `Bearer ${apiKey}`,
@@ -499,62 +532,67 @@ export class AgentDO extends DurableObject<Env> {
 			const executedTools: Array<{ name: string; arg: string; output: string }> = [];
 			let lastToolCalls: ToolCall[] = [];
 
-			for (let r = 0; r < 16 && step.pending.length > 0; r++) {
-				rounds++;
-				const pending = step.pending;
-				if (pending[0]?.tag === "model") {
-					const eff = pending[0];
-					const reply = await this.callOpenAi(body.model, body.base_url);
-					lastToolCalls = reply.tool_calls;
-					const asstMsg: StoredMessage = {
-						role: "assistant",
-						text: reply.text,
-						tool_calls: reply.tool_calls,
-					};
-					this.messages.push(asstMsg);
-					step = this.wasmStep({
-						kind: "model",
-						text: reply.text,
-						tool_calls: reply.tool_calls,
-						has_settle: true,
-						settle_seq: eff.seq,
-						settle_atom: eff.atom,
-						settle_port: eff.port,
-					});
-					this.cp = step.cp;
-					this.persist(step.rec, asstMsg);
-					await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
-				} else {
-					for (const eff of pending) {
-						if (eff.tag !== "tool") continue;
-						const tc =
-							lastToolCalls.find((c) => c.id === eff.port) ?? {
-								id: eff.port,
-								name: "unknown_tool",
-								arg: "{}",
-							};
-						const output = this.runTool(tc);
-						executedTools.push({ name: tc.name, arg: tc.arg, output });
-						const toolMsg: StoredMessage = {
-							role: "tool",
-							call_id: tc.id,
-							output,
+			this.inFlight = true;
+			try {
+				for (let r = 0; r < 16 && step.pending.length > 0; r++) {
+					rounds++;
+					const pending = step.pending;
+					if (pending[0]?.tag === "model") {
+						const eff = pending[0];
+						const reply = await this.callOpenAi(body.model, body.base_url);
+						lastToolCalls = reply.tool_calls;
+						const asstMsg: StoredMessage = {
+							role: "assistant",
+							text: reply.text,
+							tool_calls: reply.tool_calls,
 						};
-						this.messages.push(toolMsg);
+						this.messages.push(asstMsg);
 						step = this.wasmStep({
-							kind: "tool",
-							call_id: tc.id,
-							text: output,
+							kind: "model",
+							text: reply.text,
+							tool_calls: reply.tool_calls,
 							has_settle: true,
 							settle_seq: eff.seq,
 							settle_atom: eff.atom,
 							settle_port: eff.port,
 						});
 						this.cp = step.cp;
-						this.persist(step.rec, toolMsg);
+						this.persist(step.rec, asstMsg);
 						await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
+					} else {
+						for (const eff of pending) {
+							if (eff.tag !== "tool") continue;
+							const tc =
+								lastToolCalls.find((c) => c.id === eff.port) ?? {
+									id: eff.port,
+									name: "unknown_tool",
+									arg: "{}",
+								};
+							const output = this.runTool(tc);
+							executedTools.push({ name: tc.name, arg: tc.arg, output });
+							const toolMsg: StoredMessage = {
+								role: "tool",
+								call_id: tc.id,
+								output,
+							};
+							this.messages.push(toolMsg);
+							step = this.wasmStep({
+								kind: "tool",
+								call_id: tc.id,
+								text: output,
+								has_settle: true,
+								settle_seq: eff.seq,
+								settle_atom: eff.atom,
+								settle_port: eff.port,
+							});
+							this.cp = step.cp;
+							this.persist(step.rec, toolMsg);
+							await this.syncAlarm(step.pending.length > 0, step.nextAlarmMs);
+						}
 					}
 				}
+			} finally {
+				this.inFlight = false;
 			}
 
 			const lastMsg = this.messages[this.messages.length - 1];
