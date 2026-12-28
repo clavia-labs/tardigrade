@@ -1,10 +1,13 @@
 namespace tardigrade.agent
 
-/// DEFAULT_MAX_MESSAGES is the default uncompacted message count before compaction triggers.
-pub const DEFAULT_MAX_MESSAGES: u64 = 12
+/// DEFAULT_CONTEXT_WINDOW_TOKENS is the default model context window in tokens when not explicitly configured.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000
 
-/// DEFAULT_KEEP_RECENT is the default number of recent messages retained verbatim after compaction.
-pub const DEFAULT_KEEP_RECENT: u64 = 4
+/// DEFAULT_COMPACT_AT_PERCENT is the default context window fill percentage that triggers compaction.
+pub const DEFAULT_COMPACT_AT_PERCENT: u64 = 80
+
+/// DEFAULT_COMPACT_TO_PERCENT is the default context window fill percentage retained verbatim after compaction.
+pub const DEFAULT_COMPACT_TO_PERCENT: u64 = 50
 
 /// DEFAULT_CHARS_PER_TOKEN is the default UTF-8 byte-to-token heuristic for prompt projection caps.
 pub const DEFAULT_CHARS_PER_TOKEN: u64 = 4
@@ -29,11 +32,34 @@ pub struct ToolDef {
     pub parameters_json: str = DEFAULT_TOOL_PARAMETERS_JSON,
 }
 
-/// Compaction controls when and how conversation history is summarized.
+/// Compaction controls when and how conversation history is summarized relative to the model's context window.
+/// Setting compact_at_percent to 0 disables automatic compaction.
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct Compaction {
-    pub max_messages: u64 = DEFAULT_MAX_MESSAGES,
-    pub keep_recent: u64 = DEFAULT_KEEP_RECENT,
+    pub compact_at_percent: u64 = DEFAULT_COMPACT_AT_PERCENT,
+    pub compact_to_percent: u64 = DEFAULT_COMPACT_TO_PERCENT,
+    pub chars_per_token: u64 = DEFAULT_CHARS_PER_TOKEN,
+}
+
+/// ModelInfo carries the active model identifier and context window size.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct ModelInfo {
+    pub model: str,
+    pub context_window_tokens: u64,
+}
+
+/// ModelEvent records durable model configuration changes on port "model".
+@derive(Eq, Show, std.Json, bind.Pack)
+pub enum ModelEvent {
+    ModelConfigured { info: ModelInfo },
+}
+
+impl tardigrade.Event for ModelEvent {
+    fn name(ev: ModelEvent) -> str {
+        match ev {
+            .ModelConfigured { .. } => "ModelConfigured",
+        }
+    }
 }
 
 /// ClipStrategy selects which ends of an oversized message survive prompt projection.
@@ -85,11 +111,23 @@ pub enum TurnError {
     Cancelled,
 }
 
+/// ModelUsage records provider-reported token counts for a single model call.
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub struct ModelUsage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+}
+
 /// MessagesIndex is a constant-size durable summary of the "messages" event stream.
 /// Full message bodies stay in EventLog and are loaded only when building an LLM prompt.
 @derive(Eq, Show, bind.Pack)
 pub struct MessagesIndex {
     pub count: u64,
+    pub total_bytes: u64 = 0,
+    pub user_turns: u64 = 0,
+    pub anchor_input_tokens: u64 = 0,
+    pub anchor_total_bytes: u64 = 0,
+    pub anchor_count: u64 = 0,
     pub last_role: MessageRole,
     pub last_text: str,
     pub last_has_tools: bool,
@@ -148,6 +186,7 @@ pub enum Event {
         text: str,
         tool_calls: Vec<ToolCall>,
         reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
+        usage: Option<ModelUsage> = Option.None,
     },
     ToolReturned { call_id: str, output: str },
     TurnCancelled,
@@ -165,17 +204,26 @@ impl tardigrade.Event for Event {
     }
 }
 
-/// CompactionState tracks the durable rolling summary and message watermark.
+/// CompactionState tracks the durable rolling summary, message watermark, compacted bytes, and compacted turns.
 @derive(Eq, Show, std.Json, bind.Pack)
 pub struct CompactionState {
     pub compacted_up_to: u64,
+    pub compacted_bytes: u64 = 0,
+    pub compacted_turns: u64 = 0,
+    pub settled_at_count: u64 = 0,
     pub summary: str,
 }
 
 /// CompactionEvent updates CompactionState when a summarize effect settles.
 @derive(Eq, Show, std.Json, bind.Pack)
 pub enum CompactionEvent {
-    Compacted { up_to: u64, summary: str },
+    Compacted {
+        up_to: u64,
+        compacted_bytes: u64 = 0,
+        compacted_turns: u64 = 0,
+        settled_at_count: u64 = 0,
+        summary: str,
+    },
 }
 
 impl tardigrade.Event for CompactionEvent {
@@ -191,6 +239,7 @@ pub struct ModelReply {
     pub text: str,
     pub tool_calls: Vec<ToolCall>,
     pub reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
+    pub usage: Option<ModelUsage> = Option.None,
 }
 
 /// ModelErrorKind classifies provider and transport failures for retry and error handling.

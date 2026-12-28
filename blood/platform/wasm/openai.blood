@@ -26,9 +26,16 @@ priv struct OaiRespChoice {
 }
 
 @derive(std.Json)
+priv struct OaiRespUsage {
+    @std.Json(default: true) prompt_tokens: Option<u64>,
+    @std.Json(default: true) completion_tokens: Option<u64>,
+}
+
+@derive(std.Json)
 priv struct OaiResp {
     @std.Json(default: true) id: Option<str>,
     @std.Json(default: true) choices: Vec<OaiRespChoice>,
+    @std.Json(default: true) usage: Option<OaiRespUsage>,
 }
 
 pub struct ParsedModelError {
@@ -249,5 +256,12 @@ pub fn parse_openai_response(body: str) -> Option<tardigrade.agent.ModelReply> {
             calls.push(tardigrade.agent.ToolCall { id, name, arg })
         }
     }
-    Option.Some(tardigrade.agent.ModelReply { text, tool_calls: move calls })
+    let usage: Option<tardigrade.agent.ModelUsage> = match resp.usage {
+        .Some(u) => Option.Some(tardigrade.agent.ModelUsage {
+            input_tokens: u.prompt_tokens ?? 0,
+            output_tokens: u.completion_tokens ?? 0,
+        }),
+        .None => Option.None,
+    }
+    Option.Some(tardigrade.agent.ModelReply { text, tool_calls: move calls, usage })
 }

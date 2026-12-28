@@ -1,13 +1,75 @@
 namespace tardigrade.agent
 
+/// DEFAULT_IMAGE_BYTE_ESTIMATE is the estimated prompt byte weight per non-text content part (~1200 tokens at 4 chars/token).
+pub const DEFAULT_IMAGE_BYTE_ESTIMATE: u64 = 4_800
+
+/// estimate_event_bytes returns the bounded prompt byte weight of one message Event.
+/// User and tool payloads are capped at the default projection limits so clipped outputs do not over-count.
+pub fn estimate_event_bytes(ev: Event) -> u64 {
+    let user_cap: u64 = DEFAULT_USER_MESSAGE_TOKEN_LIMIT * DEFAULT_CHARS_PER_TOKEN
+    let tool_cap: u64 = DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT * DEFAULT_CHARS_PER_TOKEN
+    match ev {
+        .MessageReceived { text } => {
+            if text.len() > user_cap { user_cap } else { text.len() }
+        },
+        .UserPartsReceived { parts } => {
+            let sum: u64 = 0
+            for i in 0..parts.len() {
+                match parts[i] {
+                    .Text { text } => {
+                        let tlen: u64 = if text.len() > user_cap { user_cap } else { text.len() }
+                        sum = sum + tlen
+                    },
+                    .ImageUrl { .. } | .File { .. } => {
+                        sum = sum + DEFAULT_IMAGE_BYTE_ESTIMATE
+                    },
+                }
+            }
+            sum
+        },
+        .ModelReturned { text, tool_calls, .. } => {
+            let sum: u64 = text.len()
+            for i in 0..tool_calls.len() {
+                sum = sum + tool_calls[i].name.len() + tool_calls[i].arg.len()
+            }
+            sum
+        },
+        .ToolReturned { output, .. } => {
+            if output.len() > tool_cap { tool_cap } else { output.len() }
+        },
+        .TurnCancelled => 0,
+    }
+}
+
+/// estimate_record_bytes decodes one EventRecord payload and returns its estimated prompt byte weight.
+pub fn estimate_record_bytes(rec: tardigrade.EventRecord) -> u64 {
+    let ev_opt: Option<Event> = try {
+        Option.Some(std.json.decode<Event>(rec.payload)?)
+    } catch {
+        _ => Option.None,
+    }
+    match ev_opt {
+        .Some(ev) => estimate_event_bytes(ev),
+        .None => 0,
+    }
+}
+
 /// MessagesIndexReducer tracks O(1) message metadata directly from the "messages" event stream.
 pub struct MessagesIndexReducer {}
 
 impl tardigrade.Reduce<MessagesIndex, Event> for MessagesIndexReducer {
     fn reduce(idx: MessagesIndex, ev: Event) -> MessagesIndex {
+        let added: u64 = estimate_event_bytes(ev.clone())
+        let next_count: u64 = idx.count + 1
+        let next_bytes: u64 = idx.total_bytes + added
         match ev {
             .MessageReceived { text } => MessagesIndex {
-                count: idx.count + 1,
+                count: next_count,
+                total_bytes: next_bytes,
+                user_turns: idx.user_turns + 1,
+                anchor_input_tokens: idx.anchor_input_tokens,
+                anchor_total_bytes: idx.anchor_total_bytes,
+                anchor_count: idx.anchor_count,
                 last_role: MessageRole.User,
                 last_text: text.clone(),
                 last_has_tools: false,
@@ -21,26 +83,56 @@ impl tardigrade.Reduce<MessagesIndex, Event> for MessagesIndexReducer {
                     }
                 }
                 MessagesIndex {
-                    count: idx.count + 1,
+                    count: next_count,
+                    total_bytes: next_bytes,
+                    user_turns: idx.user_turns + 1,
+                    anchor_input_tokens: idx.anchor_input_tokens,
+                    anchor_total_bytes: idx.anchor_total_bytes,
+                    anchor_count: idx.anchor_count,
                     last_role: MessageRole.User,
                     last_text: move first_text,
                     last_has_tools: false,
                 }
             },
-            .ModelReturned { text, tool_calls, .. } => MessagesIndex {
-                count: idx.count + 1,
-                last_role: MessageRole.Assistant,
-                last_text: text.clone(),
-                last_has_tools: tool_calls.len() > 0,
+            .ModelReturned { text, tool_calls, usage, .. } => {
+                let (anc_toks, anc_bytes, anc_cnt): (u64, u64, u64) = match usage {
+                    .Some(u) => if u.input_tokens > 0 {
+                        (u.input_tokens, next_bytes, next_count)
+                    } else {
+                        (idx.anchor_input_tokens, idx.anchor_total_bytes, idx.anchor_count)
+                    },
+                    .None => (idx.anchor_input_tokens, idx.anchor_total_bytes, idx.anchor_count),
+                }
+                MessagesIndex {
+                    count: next_count,
+                    total_bytes: next_bytes,
+                    user_turns: idx.user_turns,
+                    anchor_input_tokens: anc_toks,
+                    anchor_total_bytes: anc_bytes,
+                    anchor_count: anc_cnt,
+                    last_role: MessageRole.Assistant,
+                    last_text: text.clone(),
+                    last_has_tools: tool_calls.len() > 0,
+                }
             },
             .ToolReturned { output, .. } => MessagesIndex {
-                count: idx.count + 1,
+                count: next_count,
+                total_bytes: next_bytes,
+                user_turns: idx.user_turns,
+                anchor_input_tokens: idx.anchor_input_tokens,
+                anchor_total_bytes: idx.anchor_total_bytes,
+                anchor_count: idx.anchor_count,
                 last_role: MessageRole.Tool,
                 last_text: output.clone(),
                 last_has_tools: false,
             },
             .TurnCancelled => MessagesIndex {
-                count: idx.count + 1,
+                count: next_count,
+                total_bytes: next_bytes,
+                user_turns: idx.user_turns,
+                anchor_input_tokens: idx.anchor_input_tokens,
+                anchor_total_bytes: idx.anchor_total_bytes,
+                anchor_count: idx.anchor_count,
                 last_role: MessageRole.Cancelled,
                 last_text: "",
                 last_has_tools: false,
@@ -57,6 +149,11 @@ pub fn messages_atom(
         "messages",
         MessagesIndex {
             count: 0,
+            total_bytes: 0,
+            user_turns: 0,
+            anchor_input_tokens: 0,
+            anchor_total_bytes: 0,
+            anchor_count: 0,
             last_role: MessageRole.Empty,
             last_text: "",
             last_has_tools: false,
@@ -94,7 +191,7 @@ pub fn decode_message_events(
                     pending_ids = Vec.new<str>()
                     out.push(Message.UserParts { parts: move parts })
                 },
-                .ModelReturned { text, tool_calls, reasoning } => {
+                .ModelReturned { text, tool_calls, reasoning, .. } => {
                     pending_ids = Vec.new<str>()
                     for j in 0..tool_calls.len() {
                         pending_ids.push(tool_calls[j].id.clone())
@@ -138,36 +235,58 @@ pub fn decode_message_events(
     out
 }
 
-/// snap_compaction_boundary adjusts `target` to a MessageReceived boundary in `(from, len]`
-/// so compaction never splits an assistant tool_calls turn from its ToolReturned results
-/// and the active tail always starts on a user message.
-pub fn snap_compaction_boundary(
+/// CompactionSplit holds the chosen turn-aligned split index, byte total, and user-turn count in `[from, up_to)`.
+pub struct CompactionSplit {
+    pub up_to: u64,
+    pub compacted_bytes: u64,
+    pub compacted_turns: u64,
+}
+
+/// select_compaction_boundary picks the earliest user-turn boundary in `(from, records.len())`
+/// whose retained tail `[up_to, len)` fits within `keep_bytes`, falling back to the latest
+/// valid user-turn boundary if the newest turn alone exceeds `keep_bytes`.
+/// Returns `up_to == from` when no later user-turn boundary exists.
+pub fn select_compaction_boundary(
     records: [tardigrade.EventRecord],
     from: u64,
-    target: u64,
-) -> u64 {
+    keep_bytes: u64,
+) -> CompactionSplit {
     let n: u64 = records.len()
-    let clamped: u64 = if target < n { target } else { n }
-    if clamped <= from {
-        return clamped
+    if from >= n {
+        return CompactionSplit { up_to: from, compacted_bytes: 0, compacted_turns: 0 }
     }
-    // Prefer walking backward to the nearest MessageReceived boundary above `from`.
-    let k: u64 = clamped
-    while k > from {
-        if k < n && (records[k].name == "MessageReceived" || records[k].name == "UserPartsReceived") {
-            return k
+    let prefix: Vec<u64> = Vec.new<u64>()
+    let turn_prefix: Vec<u64> = Vec.new<u64>()
+    let running: u64 = 0
+    let turns: u64 = 0
+    prefix.push(0)
+    turn_prefix.push(0)
+    for i in from..n {
+        running = running + estimate_record_bytes(records[i])
+        if records[i].name == "MessageReceived" || records[i].name == "UserPartsReceived" {
+            turns = turns + 1
         }
-        k = k - 1
+        prefix.push(running)
+        turn_prefix.push(turns)
     }
-    // If no boundary existed at or before `target`, walk forward to the next user message.
-    let f: u64 = clamped + 1
-    while f < n {
-        if records[f].name == "MessageReceived" || records[f].name == "UserPartsReceived" {
-            return f
+    let total: u64 = running
+
+    let chosen: u64 = from
+    let found_fit: bool = false
+    for k in (from + 1)..n {
+        if records[k].name == "MessageReceived" || records[k].name == "UserPartsReceived" {
+            let tail_bytes: u64 = total - prefix[k - from]
+            if !found_fit {
+                chosen = k
+                if tail_bytes <= keep_bytes {
+                    found_fit = true
+                }
+            }
         }
-        f = f + 1
     }
-    clamped
+    let compacted_bytes: u64 = if chosen > from { prefix[chosen - from] } else { 0 }
+    let compacted_turns: u64 = if chosen > from { turn_prefix[chosen - from] } else { 0 }
+    CompactionSplit { up_to: chosen, compacted_bytes, compacted_turns }
 }
 
 priv fn utf8_floor_boundary(s: str, pos: u64) -> u64 {

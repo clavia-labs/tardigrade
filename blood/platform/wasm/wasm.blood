@@ -7,16 +7,14 @@ namespace tardigrade.wasm
 
 priv fn build_wasm_agent(
     mut g: tardigrade.Graph,
-    max_messages: u64,
-    keep_recent: u64,
+    compact_at_percent: u64,
+    compact_to_percent: u64,
 ) -> tardigrade.agent.Atoms {
-    let eff_max: u64 = if max_messages > 0 { max_messages } else { tardigrade.agent.DEFAULT_MAX_MESSAGES }
-    let eff_keep: u64 = if keep_recent > 0 { keep_recent } else { tardigrade.agent.DEFAULT_KEEP_RECENT }
     tardigrade.agent.build_agent(mut g, tardigrade.agent.Program {
         system: DEFAULT_SYSTEM_PROMPT,
         compaction: tardigrade.agent.Compaction {
-            max_messages: eff_max,
-            keep_recent: eff_keep,
+            compact_at_percent,
+            compact_to_percent,
         },
     })
 }
@@ -59,8 +57,8 @@ pub struct StepInput {
     pub tool_arg: str = "",
     pub has_tool: bool = false,
     @std.Json(default: true) pub tool_calls: Vec<tardigrade.agent.ToolCall>,
-    pub compact_max_messages: u64 = 0,
-    pub compact_keep_recent: u64 = 0,
+    @std.Json(default: true) pub compact_at_percent: Option<u64>,
+    @std.Json(default: true) pub compact_to_percent: Option<u64>,
     pub settle_seq: u64 = 0,
     pub settle_atom: str = "",
     pub settle_port: str = "",
@@ -69,11 +67,11 @@ pub struct StepInput {
 
 priv fn restore_graph(
     cp_in: [u8],
-    max_messages: u64 = 0,
-    keep_recent: u64 = 0,
+    compact_at_percent: u64 = tardigrade.agent.DEFAULT_COMPACT_AT_PERCENT,
+    compact_to_percent: u64 = tardigrade.agent.DEFAULT_COMPACT_TO_PERCENT,
 ) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
     let g: tardigrade.Graph = tardigrade.Graph.new()
-    let handles: tardigrade.agent.Atoms = build_wasm_agent(mut g, max_messages, keep_recent)
+    let handles: tardigrade.agent.Atoms = build_wasm_agent(mut g, compact_at_percent, compact_to_percent)
     if cp_in.len() > 0 {
         let cp_opt: Option<tardigrade.Checkpoint> = try {
             let r: bind.Reader = bind.reader(cp_in)?
@@ -107,7 +105,9 @@ pub fn tdg_step(
     }
     let .Some(step) = step_opt else { return -2 }
 
-    let (g, handles) = restore_graph(cp_in, step.compact_max_messages, step.compact_keep_recent)
+    let at_pct: u64 = step.compact_at_percent ?? tardigrade.agent.DEFAULT_COMPACT_AT_PERCENT
+    let to_pct: u64 = step.compact_to_percent ?? tardigrade.agent.DEFAULT_COMPACT_TO_PERCENT
+    let (g, handles) = restore_graph(cp_in, at_pct, to_pct)
 
     let ev: tardigrade.agent.Event = if step.kind == "user" {
         tardigrade.agent.Event.MessageReceived { text: step.text.clone() }

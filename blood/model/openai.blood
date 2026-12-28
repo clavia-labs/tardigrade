@@ -3,6 +3,7 @@ namespace tardigrade.model
 /// OpenAiConfig configures an OpenAI-compatible /chat/completions provider.
 pub struct OpenAiConfig {
     pub model: str,
+    pub context_window_tokens: u64 = DEFAULT_OPENAI_CONTEXT_WINDOW,
     pub api_key: Option<str> = Option.None,
     pub base_url: str = DEFAULT_OPENAI_BASE_URL,
     pub max_tokens: Option<u64> = Option.None,
@@ -44,9 +45,16 @@ priv struct OpenAiRespChoice {
 }
 
 @derive(std.Json)
+priv struct OpenAiRespUsage {
+    @std.Json(default: true) prompt_tokens: Option<u64>,
+    @std.Json(default: true) completion_tokens: Option<u64>,
+}
+
+@derive(std.Json)
 priv struct OpenAiResp {
     @std.Json(default: true) id: Option<str>,
     @std.Json(default: true) choices: Vec<OpenAiRespChoice>,
+    @std.Json(default: true) usage: Option<OpenAiRespUsage>,
 }
 
 @derive(std.Json)
@@ -369,10 +377,18 @@ pub fn openai_parse_response(body: str) -> tardigrade.agent.ModelReply fails { t
             }
         }
     }
+    let usage: Option<tardigrade.agent.ModelUsage> = match resp.usage {
+        .Some(u) => Option.Some(tardigrade.agent.ModelUsage {
+            input_tokens: u.prompt_tokens ?? 0,
+            output_tokens: u.completion_tokens ?? 0,
+        }),
+        .None => Option.None,
+    }
     tardigrade.agent.ModelReply {
         text: move text,
         tool_calls: move tool_calls,
         reasoning: move reasoning,
+        usage,
     }
 }
 
@@ -494,6 +510,13 @@ pub fn openai_complete(
 pub layer OpenAiModel(cfg: OpenAiConfig): tardigrade.agent.Model
     needs { http.Client, tardigrade.services.ObjectStorage }
 {
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         openai_complete(cfg, messages)?
     }
@@ -831,6 +854,13 @@ pub fn openai_complete_stream(
 pub layer OpenAiStreamModel(cfg: OpenAiConfig): tardigrade.agent.Model
     needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
 {
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         openai_complete_stream(cfg, messages)?
     }

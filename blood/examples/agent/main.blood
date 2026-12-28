@@ -2,6 +2,13 @@ namespace agent
 
 // Stubbed Model and Tools layers so the example runs offline with zero API keys
 pub layer ModelStub: tardigrade.agent.Model {
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: "stub-travel",
+            context_window_tokens: 64,
+        }
+    }
+
     fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         let n: u64 = messages.len()
         if n == 0 {
@@ -47,14 +54,11 @@ pub layer ToolsStub: tardigrade.agent.Tools {
     }
 }
 
-// Agent program with a small compaction threshold so 2 turns exercise compaction
+// Agent program using default relative compaction thresholds (80% -> 50% of ModelStub's window)
 priv fn demo_agent() -> tardigrade.agent.Program {
     tardigrade.agent.Program {
         system: "You are a concise travel assistant.",
-        compaction: tardigrade.agent.Compaction {
-            max_messages: 5,
-            keep_recent: 2,
-        },
+        compaction: tardigrade.agent.Compaction {},
     }
 }
 

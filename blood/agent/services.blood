@@ -2,6 +2,7 @@ namespace tardigrade.agent
 
 /// Model is the shareable LLM capability used by infer and compact effects.
 pub shareable service Model {
+    fn info() -> ModelInfo
     fn complete(messages: Vec<Message>) -> ModelReply fails { ModelError }
     fn summarize(prior_summary: str, messages: Vec<Message>) -> str fails { ModelError }
 }
