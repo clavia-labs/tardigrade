@@ -1,0 +1,8 @@
+{
+  "name": "@tardigrade/blood-cloudflare",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "acorn": "^8.19.2"
+  }
+}

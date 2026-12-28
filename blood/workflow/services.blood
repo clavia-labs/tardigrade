@@ -1,0 +1,7 @@
+namespace tardigrade.workflow
+
+/// Sandbox executes a workflow script in a stateless isolate given settled CallResults.
+/// The isolate exposes only library proxies, sleep, signal, and clock.now so all I/O flows through EventLog.
+pub shareable service Sandbox {
+    fn run(req: RunScriptCmd) -> ScriptOutcome
+}

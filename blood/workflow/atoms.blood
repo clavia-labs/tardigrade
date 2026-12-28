@@ -1,0 +1,255 @@
+namespace tardigrade.workflow
+
+priv fn find_pending_method(calls: [Call], id: u64) -> Option<str> {
+    for i in 0..calls.len() {
+        if calls[i].id == id {
+            return Option.Some(calls[i].method.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn remove_pending_call(calls: [Call], id: u64) -> Vec<Call> {
+    let out: Vec<Call> = Vec.new<Call>()
+    for i in 0..calls.len() {
+        if calls[i].id != id {
+            out.push(calls[i].clone())
+        }
+    }
+    out
+}
+
+priv fn list_contains_str(items: [str], target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_first_matching_signal(buffered: [Signal], wanted: [str]) -> Option<u64> {
+    for i in 0..buffered.len() {
+        if list_contains_str(wanted, buffered[i].name) {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn remove_signal_at(signals: [Signal], idx: u64) -> Vec<Signal> {
+    let out: Vec<Signal> = Vec.new<Signal>()
+    for i in 0..signals.len() {
+        if i != idx {
+            out.push(signals[i].clone())
+        }
+    }
+    out
+}
+
+priv fn looks_like_json(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let b: u8 = s.byte(0)
+    b == 123 || b == 91 || b == 34 || b == 116 || b == 102 || b == 110 || b == 45 || (b >= 48 && b <= 57)
+}
+
+priv fn encode_signal_result(name: str, payload: str) -> str {
+    let encoded_name: str = std.json.encode(name)
+    let body: str = if payload == "" {
+        "null"
+    } else if looks_like_json(payload) {
+        payload.clone()
+    } else {
+        std.json.encode(payload)
+    }
+    "{\"kind\":\"signal\",\"name\":$encoded_name,\"payload\":$body}"
+}
+
+/// WorkflowReducer folds workflow Events into durable State.
+pub struct WorkflowReducer {}
+
+impl tardigrade.Reduce<State, Event> for WorkflowReducer {
+    fn reduce(st: State, ev: Event) -> State {
+        let next: State = st.clone()
+        match ev {
+            .WorkflowStarted { script, input } => {
+                // Preserves buffered_signals so signals delivered before WorkflowStarted are not lost.
+                next.status = Status.Running
+                next.script = script.clone()
+                next.input = input.clone()
+                next.results = Vec.new<CallResult>()
+                next.pending_calls = Vec.new<Call>()
+                next.pending_wait = Option.None
+                next.output = ""
+                next.error = ""
+            },
+            .MethodCalled { calls } => {
+                if next.status is .Running {
+                    for i in 0..calls.len() {
+                        next.pending_calls.push(calls[i].clone())
+                    }
+                }
+            },
+            .MethodReturned { id, output } => {
+                if find_pending_method(next.pending_calls.view_of(), id) is .Some(method) {
+                    next.pending_calls = remove_pending_call(next.pending_calls.view_of(), id)
+                    next.results.push(CallResult {
+                        id,
+                        method: move method,
+                        outcome: CallOutcome.Ok { output: output.clone() },
+                    })
+                }
+            },
+            .MethodFailed { id, error } => {
+                if find_pending_method(next.pending_calls.view_of(), id) is .Some(method) {
+                    next.pending_calls = remove_pending_call(next.pending_calls.view_of(), id)
+                    next.results.push(CallResult {
+                        id,
+                        method: move method,
+                        outcome: CallOutcome.Err { error: error.clone() },
+                    })
+                }
+            },
+            .WaitStarted { id, signals, fire_at_ms } => {
+                if next.status is .Running {
+                    if find_first_matching_signal(next.buffered_signals.view_of(), signals.view_of()) is .Some(idx) {
+                        let sig_name: str = next.buffered_signals[idx].name.clone()
+                        let sig_payload: str = next.buffered_signals[idx].payload.clone()
+                        next.buffered_signals = remove_signal_at(next.buffered_signals.view_of(), idx)
+                        next.results.push(CallResult {
+                            id,
+                            method: "__wait",
+                            outcome: CallOutcome.Ok {
+                                output: encode_signal_result(sig_name, sig_payload),
+                            },
+                        })
+                    } else {
+                        next.status = Status.Waiting
+                        next.pending_wait = Option.Some(PendingWait {
+                            id,
+                            signals: signals.clone(),
+                            fire_at_ms,
+                        })
+                    }
+                }
+            },
+            .TimerFired { id } => {
+                if next.pending_wait.clone() is .Some(w) {
+                    if w.id == id {
+                        next.pending_wait = Option.None
+                        next.results.push(CallResult {
+                            id,
+                            method: "__wait",
+                            outcome: CallOutcome.Ok { output: "{\"kind\":\"timeout\"}" },
+                        })
+                        if next.status is .Waiting {
+                            next.status = Status.Running
+                        }
+                    }
+                }
+            },
+            .SignalReceived { name, payload } => {
+                let matched: bool = false
+                if next.pending_wait.clone() is .Some(w) {
+                    if list_contains_str(w.signals.view_of(), name) {
+                        next.pending_wait = Option.None
+                        next.results.push(CallResult {
+                            id: w.id,
+                            method: "__wait",
+                            outcome: CallOutcome.Ok {
+                                output: encode_signal_result(name, payload),
+                            },
+                        })
+                        if next.status is .Waiting {
+                            next.status = Status.Running
+                        }
+                        matched = true
+                    }
+                }
+                if !matched {
+                    next.buffered_signals.push(Signal {
+                        name: name.clone(),
+                        payload: payload.clone(),
+                    })
+                }
+            },
+            .WorkflowCompleted { output } => {
+                next.status = Status.Completed
+                next.pending_calls = Vec.new<Call>()
+                next.pending_wait = Option.None
+                next.output = output.clone()
+            },
+            .WorkflowFailed { error } => {
+                next.status = Status.Failed
+                next.pending_calls = Vec.new<Call>()
+                next.pending_wait = Option.None
+                next.error = error.clone()
+            },
+            .WorkflowCancelled => {
+                next.status = Status.Cancelled
+                next.pending_calls = Vec.new<Call>()
+                next.pending_wait = Option.None
+            },
+        }
+        move next
+    }
+}
+
+/// ScriptEffect proposes a deterministic script replay pass whenever the workflow is Running with no pending I/O.
+pub struct ScriptEffect {}
+
+impl tardigrade.Effect<State, Status> for ScriptEffect {
+    fn compute(st: State) -> tardigrade.Output<Status> {
+        let status: Status = st.status
+        if status is .Running
+            && st.pending_calls.len() == 0
+            && st.pending_wait is .None
+        {
+            let req = RunScriptCmd {
+                script: st.script.clone(),
+                input: st.input.clone(),
+                results: st.results.clone(),
+            }
+            tardigrade.Output.command(status, "run", req)
+        } else {
+            tardigrade.Output.view(status)
+        }
+    }
+}
+
+/// CallsEffect proposes one parallel CallMethodCmd per unsettled library call in `pending_calls`.
+pub struct CallsEffect {}
+
+impl tardigrade.Effect<State, u64> for CallsEffect {
+    fn compute(st: State) -> tardigrade.Output<u64> {
+        let count: u64 = st.pending_calls.len()
+        let cmds: Vec<tardigrade.Cmd> = Vec.new<tardigrade.Cmd>()
+        for i in 0..count {
+            let c = st.pending_calls[i]
+            let port: str = "${c.id}"
+            cmds.push(tardigrade.Cmd.of(port, CallMethodCmd { call: c.clone() }))
+        }
+        tardigrade.Output.commands(count, move cmds)
+    }
+}
+
+/// TimerEffect proposes a durable AlarmRequest whenever an active PendingWait includes a deadline.
+pub struct TimerEffect {}
+
+impl tardigrade.Effect<State, u64> for TimerEffect {
+    fn compute(st: State) -> tardigrade.Output<u64> {
+        if st.pending_wait is .Some(w) {
+            if w.fire_at_ms is .Some(ms) {
+                let port: str = "timer_${w.id}"
+                return tardigrade.Output.command(
+                    ms,
+                    port,
+                    tardigrade.AlarmRequest { fire_at_ms: ms },
+                )
+            }
+        }
+        tardigrade.Output.view(0)
+    }
+}

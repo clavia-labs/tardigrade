@@ -1,0 +1,192 @@
+namespace tardigrade.workflow
+
+/// Atoms bundles the workflow reducer state and its three effect atoms.
+pub struct Atoms {
+    pub state: tardigrade.State<State, Event>,
+    pub script: atoms.Atom<Status>,
+    pub calls: atoms.Atom<u64>,
+    pub timer: atoms.Atom<u64>,
+}
+
+/// build_workflow wires the workflow reducer and script, calls, and timer effect atoms.
+pub fn build_workflow(mut g: tardigrade.Graph) -> Atoms {
+    let state = g.reduce("workflow", State.initial(), WorkflowReducer {})
+    let script = g.effect("script", state, ScriptEffect {})
+    let calls = g.effect("calls", state, CallsEffect {})
+    let timer = g.effect("timer", state, TimerEffect {})
+    Atoms { state, script, calls, timer }
+}
+
+impl tardigrade.Program<Atoms> for Program {
+    fn build(_program: Program, mut g: tardigrade.Graph) -> Atoms {
+        build_workflow(mut g)
+    }
+}
+
+/// start appends WorkflowStarted to begin executing `script` with JSON `input`.
+pub fn start(
+    mut a: tardigrade.Actor<Atoms>,
+    script: str,
+    input: str,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.send(a.atoms.state, Event.WorkflowStarted {
+        script: script.clone(),
+        input: input.clone(),
+    })?
+}
+
+/// signal delivers an external named signal and JSON payload into the workflow.
+pub fn signal(
+    mut a: tardigrade.Actor<Atoms>,
+    name: str,
+    payload: str,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.send(a.atoms.state, Event.SignalReceived {
+        name: name.clone(),
+        payload: payload.clone(),
+    })?
+}
+
+/// cancel appends WorkflowCancelled, retracting all active script, method, and timer commands.
+pub fn cancel(
+    mut a: tardigrade.Actor<Atoms>,
+) -> ()
+    needs { tardigrade.services.EventLog }
+    fails { tardigrade.services.EventLogError }
+{
+    a.send(a.atoms.state, Event.WorkflowCancelled)?
+}
+
+priv fn invoke_call(call: Call) -> Event
+    needs { tardigrade.libraries.LibraryHost, tardigrade.services.Clock }
+{
+    if call.method == "clock.now" {
+        let now_ms: u64 = tardigrade.services.Clock.now_ms()
+        return Event.MethodReturned { id: call.id, output: "$now_ms" }
+    }
+    let split = tardigrade.libraries.split_qualified(call.method)
+    let .Some((library, method)) = split else {
+        return Event.MethodFailed {
+            id: call.id,
+            error: "invalid library method: ${call.method}",
+        }
+    }
+    let res = try {
+        tardigrade.libraries.LibraryHost.invoke(library, method, call.arg)?
+    }
+    match move res {
+        .Ok(output) => Event.MethodReturned { id: call.id, output: move output },
+        .Err(err) => {
+            let msg: str = match err {
+                .UnknownLibrary { name } => "unknown library: $name",
+                .UnknownMethod { library, method } => "unknown method: $library.$method",
+                .Failed { library: _, method: _, message } => message,
+            }
+            Event.MethodFailed { id: call.id, error: move msg }
+        },
+    }
+}
+
+priv fn parse_timer_id(port: str) -> Option<u64> {
+    if !port.starts_with("timer_") {
+        return Option.None
+    }
+    let suffix: str = port[6..port.len()].clone()
+    try {
+        Option.Some(std.num.parse_u64(suffix)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+priv fn execute_pending(p: tardigrade.PendingEffect) -> tardigrade.EffectOutcome
+    needs { Sandbox, tardigrade.libraries.LibraryHost, tardigrade.services.Clock }
+{
+    if p.name == "script" {
+        let req_opt: Option<RunScriptCmd> = try {
+            let r = bind.reader(p.payload.view_of())?
+            Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+        } catch {
+            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+        }
+        let .Some(req) = move req_opt else { return tardigrade.EffectOutcome.Ignore }
+        let ev: Event = match Sandbox.run(req) {
+            .Completed { output } => Event.WorkflowCompleted { output: move output },
+            .Failed { error } => Event.WorkflowFailed { error: move error },
+            .Calls { calls } => Event.MethodCalled { calls: move calls },
+            .Wait { id, signals, timeout_ms } => {
+                let fire_at_ms: Option<u64> = match timeout_ms {
+                    .Some(ms) => Option.Some(tardigrade.services.Clock.now_ms() + ms),
+                    .None => Option.None,
+                }
+                Event.WaitStarted { id, signals: move signals, fire_at_ms }
+            },
+        }
+        return tardigrade.EffectOutcome.event(p.pos, "workflow", ev)
+    }
+
+    if p.name == "method" {
+        let req_opt: Option<CallMethodCmd> = try {
+            let r = bind.reader(p.payload.view_of())?
+            Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+        } catch {
+            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+        }
+        let .Some(req) = move req_opt else { return tardigrade.EffectOutcome.Ignore }
+        let ev: Event = invoke_call(req.call)
+        return tardigrade.EffectOutcome.event(p.pos, "workflow", ev)
+    }
+
+    if p.name == "alarm" {
+        let req_opt: Option<tardigrade.AlarmRequest> = try {
+            let r = bind.reader(p.payload.view_of())?
+            Option.Some(bind.Pack.unpack(p.payload.view_of(), mut r)?)
+        } catch {
+            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+        }
+        let .Some(req) = req_opt else { return tardigrade.EffectOutcome.Ignore }
+        if tardigrade.services.Clock.now_ms() < req.fire_at_ms {
+            return tardigrade.EffectOutcome.Ignore
+        }
+        if parse_timer_id(p.pos.port) is .Some(id) {
+            return tardigrade.EffectOutcome.event(p.pos, "workflow", Event.TimerFired { id })
+        }
+        return tardigrade.EffectOutcome.Ignore
+    }
+
+    tardigrade.EffectOutcome.Ignore
+}
+
+/// Effects implements `tardigrade.Effects` for workflow commands ("script", "method", "alarm")
+/// so a workflow actor can run directly on `Actor.run_loop`.
+pub layer Effects: tardigrade.Effects
+    needs { Sandbox, tardigrade.libraries.LibraryHost, tardigrade.services.Clock }
+{
+    fn run(p: tardigrade.PendingEffect) -> tardigrade.EffectOutcome {
+        execute_pending(p)
+    }
+}
+
+/// run drains all ready workflow effects (script replays, parallel library calls, and due timers)
+/// until the workflow completes, fails, cancels, or pauses on a future timer or signal.
+pub fn run(
+    mut a: tardigrade.Actor<Atoms>,
+    max_rounds: u64 = tardigrade.DEFAULT_MAX_DRAIN_ROUNDS,
+) -> tardigrade.DrainReport
+    needs {
+        std.tasks.Tasks,
+        tardigrade.services.EventLog,
+        tardigrade.services.Clock,
+        Sandbox,
+        tardigrade.libraries.LibraryHost,
+    }
+    fails { tardigrade.services.EventLogError }
+{
+    a.drain(max_rounds, { p => execute_pending(p) })?
+}
