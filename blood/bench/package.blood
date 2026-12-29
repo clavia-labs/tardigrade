@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep { name: "tardigrade", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "tardigrade.agent", source: .Path { path: "../agent" }, caps: [] }
-        Dep { name: "tardigrade.platform.native", source: .Path { path: "../platform/native" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "tardigrade.platform.native", source: .Path { path: "../platform/native" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

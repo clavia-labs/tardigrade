@@ -45,18 +45,6 @@ pub fn trim_end_ws(s: str) -> str {
     if end == s.len() { s.clone() } else { s[0..end].clone() }
 }
 
-/// parse_retry_after parses an integer retry-after header value in seconds.
-pub fn parse_retry_after(headers: http.ClientHeaders) -> Option<u64> {
-    match headers.get("retry-after") {
-        .Some(raw) => try {
-            Option.Some(std.num.parse_u64(raw)?)
-        } catch {
-            _ => Option.None,
-        },
-        .None => Option.None,
-    }
-}
-
 /// contains_substr reports whether needle occurs inside haystack.
 pub fn contains_substr(haystack: str, needle: str) -> bool {
     try {
@@ -64,17 +52,6 @@ pub fn contains_substr(haystack: str, needle: str) -> bool {
         true
     } catch {
         _ => false,
-    }
-}
-
-/// first_header returns the first present header value from primary or fallback.
-pub fn first_header(headers: http.ClientHeaders, primary: str, fallback: str) -> Option<str> {
-    match headers.get(primary) {
-        .Some(v) => Option.Some(v.clone()),
-        .None => match headers.get(fallback) {
-            .Some(v) => Option.Some(v.clone()),
-            .None => Option.None,
-        },
     }
 }
 
@@ -212,35 +189,6 @@ pub fn build_summarize_messages(
     ]
 }
 
-/// map_transport_error converts an http.ClientError into a tardigrade.agent.ModelError.
-pub fn map_transport_error(provider: str, err: http.ClientError) -> tardigrade.agent.ModelError {
-    match err {
-        .Request { kind, .. } => {
-            let is_timeout: bool = kind is .Timeout { .. }
-            tardigrade.agent.ModelError {
-                provider: provider.clone(),
-                status: 0,
-                request_id: Option.None,
-                error_type: Option.None,
-                message: "$kind",
-                kind: if is_timeout {
-                    tardigrade.agent.ModelErrorKind.Timeout
-                } else {
-                    tardigrade.agent.ModelErrorKind.Transport
-                },
-            }
-        },
-        .Response { status, headers, kind, .. } => tardigrade.agent.ModelError {
-            provider: provider.clone(),
-            status,
-            request_id: first_header(headers, "x-request-id", "request-id"),
-            error_type: Option.None,
-            message: "$kind",
-            kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
-        },
-    }
-}
-
 /// classify_status maps an HTTP error status code and optional provider error metadata to ModelErrorKind.
 pub fn classify_status(
     status: u16,
@@ -274,73 +222,6 @@ pub fn classify_status(
         return tardigrade.agent.ModelErrorKind.Server
     }
     tardigrade.agent.ModelErrorKind.InvalidRequest
-}
-
-/// DEFAULT_MAX_ERROR_BODY_BYTES caps how many bytes are buffered from a non-2xx streaming response.
-pub const DEFAULT_MAX_ERROR_BODY_BYTES: u64 = 65_536
-
-/// read_body_bounded drains an open BodyHandle up to max_bytes into a Vec<u8>.
-pub fn read_body_bounded(
-    provider: str,
-    mut handle: http.BodyHandle,
-    max_bytes: u64,
-) -> Vec<u8>
-    needs { http.Client }
-    fails { tardigrade.agent.ModelError }
-{
-    let out: Vec<u8> = Vec.new<u8>()
-    loop {
-        if out.len() >= max_bytes {
-            break
-        }
-        let rem: u64 = max_bytes - out.len()
-        let ask: u64 = if rem < http.CLIENT_READ_CHUNK_BYTES { rem } else { http.CLIENT_READ_CHUNK_BYTES }
-        let chunk: http.ClientBodyChunk = try {
-            http.Client.read_body(mut handle, ask)?
-        } catch {
-            err => fail map_transport_error(provider, err),
-        }
-        let http.ClientBodyChunk { data, done } = move chunk
-        out.push_bytes(data.view_of())
-        if done {
-            break
-        }
-    }
-    out
-}
-
-/// open_post_stream opens a streaming POST request with JSON body and options.
-pub fn open_post_stream(
-    provider: str,
-    url: str,
-    move payload: str,
-    options: http.RequestOptions,
-) -> http.OpenedResponse
-    needs { http.Client }
-    fails { tardigrade.agent.ModelError }
-{
-    let req0 = http.ClientRequest {
-        method: http.Method.Post,
-        url: url.clone(),
-        body: http.ClientBody.Json { data: move payload },
-    }
-    let req: http.ClientRequest = try {
-        req0.with_options(options)?
-    } catch {
-        err => fail tardigrade.agent.ModelError {
-            provider: provider.clone(),
-            status: 0,
-            request_id: Option.None,
-            error_type: Option.None,
-            message: "invalid header: $err",
-            kind: tardigrade.agent.ModelErrorKind.InvalidRequest,
-        },
-    }
-    try {
-        http.Client.open(req)?
-    } catch {
-        err => fail map_transport_error(provider, err),
-    }
 }
 
 /// normalize_image_media_type maps wildcard "image/*" to "image/jpeg" (rejected by providers).

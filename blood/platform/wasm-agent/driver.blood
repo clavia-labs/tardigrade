@@ -267,10 +267,10 @@ priv fn op_fetch_prompt_buf(
     let prefix: str = "{\"model\":"
     prefix.push(std.json.encode(model))
     prefix.push(",\"messages\":[")
-    prefix.push(encode_openai_message(tardigrade.agent.Message.System { text: system.clone() }))
+    prefix.push(tardigrade.model.openai_encode_message(tardigrade.agent.Message.System { text: system.clone() }))
     if summary != "" {
         prefix.push(",")
-        prefix.push(encode_openai_message(tardigrade.agent.Message.System { text: "Conversation summary: $summary" }))
+        prefix.push(tardigrade.model.openai_encode_message(tardigrade.agent.Message.System { text: "Conversation summary: $summary" }))
     }
     let suffix: str = "],\"tools\":$tools_json}"
     let url_j = std.json.encode(url)
@@ -645,12 +645,52 @@ priv fn rows_to_event_records(rows_json: str) -> Vec<tardigrade.EventRecord> {
     out
 }
 
+priv fn build_summarize_body(
+    model: str,
+    prior_summary: str,
+    messages: Vec<tardigrade.agent.Message>,
+) -> str {
+    let prompt = tardigrade.model.build_summarize_messages(
+        tardigrade.model.DEFAULT_SUMMARIZE_SYSTEM,
+        prior_summary,
+        messages,
+    )
+    let out: str = "{\"model\":"
+    out.push(std.json.encode(model))
+    out.push(",\"messages\":[")
+    for i in 0..prompt.len() {
+        if i > 0 { out.push(",") }
+        out.push(tardigrade.model.openai_encode_message(prompt[i].clone()))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn parse_model_reply(body: str) -> Option<tardigrade.agent.ModelReply> {
+    try {
+        Option.Some(tardigrade.model.openai_parse_response(body)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
 priv fn fail_http(mut sess: Session, status: u16, body: str) -> str {
-    let err = classify_http_error(status, body)
+    let err = tardigrade.model.openai_parse_error_body(status, body)
+    let (kind_str, retryable, http_status): (str, bool, u16) = match err.kind {
+        .Transport => ("transport", true, 502),
+        .Timeout => ("timeout", true, 504),
+        .Auth => ("auth", false, 502),
+        .RateLimit { .. } => ("rate_limit", true, 502),
+        .QuotaExhausted => ("quota_exhausted", false, 502),
+        .Overloaded => ("overloaded", true, 502),
+        .Server => ("server", true, 502),
+        .InvalidResponse => ("invalid_response", false, 502),
+        .InvalidRequest => ("invalid_request", false, 400),
+    }
     let msg_j = std.json.encode(err.message)
-    sess.err_status = err.http_status
-    sess.err_body = "{\"error\":$msg_j,\"kind\":\"${err.kind}\",\"upstreamStatus\":$status,\"retryable\":${err.retryable},\"rounds\":${sess.rounds}}"
-    if !err.retryable {
+    sess.err_status = http_status
+    sess.err_body = "{\"error\":$msg_j,\"kind\":\"$kind_str\",\"upstreamStatus\":$status,\"retryable\":$retryable,\"rounds\":${sess.rounds}}"
+    if !retryable {
         sess.phase = Phase.WaitErrorAlarm
         return op_alarm(Option.None)
     }
@@ -790,7 +830,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             sess.compact_bytes_delta = split.compacted_bytes
             sess.compact_turns_delta = split.compacted_turns
             let slice = tardigrade.agent.decode_message_events(recs.view_of(), 0, split.up_to)
-            let body = build_openai_summarize_body(sess.model, sess.summary, slice.view_of())
+            let body = build_summarize_body(sess.model, sess.summary, slice)
             sess.phase = Phase.WaitCompactHttp
             op_fetch("${sess.base_url}/chat/completions", body)
         },
@@ -798,7 +838,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let summary: str = match parse_openai_response(hr.body) {
+            let summary: str = match parse_model_reply(hr.body) {
                 .Some(r) => if r.text != "" { r.text } else { sess.summary.clone() },
                 .None => sess.summary.clone(),
             }
@@ -856,7 +896,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             }
             let chunks: Vec<str> = Vec.new<str>()
             for i in 0..msgs.len() {
-                chunks.push(encode_openai_message(msgs[i].clone()))
+                chunks.push(tardigrade.model.openai_encode_message(msgs[i].clone()))
             }
             sess.phase = Phase.WaitModelBufAppend
             op_buf_append("prompt", chunks.view_of())
@@ -884,7 +924,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let reply = parse_openai_response(hr.body) ?? tardigrade.agent.ModelReply {
+            let reply = parse_model_reply(hr.body) ?? tardigrade.agent.ModelReply {
                 text: "",
                 tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
             }
@@ -1001,7 +1041,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             let arr: str = "["
             for i in 0..msgs.len() {
                 if i > 0 { arr.push(",") }
-                arr.push(encode_openai_message(msgs[i].clone()))
+                arr.push(tardigrade.model.openai_encode_message(msgs[i].clone()))
             }
             arr.push("]")
             sess.history_json = move arr
