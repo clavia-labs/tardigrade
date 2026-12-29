@@ -11,6 +11,7 @@ pub const DEFAULT_PROVIDER: str = "openai"
 pub const DEFAULT_OPENAI_MODEL: str = "gpt-4o-mini"
 pub const DEFAULT_ANTHROPIC_MODEL: str = "claude-sonnet-4-5-20250929"
 pub const DEFAULT_MAX_ROUNDS: u64 = 16
+pub const DEFAULT_MAX_SANDBOX_STEPS: u64 = 16
 pub const DEFAULT_HISTORY_LIMIT: u64 = 100
 pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
 pub const DEFAULT_HYDRATE_PAGE_SIZE: u64 = 50
@@ -85,7 +86,32 @@ priv fn normalize_provider(raw: str) -> str {
     }
 }
 
-priv fn all_tool_defs(custom: [tardigrade.agent.ToolDef]) -> Vec<tardigrade.agent.ToolDef> {
+priv fn all_tool_defs(custom: [tardigrade.agent.ToolDef], code_mode: bool = false) -> Vec<tardigrade.agent.ToolDef> {
+    if code_mode {
+        let desc: str = "Run an async JavaScript function in an isolated sandbox with access to these async library methods (pass a single JSON object argument and await each call):\n"
+        let tc = tardigrade.libraries.threads()
+        for i in 0..tc.methods.len() {
+            let m = tc.methods[i]
+            let pj: str = if m.parameters_json == "" { tardigrade.agent.DEFAULT_TOOL_PARAMETERS_JSON } else { m.parameters_json.clone() }
+            desc.push("- threads.${m.name}(args): ${m.description} | schema: $pj\n")
+        }
+        for i in 0..custom.len() {
+            let d = custom[i]
+            let pj: str = if d.parameters_json == "" { tardigrade.agent.DEFAULT_TOOL_PARAMETERS_JSON } else { d.parameters_json.clone() }
+            desc.push("- ${d.name}(args): ${d.description} | schema: $pj\n")
+        }
+        desc.push("Return the final value from your script (e.g. `const a = await calc.mul({ a: 2, b: 3 }); return a;`).")
+        let params: str = tardigrade.libraries.Schema.object()
+            .req_str("code", "Async JavaScript body or function calling the available library methods and returning a result.")
+            .finish()
+        return [
+            tardigrade.agent.ToolDef {
+                name: "execute",
+                description: move desc,
+                parameters_json: move params,
+            },
+        ]
+    }
     let out: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>()
     let tc = tardigrade.libraries.threads()
     for i in 0..tc.methods.len() {
@@ -105,6 +131,28 @@ priv fn all_tool_defs(custom: [tardigrade.agent.ToolDef]) -> Vec<tardigrade.agen
             description: d.description.clone(),
             parameters_json: move pj,
         })
+    }
+    out
+}
+
+priv fn library_namespaces(custom: [tardigrade.agent.ToolDef]) -> Vec<str> {
+    let out: Vec<str> = ["threads"]
+    for i in 0..custom.len() {
+        let name: str = custom[i].name.clone()
+        let dot_opt: Option<u64> = try { Option.Some(name.find(".")?) } catch { _ => Option.None }
+        if dot_opt is .Some(idx) {
+            let lib: str = name[0..idx].clone()
+            let seen: bool = false
+            for j in 0..out.len() {
+                if out[j] == lib {
+                    seen = true
+                    break
+                }
+            }
+            if !seen && lib != "" {
+                out.push(move lib)
+            }
+        }
     }
     out
 }
@@ -130,26 +178,19 @@ priv fn push_openai_tool_json(mut out: str, first: bool, name: str, description:
     out.push("{\"type\":\"function\",\"function\":{\"name\":$nj,\"description\":$dj,\"parameters\":$pj}}")
 }
 
-priv fn build_openai_tools_json(custom: [tardigrade.agent.ToolDef]) -> str {
+priv fn build_openai_tools_json(custom: [tardigrade.agent.ToolDef], code_mode: bool) -> str {
+    let defs = all_tool_defs(custom, code_mode)
     let out: str = "["
-    let first: bool = true
-    let tc = tardigrade.libraries.threads()
-    for i in 0..tc.methods.len() {
-        let m = tc.methods[i]
-        push_openai_tool_json(mut out, first, "threads_${m.name}", m.description, m.parameters_json)
-        first = false
-    }
-    for i in 0..custom.len() {
-        let d = custom[i]
-        push_openai_tool_json(mut out, first, d.name, d.description, d.parameters_json)
-        first = false
+    for i in 0..defs.len() {
+        let d = defs[i]
+        push_openai_tool_json(mut out, i == 0, d.name, d.description, d.parameters_json)
     }
     out.push("]")
     out
 }
 
-priv fn build_responses_tools_json(custom: [tardigrade.agent.ToolDef]) -> str {
-    let defs = all_tool_defs(custom)
+priv fn build_responses_tools_json(custom: [tardigrade.agent.ToolDef], code_mode: bool) -> str {
+    let defs = all_tool_defs(custom, code_mode)
     let out: str = "["
     for i in 0..defs.len() {
         if i > 0 { out.push(",") }
@@ -194,6 +235,8 @@ priv struct DriveReq {
     @std.Json(default: true) pub reasoning_effort: str,
     @std.Json(default: true) pub thinking_budget_tokens: Option<u64>,
     @std.Json(default: true) pub stream: bool,
+    @std.Json(default: true) pub code_mode: bool,
+    @std.Json(default: true) pub max_sandbox_steps: u64,
     @std.Json(default: true) pub now_ms: u64,
     @std.Json(default: true) pub now_iso: str,
     @std.Json(default: true) pub limit: u64,
@@ -207,6 +250,34 @@ priv struct DriveReq {
 @derive(std.Json)
 priv struct SqlTextRow {
     @std.Json(default: true) pub text: str,
+}
+
+@derive(std.Json)
+priv struct ExecuteReq {
+    @std.Json(default: true) pub code: str,
+}
+
+@derive(std.Json, bind.Pack)
+priv struct SandboxCall {
+    @std.Json(default: true) pub id: u64,
+    @std.Json(default: true) pub method: str,
+    @std.Json(default: true) pub arg: str,
+}
+
+@derive(std.Json)
+priv struct SandboxOutcome {
+    @std.Json(default: true) pub kind: str,
+    @std.Json(default: true) pub output: str,
+    @std.Json(default: true) pub error: str,
+    @std.Json(default: true) pub calls: Vec<SandboxCall>,
+}
+
+@derive(bind.Pack)
+priv struct SandboxResult {
+    pub id: u64,
+    pub method: str,
+    pub ok: bool,
+    pub payload: str,
 }
 
 @derive(bind.Pack)
@@ -233,6 +304,7 @@ priv enum Phase {
     WaitModelStreamWrite,
     WaitToolSql,
     WaitCustomToolIo,
+    WaitSandbox,
     WaitToolPersist,
     WaitFinalAlarm,
     WaitFinalCount,
@@ -260,6 +332,14 @@ priv struct Session {
     pub reasoning_effort: str,
     pub thinking_budget_tokens: Option<u64>,
     pub stream: bool,
+    pub code_mode: bool,
+    pub sb_max_steps: u64,
+    pub sb_active: bool,
+    pub sb_script: str,
+    pub sb_results: Vec<SandboxResult>,
+    pub sb_pending: Vec<SandboxCall>,
+    pub sb_call_idx: u64,
+    pub sb_steps: u64,
     pub stream_opened: bool,
     pub stream_round_done: bool,
     pub sse_parser: tardigrade.model.SseParser,
@@ -321,6 +401,14 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
         reasoning_effort: "",
         thinking_budget_tokens: Option.None,
         stream: false,
+        code_mode: false,
+        sb_max_steps: DEFAULT_MAX_SANDBOX_STEPS,
+        sb_active: false,
+        sb_script: "",
+        sb_results: Vec.new<SandboxResult>(),
+        sb_pending: Vec.new<SandboxCall>(),
+        sb_call_idx: 0,
+        sb_steps: 0,
         stream_opened: false,
         stream_round_done: false,
         sse_parser: tardigrade.model.SseParser.new(),
@@ -431,7 +519,7 @@ priv fn op_fetch_prompt_buf(
             prefix.push(",\"reasoning\":{\"effort\":$ef_j},\"include\":[\"reasoning.encrypted_content\"]")
         }
         prefix.push(",\"input\":[")
-        let tools_json: str = build_responses_tools_json(sess.custom_tools.view_of())
+        let tools_json: str = build_responses_tools_json(sess.custom_tools.view_of(), sess.code_mode)
         let suffix: str = "],\"tools\":$tools_json}"
         let url_j = std.json.encode(url)
         let pre_j = std.json.encode(prefix)
@@ -458,7 +546,7 @@ priv fn op_fetch_prompt_buf(
         prefix.push(",")
         prefix.push(tardigrade.model.openai_encode_message(tardigrade.agent.Message.System { text: "Conversation summary: ${sess.summary}" }))
     }
-    let tools_json: str = build_openai_tools_json(sess.custom_tools.view_of())
+    let tools_json: str = build_openai_tools_json(sess.custom_tools.view_of(), sess.code_mode)
     let suffix: str = "],\"tools\":$tools_json}"
     let url_j = std.json.encode(url)
     let pre_j = std.json.encode(prefix)
@@ -617,7 +705,46 @@ priv fn find_tool_call(sess: Session, port: str) -> tardigrade.agent.ToolCall {
     tardigrade.agent.ToolCall { id: port.clone(), name: "unknown_tool", arg: "{}" }
 }
 
-priv fn finish_tool_output(mut sess: Session, raw_output: str) -> str {
+priv fn encode_sandbox_results(results: [SandboxResult]) -> str {
+    let out: str = "["
+    for i in 0..results.len() {
+        if i > 0 { out.push(",") }
+        let r = results[i]
+        let mj = std.json.encode(r.method)
+        let pj = std.json.encode(r.payload)
+        if r.ok {
+            out.push("{\"id\":${r.id},\"method\":$mj,\"outcome\":{\"Ok\":{\"output\":$pj}}}")
+        } else {
+            out.push("{\"id\":${r.id},\"method\":$mj,\"outcome\":{\"Err\":{\"error\":$pj}}}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn run_sandbox_step(mut sess: Session) -> str {
+    let libs = library_namespaces(sess.custom_tools.view_of())
+    let res_json = encode_sandbox_results(sess.sb_results.view_of())
+    sess.phase = Phase.WaitSandbox
+    tardigrade.wasm.sandbox(sess.sb_script, "", res_json, libs.view_of())
+}
+
+priv fn finish_tool_output(mut sess: Session, raw_output: str) -> str needs { tardigrade.wasm.IoHandler } {
+    if sess.sb_active {
+        let cur = sess.sb_pending[sess.sb_call_idx].clone()
+        sess.sb_results.push(SandboxResult {
+            id: cur.id,
+            method: cur.method,
+            ok: true,
+            payload: raw_output.clone(),
+        })
+        if sess.sb_call_idx + 1 < sess.sb_pending.len() {
+            sess.sb_call_idx = sess.sb_call_idx + 1
+            let next = sess.sb_pending[sess.sb_call_idx].clone()
+            return dispatch_library_call(mut sess, next.method, next.arg)
+        }
+        return run_sandbox_step(mut sess)
+    }
     sess.current_tool_output = raw_output.clone()
     settle_current_tool(mut sess)
 }
@@ -668,8 +795,30 @@ priv fn dispatch_current_tool(mut sess: Session) -> str needs { tardigrade.wasm.
     let port: str = sess.tool_eff_ports[sess.tool_idx].clone()
     let tc = find_tool_call(sess, port)
     let raw_arg: str = if tc.arg == "" { "{}" } else { tc.arg.clone() }
+    if tc.name == "execute" {
+        let parsed: Option<ExecuteReq> = try {
+            Option.Some(std.json.decode<ExecuteReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let .Some(req) = parsed else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid execute args\"}")
+        }
+        if req.code == "" {
+            return finish_tool_output(mut sess, "{\"error\":\"missing code\"}")
+        }
+        sess.sb_active = true
+        sess.sb_script = req.code.clone()
+        sess.sb_results = Vec.new<SandboxResult>()
+        sess.sb_pending = Vec.new<SandboxCall>()
+        sess.sb_call_idx = 0
+        sess.sb_steps = 0
+        return run_sandbox_step(mut sess)
+    }
+    dispatch_library_call(mut sess, tc.name, raw_arg)
+}
 
-    if tc.name == "threads_describe" {
+priv fn dispatch_library_call(mut sess: Session, call_name: str, raw_arg: str) -> str needs { tardigrade.wasm.IoHandler } {
+    let norm_name: str = wire_tool_name(call_name)
+    if norm_name == "threads_describe" {
         let parsed: Option<tardigrade.libraries.DescribeReq> = try {
             Option.Some(std.json.decode<tardigrade.libraries.DescribeReq>(raw_arg)?)
         } catch { _ => Option.None }
@@ -697,7 +846,7 @@ priv fn dispatch_current_tool(mut sess: Session) -> str needs { tardigrade.wasm.
             ),
         }
     }
-    if tc.name == "threads_search" {
+    if norm_name == "threads_search" {
         let parsed: Option<tardigrade.libraries.SearchReq> = try {
             Option.Some(std.json.decode<tardigrade.libraries.SearchReq>(raw_arg)?)
         } catch { _ => Option.None }
@@ -725,7 +874,7 @@ priv fn dispatch_current_tool(mut sess: Session) -> str needs { tardigrade.wasm.
             ),
         }
     }
-    if tc.name == "threads_read" {
+    if norm_name == "threads_read" {
         let parsed: Option<tardigrade.libraries.ReadReq> = try {
             Option.Some(std.json.decode<tardigrade.libraries.ReadReq>(raw_arg)?)
         } catch { _ => Option.None }
@@ -746,7 +895,7 @@ priv fn dispatch_current_tool(mut sess: Session) -> str needs { tardigrade.wasm.
             "[${r.seq}]",
         )
     }
-    if tc.name == "threads_query" {
+    if norm_name == "threads_query" {
         let parsed: Option<tardigrade.libraries.QueryReq> = try {
             Option.Some(std.json.decode<tardigrade.libraries.QueryReq>(raw_arg)?)
         } catch { _ => Option.None }
@@ -760,7 +909,7 @@ priv fn dispatch_current_tool(mut sess: Session) -> str needs { tardigrade.wasm.
         sess.current_tool_output = "threads_query"
         return op_sql(r.sql, "[]")
     }
-    let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), tc.name)
+    let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), call_name)
     match tardigrade.wasm.IoHandler.start(resolved_name, raw_arg) {
         .Done { output } => finish_tool_output(mut sess, output),
         .Sql { sql, params_json, fts } => {
@@ -1056,6 +1205,8 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
         if req.max_tokens is .Some(n) { sess.max_tokens = Option.Some(n) }
         if req.reasoning_effort != "" { sess.reasoning_effort = req.reasoning_effort.clone() }
         if req.thinking_budget_tokens is .Some(b) { sess.thinking_budget_tokens = Option.Some(b) }
+        if req.code_mode { sess.code_mode = true }
+        if req.max_sandbox_steps > 0 { sess.sb_max_steps = req.max_sandbox_steps }
         sess.now_ms = req.now_ms
         sess.now_iso = req.now_iso.clone()
         if req.context_window_tokens is .Some(w) { sess.context_window_tokens = w }
@@ -1265,7 +1416,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                 max_tokens: sess.max_tokens ?? tardigrade.model.DEFAULT_MAX_TOKENS,
                 thinking_budget_tokens: sess.thinking_budget_tokens,
             }
-            let tools = all_tool_defs(sess.custom_tools.view_of())
+            let tools = all_tool_defs(sess.custom_tools.view_of(), sess.code_mode)
             let body: str = provide { NoObjectStorage } {
                 try {
                     if sess.stream {
@@ -1401,10 +1552,15 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             finish_tool_output(mut sess, sess.current_tool_output.clone())
         },
         .WaitCustomToolIo => {
-            let port: str = sess.tool_eff_ports[sess.tool_idx].clone()
-            let tc = find_tool_call(sess, port)
-            let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), tc.name)
-            let raw_arg: str = if tc.arg == "" { "{}" } else { tc.arg.clone() }
+            let (call_name, raw_arg): (str, str) = if sess.sb_active {
+                let cur = sess.sb_pending[sess.sb_call_idx].clone()
+                (cur.method, if cur.arg == "" { "{}" } else { cur.arg })
+            } else {
+                let port: str = sess.tool_eff_ports[sess.tool_idx].clone()
+                let tc = find_tool_call(sess, port)
+                (tc.name, if tc.arg == "" { "{}" } else { tc.arg })
+            }
+            let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), call_name)
             let reply: tardigrade.wasm.IoReply = if hr.kind == "sql_err" {
                 tardigrade.wasm.IoReply.SqlError { error: hr.error.clone() }
             } else if hr.kind == "sql" {
@@ -1414,6 +1570,42 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             }
             let output: str = tardigrade.wasm.IoHandler.resume(resolved_name, raw_arg, reply)
             finish_tool_output(mut sess, output)
+        },
+        .WaitSandbox => {
+            let out_opt: Option<SandboxOutcome> = try {
+                Option.Some(std.json.decode<SandboxOutcome>(hr.body)?)
+            } catch { _ => Option.None }
+            let .Some(outcome) = out_opt else {
+                sess.sb_active = false
+                sess.current_tool_output = "{\"error\":\"invalid sandbox outcome\"}"
+                return settle_current_tool(mut sess)
+            }
+            if outcome.kind == "Completed" {
+                sess.sb_active = false
+                sess.current_tool_output = if outcome.output == "" { "null" } else { outcome.output.clone() }
+                return settle_current_tool(mut sess)
+            }
+            if outcome.kind == "Failed" {
+                sess.sb_active = false
+                let ej = std.json.encode(outcome.error)
+                sess.current_tool_output = "{\"error\":$ej}"
+                return settle_current_tool(mut sess)
+            }
+            if outcome.kind == "Calls" && outcome.calls.len() > 0 {
+                if sess.sb_steps >= sess.sb_max_steps {
+                    sess.sb_active = false
+                    sess.current_tool_output = "{\"error\":\"sandbox step limit exceeded\"}"
+                    return settle_current_tool(mut sess)
+                }
+                sess.sb_steps = sess.sb_steps + 1
+                sess.sb_pending = outcome.calls.clone()
+                sess.sb_call_idx = 0
+                let first = sess.sb_pending[0].clone()
+                return dispatch_library_call(mut sess, first.method, first.arg)
+            }
+            sess.sb_active = false
+            sess.current_tool_output = "{\"error\":\"unsupported sandbox outcome: ${outcome.kind}\"}"
+            settle_current_tool(mut sess)
         },
         .WaitToolPersist => {
             if sess.tool_idx + 1 < sess.tool_eff_ports.len() {
