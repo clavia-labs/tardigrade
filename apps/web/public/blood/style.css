@@ -867,26 +867,6 @@ details p {
 header {
   display: flow-root;
 }
-.framework-switch {
-  float: right;
-  display: flex;
-  margin-top: 52px;
-  padding: 3px;
-  border: 1px solid var(--line);
-  font-size: clamp(12px, 1.4vw, 14px);
-}
-.framework-switch a {
-  padding: 6px 10px;
-  color: var(--grey);
-}
-.framework-switch a:hover {
-  color: white;
-}
-.framework-switch [aria-current] {
-  color: #100e0d;
-  background: var(--red);
-}
-
 #own-title { min-width: 2em; }
 #own-demo { margin-top: 26px; }
 #own-demo .prompt { width: 100%; margin-top: 12px; }
@@ -895,7 +875,6 @@ header {
 #own-demo p { color: var(--grey); font-size: 14px; }
 @media (max-width: 420px) {
   .actor-controls .tabs { gap: 12px; }
-  .framework-switch a { padding-inline: 7px; }
   .prompt { flex-direction: column; align-items: stretch; }
   .prompt button { flex: none; }
   h1 mark { display: inline-block; line-height: 1.35; white-space: nowrap; }

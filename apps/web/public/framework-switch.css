@@ -1,0 +1,50 @@
+nav.framework-switch {
+  position: absolute;
+  z-index: 9;
+  top: 62px;
+  right: max(5%, 50% - 390px);
+  display: grid;
+  grid-template-columns: 92px 58px;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--hair, var(--line));
+  border-radius: 9px;
+  font: 500 14px/32px system-ui, sans-serif;
+  letter-spacing: normal;
+  text-align: center;
+}
+nav.framework-switch a {
+  color: var(--ink-2, var(--grey));
+  text-decoration: none;
+  border-radius: 6px;
+}
+nav.framework-switch a:hover {
+  color: var(--ink, white);
+}
+nav.framework-switch a[aria-current] {
+  background: var(--ink, var(--red));
+  color: var(--bg, #100e0d);
+}
+@media (max-width: 800px) {
+  nav.framework-switch {
+    top: 24px;
+    right: 6%;
+  }
+  .guide-shell:has(.framework-switch) .docs-sidebar-brand .brand {
+    display: none;
+  }
+  .guide-shell:has(.framework-switch) .docs-sidebar-tools {
+    left: 42px;
+    right: auto;
+  }
+}
+@media (max-width: 365px) {
+  nav.framework-switch {
+    grid-template-columns: 74px 44px;
+    font-size: 12px;
+  }
+  .guide-shell:has(.framework-switch) .docs-sidebar-tools {
+    left: 38px;
+    gap: 0;
+  }
+}
