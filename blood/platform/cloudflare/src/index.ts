@@ -14,6 +14,7 @@ export {
 
 export const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_IO_STEPS = 256;
+export const DEFAULT_MAX_STREAM_CHUNKS = 100_000;
 export const DEFAULT_ACTOR_BINDING = "ACTORS";
 export const DEFAULT_ACTOR_PREFIX = "/v1/actors";
 
@@ -49,7 +50,12 @@ export type HostIo =
 			bearer_env?: string;
 			header_env?: Record<string, string>;
 			body?: string | FetchBodyPart[] | null;
+			stream?: boolean;
 	  }
+	| { op: "fetch_read" }
+	| { op: "stream_open"; status: number; headers?: Record<string, string> }
+	| { op: "stream_write"; chunk: string }
+	| { op: "stream_close" }
 	| { op: "alarm"; at_ms: number | null }
 	| { op: "respond"; status: number; headers?: Record<string, string>; body: string };
 
@@ -90,6 +96,7 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 	protected ex: BloodExports;
 	protected fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS;
 	protected maxIoSteps = DEFAULT_MAX_IO_STEPS;
+	protected maxStreamChunks = DEFAULT_MAX_STREAM_CHUNKS;
 	private ftsReady = false;
 	private bufs = new Map<string, { tag: string; chunks: Uint8Array[] }>();
 	private outCap = 131072;
@@ -255,18 +262,22 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 		return body ?? undefined;
 	}
 
-	private async runFetch(io: Extract<HostIo, { op: "fetch" }>): Promise<string> {
+	private async runFetch(
+		io: Extract<HostIo, { op: "fetch" }>,
+	): Promise<{ reply: string; reader?: ReadableStreamDefaultReader<Uint8Array> }> {
 		const headers: Record<string, string> = { ...io.headers };
 		if (io.bearer_env) {
 			const isLocal = io.url.startsWith("http://127.0.0.1") || io.url.startsWith("http://localhost");
 			const raw = this.env[io.bearer_env];
 			const token = typeof raw === "string" && raw.length > 0 ? raw : isLocal ? "local" : "";
 			if (!token) {
-				return JSON.stringify({
-					kind: "http",
-					status: 401,
-					body: `${io.bearer_env} secret is not configured on this Worker`,
-				});
+				return {
+					reply: JSON.stringify({
+						kind: "http",
+						status: 401,
+						body: `${io.bearer_env} secret is not configured on this Worker`,
+					}),
+				};
 			}
 			headers.authorization = `Bearer ${token}`;
 		}
@@ -276,11 +287,13 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 				const raw = this.env[envKey];
 				const val = typeof raw === "string" && raw.length > 0 ? raw : isLocal ? "local" : "";
 				if (!val) {
-					return JSON.stringify({
-						kind: "http",
-						status: 401,
-						body: `${envKey} secret is not configured on this Worker`,
-					});
+					return {
+						reply: JSON.stringify({
+							kind: "http",
+							status: 401,
+							body: `${envKey} secret is not configured on this Worker`,
+						}),
+					};
 				}
 				headers[headerName] = val;
 			}
@@ -297,15 +310,104 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 				headers,
 				...(body !== undefined ? { body } : {}),
 			});
-			return JSON.stringify({ kind: "http", status: resp.status, body: await resp.text() });
+			if (io.stream && resp.ok && resp.body) {
+				return {
+					reply: JSON.stringify({ kind: "http_open", status: resp.status }),
+					reader: resp.body.getReader(),
+				};
+			}
+			return { reply: JSON.stringify({ kind: "http", status: resp.status, body: await resp.text() }) };
 		} catch (err) {
 			const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-			return JSON.stringify({
-				kind: "http",
-				status: isTimeout ? 504 : 0,
-				body: err instanceof Error ? err.message : String(err),
-			});
+			return {
+				reply: JSON.stringify({
+					kind: "http",
+					status: isTimeout ? 504 : 0,
+					body: err instanceof Error ? err.message : String(err),
+				}),
+			};
 		}
+	}
+
+	private async driveStep(
+		io: HostIo,
+		state: {
+			reader: ReadableStreamDefaultReader<Uint8Array> | null;
+			streamDec: TextDecoder | null;
+			writer: WritableStreamDefaultWriter<Uint8Array> | null;
+		},
+	): Promise<string> {
+		if (io.op === "sql") {
+			try {
+				const rows = this.execSql(io.sql, io.params ?? [], io.fts);
+				return JSON.stringify({ kind: "sql", rows_json: JSON.stringify(rows) });
+			} catch (err) {
+				return JSON.stringify({
+					kind: "sql_err",
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+		if (io.op === "buf_info" || io.op === "buf_reset" || io.op === "buf_append") {
+			return this.execBuf(io);
+		}
+		if (io.op === "fetch") {
+			if (state.reader) {
+				try {
+					await state.reader.cancel();
+				} catch {
+					// ignore cancel errors
+				}
+				state.reader = null;
+				state.streamDec = null;
+			}
+			const res = await this.runFetch(io);
+			if (res.reader) {
+				state.reader = res.reader;
+				state.streamDec = new TextDecoder();
+			}
+			return res.reply;
+		}
+		if (io.op === "fetch_read") {
+			if (!state.reader || !state.streamDec) {
+				return JSON.stringify({ kind: "http_chunk", body: "", done: true });
+			}
+			try {
+				const { value, done } = await state.reader.read();
+				if (done) {
+					const tail = state.streamDec.decode();
+					state.reader = null;
+					state.streamDec = null;
+					return JSON.stringify({ kind: "http_chunk", body: tail, done: true });
+				}
+				const text = value ? state.streamDec.decode(value, { stream: true }) : "";
+				return JSON.stringify({ kind: "http_chunk", body: text, done: false });
+			} catch (err) {
+				state.reader = null;
+				state.streamDec = null;
+				return JSON.stringify({
+					kind: "http_chunk",
+					body: "",
+					done: true,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+		if (io.op === "stream_write") {
+			if (state.writer && io.chunk.length > 0) {
+				await state.writer.write(enc.encode(io.chunk));
+			}
+			return JSON.stringify({ kind: "ok" });
+		}
+		if (io.op === "alarm") {
+			if (io.at_ms !== null) {
+				await this.ctx.storage.setAlarm(io.at_ms);
+			} else {
+				await this.ctx.storage.deleteAlarm();
+			}
+			return JSON.stringify({ kind: "ok" });
+		}
+		return JSON.stringify({ kind: "ok" });
 	}
 
 	protected async drive(initialReq: Record<string, unknown>): Promise<Response> {
@@ -316,6 +418,11 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 			env: publicEnvOf(this.env),
 			...initialReq,
 		});
+		const state: {
+			reader: ReadableStreamDefaultReader<Uint8Array> | null;
+			streamDec: TextDecoder | null;
+			writer: WritableStreamDefaultWriter<Uint8Array> | null;
+		} = { reader: null, streamDec: null, writer: null };
 
 		for (let step = 0; step < this.maxIoSteps; step++) {
 			const next = this.wasmDrive(session, input);
@@ -332,28 +439,61 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 					},
 				});
 			}
-			if (io.op === "sql") {
-				try {
-					const rows = this.execSql(io.sql, io.params ?? [], io.fts);
-					input = JSON.stringify({ kind: "sql", rows_json: JSON.stringify(rows) });
-				} catch (err) {
-					input = JSON.stringify({
-						kind: "sql_err",
-						error: err instanceof Error ? err.message : String(err),
-					});
-				}
-			} else if (io.op === "buf_info" || io.op === "buf_reset" || io.op === "buf_append") {
-				input = this.execBuf(io);
-			} else if (io.op === "fetch") {
-				input = await this.runFetch(io);
-			} else if (io.op === "alarm") {
-				if (io.at_ms !== null) {
-					await this.ctx.storage.setAlarm(io.at_ms);
-				} else {
-					await this.ctx.storage.deleteAlarm();
-				}
-				input = JSON.stringify({ kind: "ok" });
+			if (io.op === "stream_open") {
+				const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+				state.writer = writable.getWriter();
+				const response = new Response(readable, {
+					status: io.status,
+					headers: {
+						"x-wasm-memory-bytes": String(this.ex.memory.buffer.byteLength),
+						...io.headers,
+					},
+				});
+				const pump = async () => {
+					let curSession = session;
+					let curInput = JSON.stringify({ kind: "ok" });
+					let ioSteps = step + 1;
+					let streamChunks = 0;
+					try {
+						while (ioSteps < this.maxIoSteps && streamChunks < this.maxStreamChunks) {
+							const n = this.wasmDrive(curSession, curInput);
+							curSession = n.session;
+							const op = n.io;
+							if (op.op === "stream_close") break;
+							if (op.op === "respond") {
+								if (state.writer && op.body.length > 0) {
+									await state.writer.write(enc.encode(op.body));
+								}
+								break;
+							}
+							if (op.op === "fetch_read" || op.op === "stream_write") {
+								streamChunks += 1;
+							} else {
+								ioSteps += 1;
+							}
+							curInput = await this.driveStep(op, state);
+						}
+					} finally {
+						if (state.reader) {
+							try {
+								await state.reader.cancel();
+							} catch {
+								// ignore cancel errors
+							}
+						}
+						if (state.writer) {
+							try {
+								await state.writer.close();
+							} catch {
+								// ignore close errors
+							}
+						}
+					}
+				};
+				this.ctx.waitUntil(pump());
+				return response;
 			}
+			input = await this.driveStep(io, state);
 		}
 		return Response.json({ error: "host io limit exceeded", kind: "internal" }, { status: 500 });
 	}

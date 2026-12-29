@@ -5,10 +5,11 @@ namespace tardigrade.wasm
 /// HostReply is the JSON payload returned by the dumb IO host after executing one HostIo syscall.
 @derive(std.Json)
 pub struct HostReply {
-    pub kind: str, // "sql" | "sql_err" | "buf" | "http" | "ok"
+    pub kind: str, // "sql" | "sql_err" | "buf" | "http" | "http_open" | "http_chunk" | "ok"
     @std.Json(default: true) pub rows_json: str,
     @std.Json(default: true) pub status: u16,
     @std.Json(default: true) pub body: str,
+    @std.Json(default: true) pub done: bool,
     @std.Json(default: true) pub error: str,
     @std.Json(default: true) pub tag: str,
     @std.Json(default: true) pub count: u64,
@@ -89,7 +90,7 @@ pub fn fetch(url: str, body: str, bearer_env: str = "") -> str {
     }
 }
 
-/// fetch_io encodes a general `fetch` HostIo syscall (method, headers, optional bearer_env, header_env_json, and body).
+/// fetch_io encodes a general `fetch` HostIo syscall (method, headers, optional bearer_env, header_env_json, body, and stream).
 pub fn fetch_io(
     method: str,
     url: str,
@@ -97,6 +98,7 @@ pub fn fetch_io(
     bearer_env: str = "",
     body: Option<str> = Option.None,
     header_env_json: str = "",
+    stream: bool = false,
 ) -> str {
     let m_j = std.json.encode(if method == "" { "GET" } else { method.clone() })
     let u_j = std.json.encode(url)
@@ -113,8 +115,33 @@ pub fn fetch_io(
         let b_j = std.json.encode(b)
         out.push(",\"body\":$b_j")
     }
+    if stream {
+        out.push(",\"stream\":true")
+    }
     out.push("}")
     out
+}
+
+/// fetch_read encodes a `fetch_read` HostIo syscall to pull the next chunk from an open streaming fetch.
+pub fn fetch_read() -> str {
+    "{\"op\":\"fetch_read\"}"
+}
+
+/// stream_open encodes a `stream_open` HostIo syscall to begin streaming an HTTP response.
+pub fn stream_open(status: u16, headers_json: str = "{}") -> str {
+    let h_j: str = if headers_json == "" { "{}" } else { headers_json.clone() }
+    "{\"op\":\"stream_open\",\"status\":$status,\"headers\":$h_j}"
+}
+
+/// stream_write encodes a `stream_write` HostIo syscall to push one UTF-8 chunk to the open response stream.
+pub fn stream_write(chunk: str) -> str {
+    let c_j = std.json.encode(chunk)
+    "{\"op\":\"stream_write\",\"chunk\":$c_j}"
+}
+
+/// stream_close encodes a terminal `stream_close` HostIo syscall to close the open response stream.
+pub fn stream_close() -> str {
+    "{\"op\":\"stream_close\"}"
 }
 
 /// alarm encodes an `alarm` HostIo syscall.

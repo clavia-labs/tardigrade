@@ -484,6 +484,7 @@ priv struct ResponsesStreamEvent {
     @std.Json(default: true) error: Option<ResponsesStreamErr>,
 }
 
+@derive(bind.Pack)
 priv struct ResponsesActiveTool {
     index: u64,
     id: str,
@@ -492,6 +493,7 @@ priv struct ResponsesActiveTool {
 }
 
 /// OpenAiResponsesStreamAcc accumulates OpenAI /v1/responses SSE events into a final ModelReply.
+@derive(bind.Pack)
 pub struct OpenAiResponsesStreamAcc {
     priv text: str = "",
     priv reasoning: str = "",

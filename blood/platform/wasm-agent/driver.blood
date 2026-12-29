@@ -15,6 +15,44 @@ pub const DEFAULT_HISTORY_LIMIT: u64 = 100
 pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
 pub const DEFAULT_HYDRATE_PAGE_SIZE: u64 = 50
 
+priv struct SseBuf {
+    out: str,
+}
+
+priv fn format_stream_delta_sse(delta: tardigrade.agent.StreamDelta) -> str {
+    match delta {
+        .Text { text } => {
+            let tj = std.json.encode(text)
+            "event: delta\ndata: {\"type\":\"text\",\"text\":$tj}\n\n"
+        },
+        .Reasoning { text } => {
+            let tj = std.json.encode(text)
+            "event: delta\ndata: {\"type\":\"reasoning\",\"text\":$tj}\n\n"
+        },
+        .ToolCallStart { index, id, name } => {
+            let ij = std.json.encode(id)
+            let nj = std.json.encode(name)
+            "event: delta\ndata: {\"type\":\"tool_call_start\",\"index\":$index,\"id\":$ij,\"name\":$nj}\n\n"
+        },
+        .ToolCallArgs { index, delta: frag } => {
+            let dj = std.json.encode(frag)
+            "event: delta\ndata: {\"type\":\"tool_call_args\",\"index\":$index,\"delta\":$dj}\n\n"
+        },
+        .Done { .. } => "",
+    }
+}
+
+priv layer SseCollectSink(state: std.sync.Shared<std.sync.Mutex<SseBuf>>): tardigrade.agent.StreamSink {
+    fn emit(delta: tardigrade.agent.StreamDelta) {
+        let frame: str = format_stream_delta_sse(delta)
+        if frame != "" {
+            state.with_mutex(|mut b: SseBuf| {
+                b.out.push(frame)
+            })
+        }
+    }
+}
+
 priv layer NoObjectStorage: tardigrade.services.ObjectStorage {
     fn put(_bytes: [u8]) -> tardigrade.services.ObjectRef fails { tardigrade.services.ObjectStorageError } {
         fail tardigrade.services.ObjectStorageError {
@@ -154,6 +192,7 @@ priv struct DriveReq {
     @std.Json(default: true) pub base_url: str,
     @std.Json(default: true) pub max_tokens: Option<u64>,
     @std.Json(default: true) pub reasoning_effort: str,
+    @std.Json(default: true) pub stream: bool,
     @std.Json(default: true) pub now_ms: u64,
     @std.Json(default: true) pub now_iso: str,
     @std.Json(default: true) pub limit: u64,
@@ -178,6 +217,7 @@ priv struct ExecutedTool {
 
 @derive(Copy, Eq, bind.Pack)
 priv enum Phase {
+    WaitStreamOpen,
     LoadCheckpoint,
     WaitPersist,
     WaitCompactRows,
@@ -188,11 +228,14 @@ priv enum Phase {
     WaitModelBufAppend,
     WaitAnthropicRows,
     WaitModelHttp,
+    WaitModelStreamRead,
+    WaitModelStreamWrite,
     WaitToolSql,
     WaitCustomToolIo,
     WaitToolPersist,
     WaitFinalAlarm,
     WaitFinalCount,
+    WaitStreamClose,
     WaitHistoryRows,
     WaitHistoryCount,
     WaitDeleteSql,
@@ -214,6 +257,13 @@ priv struct Session {
     pub base_url: str,
     pub max_tokens: Option<u64>,
     pub reasoning_effort: str,
+    pub stream: bool,
+    pub stream_opened: bool,
+    pub stream_round_done: bool,
+    pub sse_parser: tardigrade.model.SseParser,
+    pub oai_acc: tardigrade.model.OpenAiStreamAcc,
+    pub resp_acc: tardigrade.model.OpenAiResponsesStreamAcc,
+    pub anth_acc: tardigrade.model.AnthropicStreamAcc,
     pub now_ms: u64,
     pub now_iso: str,
     pub history_limit: u64,
@@ -267,6 +317,13 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
         base_url: tardigrade.model.DEFAULT_OPENAI_BASE_URL,
         max_tokens: Option.None,
         reasoning_effort: "",
+        stream: false,
+        stream_opened: false,
+        stream_round_done: false,
+        sse_parser: tardigrade.model.SseParser.new(),
+        oai_acc: tardigrade.model.OpenAiStreamAcc.new(),
+        resp_acc: tardigrade.model.OpenAiResponsesStreamAcc.new(),
+        anth_acc: tardigrade.model.AnthropicStreamAcc.new(),
         now_ms: 0,
         now_iso: "",
         history_limit: DEFAULT_HISTORY_LIMIT,
@@ -347,6 +404,7 @@ priv fn op_fetch_prompt_buf(
     sess: Session,
     buf_key: str,
 ) -> str {
+    let stream_frag: str = if sess.stream { ",\"stream\":true" } else { "" }
     if sess.provider == "openai_responses" {
         let url: str = tardigrade.model.join_url(sess.base_url, "/responses")
         let instructions: str = if sess.summary != "" {
@@ -356,7 +414,11 @@ priv fn op_fetch_prompt_buf(
         }
         let prefix: str = "{\"model\":"
         prefix.push(std.json.encode(sess.model))
-        prefix.push(",\"store\":false,\"instructions\":")
+        prefix.push(",\"store\":false")
+        if sess.stream {
+            prefix.push(",\"stream\":true")
+        }
+        prefix.push(",\"instructions\":")
         prefix.push(std.json.encode(instructions))
         if sess.max_tokens is .Some(n) {
             prefix.push(",\"max_output_tokens\":$n")
@@ -372,11 +434,14 @@ priv fn op_fetch_prompt_buf(
         let pre_j = std.json.encode(prefix)
         let suf_j = std.json.encode(suffix)
         let bk_j = std.json.encode(buf_key)
-        return "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":\"OPENAI_API_KEY\",\"body\":[{\"text\":$pre_j},{\"buf\":$bk_j,\"item_sep\":\",\"},{\"text\":$suf_j}]}"
+        return "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":\"OPENAI_API_KEY\"$stream_frag,\"body\":[{\"text\":$pre_j},{\"buf\":$bk_j,\"item_sep\":\",\"},{\"text\":$suf_j}]}"
     }
     let url: str = tardigrade.model.join_url(sess.base_url, "/chat/completions")
     let prefix: str = "{\"model\":"
     prefix.push(std.json.encode(sess.model))
+    if sess.stream {
+        prefix.push(",\"stream\":true")
+    }
     if sess.max_tokens is .Some(n) {
         prefix.push(",\"max_tokens\":$n")
     }
@@ -396,13 +461,14 @@ priv fn op_fetch_prompt_buf(
     let pre_j = std.json.encode(prefix)
     let suf_j = std.json.encode(suffix)
     let bk_j = std.json.encode(buf_key)
-    "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":\"OPENAI_API_KEY\",\"body\":[{\"text\":$pre_j},{\"buf\":$bk_j,\"item_prefix\":\",\"},{\"text\":$suf_j}]}"
+    "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":\"OPENAI_API_KEY\"$stream_frag,\"body\":[{\"text\":$pre_j},{\"buf\":$bk_j,\"item_prefix\":\",\"},{\"text\":$suf_j}]}"
 }
 
-priv fn op_fetch_anthropic(base_url: str, body: str) -> str {
+priv fn op_fetch_anthropic(base_url: str, body: str, stream: bool = false) -> str {
     let url: str = tardigrade.model.join_url(base_url, "/v1/messages")
     let ver_j = std.json.encode(tardigrade.model.DEFAULT_ANTHROPIC_VERSION)
-    let headers_json: str = "{\"accept\":\"application/json\",\"anthropic-version\":$ver_j}"
+    let accept: str = if stream { "text/event-stream" } else { "application/json" }
+    let headers_json: str = "{\"accept\":\"$accept\",\"anthropic-version\":$ver_j}"
     tardigrade.wasm.fetch_io(
         "POST",
         url,
@@ -410,6 +476,7 @@ priv fn op_fetch_anthropic(base_url: str, body: str) -> str {
         "",
         Option.Some(body.clone()),
         "{\"x-api-key\":\"ANTHROPIC_API_KEY\"}",
+        stream,
     )
 }
 
@@ -849,6 +916,50 @@ priv fn parse_model_reply(provider: str, body: str) -> Option<tardigrade.agent.M
     }
 }
 
+priv fn reset_stream_accs(mut sess: Session) {
+    sess.sse_parser = tardigrade.model.SseParser.new()
+    sess.oai_acc = tardigrade.model.OpenAiStreamAcc.new()
+    sess.resp_acc = tardigrade.model.OpenAiResponsesStreamAcc.new()
+    sess.anth_acc = tardigrade.model.AnthropicStreamAcc.new()
+    sess.stream_round_done = false
+}
+
+priv fn settle_model_reply(mut sess: Session, move reply: tardigrade.agent.ModelReply) -> str {
+    sess.last_reply = reply.text.clone()
+    sess.pending_tools = Vec.new<tardigrade.agent.ToolCall>()
+    for i in 0..reply.tool_calls.len() {
+        sess.pending_tools.push(reply.tool_calls[i].clone())
+    }
+    let (g, handles) = restore_session_graph(sess)
+    let pos = tardigrade.EffectPos {
+        seq: sess.active_eff_seq,
+        atom: sess.active_eff_atom.clone(),
+        port: sess.active_eff_port.clone(),
+    }
+    let rec = g.settle(pos, handles.messages, tardigrade.agent.Event.ModelReturned {
+        text: move reply.text,
+        tool_calls: move reply.tool_calls,
+        reasoning: move reply.reasoning,
+        usage: reply.usage,
+    })
+    sync_graph_meta(g, handles, mut sess)
+    sess.phase = Phase.WaitPersist
+    build_persist_sql(rec, sess.cp.view_of())
+}
+
+priv fn finalize_stream_reply(mut sess: Session) -> str {
+    let reply: tardigrade.agent.ModelReply = provide { tardigrade.agent.StreamSink.Noop } {
+        if sess.provider == "anthropic" {
+            tardigrade.model.anthropic_stream_finish(mut sess.anth_acc)
+        } else if sess.provider == "openai_responses" {
+            tardigrade.model.openai_responses_stream_finish(mut sess.resp_acc)
+        } else {
+            tardigrade.model.openai_stream_finish(mut sess.oai_acc)
+        }
+    }
+    settle_model_reply(mut sess, move reply)
+}
+
 priv fn fail_http(mut sess: Session, status: u16, body: str) -> str {
     let err = if sess.provider == "anthropic" {
         tardigrade.model.anthropic_parse_error_body(status, body)
@@ -872,6 +983,10 @@ priv fn fail_http(mut sess: Session, status: u16, body: str) -> str {
     if !retryable {
         sess.phase = Phase.WaitErrorAlarm
         return op_alarm(Option.None)
+    }
+    if sess.stream_opened {
+        sess.phase = Phase.WaitStreamClose
+        return tardigrade.wasm.stream_write("event: error\ndata: ${sess.err_body}\n\n")
     }
     sess.phase = Phase.Done
     op_respond(sess.err_status, sess.err_body.clone())
@@ -961,6 +1076,15 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                 return op_respond(400, "{\"error\":\"missing text\",\"kind\":\"invalid_request\"}")
             }
             sess.text = req.text.clone()
+            sess.stream = req.stream
+            if sess.stream {
+                sess.stream_opened = true
+                sess.phase = Phase.WaitStreamOpen
+                return tardigrade.wasm.stream_open(
+                    200,
+                    "{\"content-type\":\"text/event-stream\",\"cache-control\":\"no-cache\"}",
+                )
+            }
             sess.phase = Phase.LoadCheckpoint
             return op_sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
         }
@@ -982,6 +1106,10 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
     }
 
     match sess.phase {
+        .WaitStreamOpen => {
+            sess.phase = Phase.LoadCheckpoint
+            op_sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
+        },
         .LoadCheckpoint => {
             let loaded_cp = tardigrade.wasm.decode_checkpoint_rows(hr.rows_json)
             if loaded_cp.len() > 0 {
@@ -1087,6 +1215,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             let msgs = rows_to_projected_messages(hr.rows_json, sess.tool_token_limit, sess.user_token_limit)
             sess.hydrate_more = msgs.len() >= DEFAULT_HYDRATE_PAGE_SIZE
             if msgs.len() == 0 {
+                if sess.stream { reset_stream_accs(mut sess) }
                 sess.phase = Phase.WaitModelHttp
                 return op_fetch_prompt_buf(sess, "prompt")
             }
@@ -1110,6 +1239,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                     "[$DEFAULT_HYDRATE_PAGE_SIZE,$next_offset]",
                 )
             }
+            if sess.stream { reset_stream_accs(mut sess) }
             sess.phase = Phase.WaitModelHttp
             op_fetch_prompt_buf(sess, "prompt")
         },
@@ -1131,15 +1261,24 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             let tools = all_tool_defs(sess.custom_tools.view_of())
             let body: str = provide { NoObjectStorage } {
                 try {
-                    tardigrade.model.anthropic_build_request(cfg, msgs, tools)?
+                    if sess.stream {
+                        tardigrade.model.anthropic_build_stream_request(cfg, msgs, tools)?
+                    } else {
+                        tardigrade.model.anthropic_build_request(cfg, msgs, tools)?
+                    }
                 } catch {
                     _ => "{}",
                 }
             }
+            if sess.stream { reset_stream_accs(mut sess) }
             sess.phase = Phase.WaitModelHttp
-            op_fetch_anthropic(sess.base_url, body)
+            op_fetch_anthropic(sess.base_url, body, sess.stream)
         },
         .WaitModelHttp => {
+            if hr.kind == "http_open" {
+                sess.phase = Phase.WaitModelStreamRead
+                return tardigrade.wasm.fetch_read()
+            }
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
@@ -1147,26 +1286,68 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                 text: "",
                 tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
             }
-            sess.last_reply = reply.text.clone()
-            sess.pending_tools = Vec.new<tardigrade.agent.ToolCall>()
-            for i in 0..reply.tool_calls.len() {
-                sess.pending_tools.push(reply.tool_calls[i].clone())
+            settle_model_reply(mut sess, move reply)
+        },
+        .WaitModelStreamRead => {
+            let evs = tardigrade.model.sse_push(mut sess.sse_parser, hr.body)
+            if hr.done {
+                let tail = tardigrade.model.sse_finish(mut sess.sse_parser)
+                for i in 0..tail.len() {
+                    evs.push(tail[i].clone())
+                }
             }
-            let (g, handles) = restore_session_graph(sess)
-            let pos = tardigrade.EffectPos {
-                seq: sess.active_eff_seq,
-                atom: sess.active_eff_atom.clone(),
-                port: sess.active_eff_port.clone(),
+            let sink_state: std.sync.Shared<std.sync.Mutex<SseBuf>> =
+                std.sync.Shared.new_mutex<SseBuf>(SseBuf { out: "" })
+            defer std.sync.Shared.release_mutex(move sink_state)
+            let finished: bool = false
+            let stream_err: Option<str> = Option.None
+            provide { SseCollectSink(sink_state) } {
+                for i in 0..evs.len() {
+                    let ev = evs[i]
+                    let step_res: Option<bool> = try {
+                        if sess.provider == "anthropic" {
+                            Option.Some(tardigrade.model.anthropic_stream_step(mut sess.anth_acc, ev.event, ev.data)?)
+                        } else if sess.provider == "openai_responses" {
+                            Option.Some(tardigrade.model.openai_responses_stream_step(mut sess.resp_acc, ev.event, ev.data)?)
+                        } else {
+                            Option.Some(tardigrade.model.openai_stream_step(mut sess.oai_acc, ev.data)?)
+                        }
+                    } catch {
+                        err => {
+                            stream_err = Option.Some(err.message.clone())
+                            Option.None
+                        },
+                    }
+                    if step_res is .Some(is_done) {
+                        if is_done {
+                            finished = true
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
             }
-            let rec = g.settle(pos, handles.messages, tardigrade.agent.Event.ModelReturned {
-                text: move reply.text,
-                tool_calls: move reply.tool_calls,
-                reasoning: move reply.reasoning,
-                usage: reply.usage,
-            })
-            sync_graph_meta(g, handles, mut sess)
-            sess.phase = Phase.WaitPersist
-            build_persist_sql(rec, sess.cp.view_of())
+            if stream_err is .Some(msg) {
+                return fail_http(mut sess, 502, msg)
+            }
+            let out_sse: str = sink_state.with_mutex(|mut b: SseBuf| -> str { b.out.clone() })
+            sess.stream_round_done = finished || hr.done
+            if out_sse != "" {
+                sess.phase = Phase.WaitModelStreamWrite
+                return tardigrade.wasm.stream_write(out_sse)
+            }
+            if sess.stream_round_done {
+                return finalize_stream_reply(mut sess)
+            }
+            tardigrade.wasm.fetch_read()
+        },
+        .WaitModelStreamWrite => {
+            if sess.stream_round_done {
+                return finalize_stream_reply(mut sess)
+            }
+            sess.phase = Phase.WaitModelStreamRead
+            tardigrade.wasm.fetch_read()
         },
         .WaitToolSql => {
             if hr.kind == "sql_err" {
@@ -1249,11 +1430,17 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             let reply_j = std.json.encode(sess.last_reply)
             let tools_j = format_executed_tools(sess.executed_tools.view_of())
             let cp_len: u64 = sess.cp.len()
+            let done_json: str = "{\"reply\":$reply_j,\"rounds\":${sess.rounds},\"compacted\":${sess.compacted},\"compactedUpTo\":${sess.compacted_up_to},\"events\":$ev_count,\"checkpointBytes\":$cp_len,\"toolCalls\":$tools_j}"
+            if sess.stream_opened {
+                sess.phase = Phase.WaitStreamClose
+                return tardigrade.wasm.stream_write("event: done\ndata: $done_json\n\n")
+            }
             sess.phase = Phase.Done
-            op_respond(
-                200,
-                "{\"reply\":$reply_j,\"rounds\":${sess.rounds},\"compacted\":${sess.compacted},\"compactedUpTo\":${sess.compacted_up_to},\"events\":$ev_count,\"checkpointBytes\":$cp_len,\"toolCalls\":$tools_j}",
-            )
+            op_respond(200, done_json)
+        },
+        .WaitStreamClose => {
+            sess.phase = Phase.Done
+            tardigrade.wasm.stream_close()
         },
         .WaitHistoryRows => {
             let recs = rows_to_event_records(hr.rows_json)
@@ -1292,6 +1479,10 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             op_respond(200, "{\"ok\":true,\"cleared\":true}")
         },
         .WaitErrorAlarm => {
+            if sess.stream_opened {
+                sess.phase = Phase.WaitStreamClose
+                return tardigrade.wasm.stream_write("event: error\ndata: ${sess.err_body}\n\n")
+            }
             sess.phase = Phase.Done
             op_respond(sess.err_status, sess.err_body.clone())
         },

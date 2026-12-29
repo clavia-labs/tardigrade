@@ -1,0 +1,137 @@
+namespace custom_agent_wasm
+
+// Custom caps:[] Blood Wasm agent demonstrating Catalog + IoHandler (pure compute + fetch syscall)
+// running on the unmodified Cloudflare TardigradeDO host(wasm).
+
+@derive(std.Json)
+priv struct CalcReq {
+    pub a: i64,
+    pub b: i64,
+}
+
+@derive(std.Json)
+priv struct CalcResp {
+    pub result: i64,
+}
+
+@derive(std.Json)
+priv struct FetchReq {
+    pub url: str,
+}
+
+priv fn build_catalog() -> tardigrade.libraries.Catalog {
+    let calc_params: str = tardigrade.libraries.Schema.object()
+        .req_int("a", "First integer")
+        .req_int("b", "Second integer")
+        .finish()
+
+    let fetch_params: str = tardigrade.libraries.Schema.object()
+        .req_str("url", "HTTPS URL to fetch")
+        .finish()
+
+    tardigrade.libraries.Catalog.new([
+        tardigrade.libraries.Contract {
+            name: "calc",
+            description: "Exact integer arithmetic.",
+            methods: [
+                tardigrade.libraries.MethodSpec {
+                    name: "add",
+                    description: "Add two integers a + b.",
+                    parameters_json: calc_params.clone(),
+                },
+                tardigrade.libraries.MethodSpec {
+                    name: "mul",
+                    description: "Multiply two integers a * b.",
+                    parameters_json: move calc_params,
+                },
+            ],
+        },
+        tardigrade.libraries.Contract {
+            name: "web",
+            description: "Fetch remote JSON over HTTP.",
+            methods: [
+                tardigrade.libraries.MethodSpec {
+                    name: "fetch_json",
+                    description: "GET a JSON URL and return its HTTP status and body.",
+                    parameters_json: move fetch_params,
+                },
+            ],
+        },
+    ])
+}
+
+priv layer CustomIoHandler: tardigrade.wasm.IoHandler {
+    fn start(method: str, arg: str) -> tardigrade.wasm.IoStep {
+        if method == "calc.add" {
+            let out: str = try {
+                tardigrade.libraries.handle<CalcReq, CalcResp>("calc", "add", arg, |r: CalcReq| CalcResp { result: r.a + r.b })?
+            } catch {
+                err => "{\"error\":${std.json.encode("$err")}}"
+            }
+            return tardigrade.wasm.IoStep.Done { output: move out }
+        }
+        if method == "calc.mul" {
+            let out: str = try {
+                tardigrade.libraries.handle<CalcReq, CalcResp>("calc", "mul", arg, |r: CalcReq| CalcResp { result: r.a * r.b })?
+            } catch {
+                err => "{\"error\":${std.json.encode("$err")}}"
+            }
+            return tardigrade.wasm.IoStep.Done { output: move out }
+        }
+        if method == "web.fetch_json" {
+            let parsed: Option<FetchReq> = try {
+                Option.Some(std.json.decode<FetchReq>(arg)?)
+            } catch {
+                _ => Option.None,
+            }
+            let .Some(req) = parsed else {
+                return tardigrade.wasm.IoStep.Done { output: "{\"error\":\"invalid url argument\"}" }
+            }
+            return tardigrade.wasm.IoStep.Fetch {
+                method: "GET",
+                url: req.url.clone(),
+                headers_json: "{\"accept\":\"application/json\"}",
+                bearer_env: "",
+                body: Option.None,
+            }
+        }
+        tardigrade.wasm.IoStep.Done { output: "{\"error\":\"unknown tool $method\"}" }
+    }
+
+    fn resume(method: str, _arg: str, reply: tardigrade.wasm.IoReply) -> str {
+        if method == "web.fetch_json" {
+            return match reply {
+                .Http { status, body } => {
+                    let body_j = std.json.encode(body)
+                    "{\"status\":$status,\"body\":$body_j}"
+                },
+                .Sql { rows_json } => rows_json.clone(),
+                .SqlError { error } => "{\"error\":${std.json.encode(error)}}",
+            }
+        }
+        "{\"error\":\"unexpected IO resume for $method\"}"
+    }
+}
+
+@export("tdg_drive")
+pub fn drive(sess_in: [u8], input_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let catalog = build_catalog()
+    let program = tardigrade.agent.Program {
+        system: "You are a helpful assistant with exact integer math (calc) and web fetch tools.",
+        tools: tardigrade.agent.tools(catalog),
+    }
+    provide { CustomIoHandler } {
+        tardigrade.wasm.agent.drive_agent_io(program, sess_in, input_json, mut out, mut needed)
+    }
+}
+
+@export("tdg_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x5444_4731 {
+        let empty: [u8; 1] = [0u8]
+        let out: [u8; 1] = [0u8]
+        let needed: u64 = 0
+        let _ = drive(empty, empty, mut out, mut needed)
+    }
+    0x5444_4731
+}
