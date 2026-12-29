@@ -251,6 +251,7 @@ pub fn run(
                             text: move reply.text,
                             tool_calls: move reply.tool_calls,
                             reasoning: move reply.reasoning,
+                            continuation: move reply.continuation,
                             usage: reply.usage,
                         },
                     )? {
@@ -399,6 +400,7 @@ pub layer Effects: tardigrade.Effects
                             text: move reply.text,
                             tool_calls: move reply.tool_calls,
                             reasoning: move reply.reasoning,
+                            continuation: move reply.continuation,
                             usage: reply.usage,
                         },
                     )

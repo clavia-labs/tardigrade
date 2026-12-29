@@ -386,7 +386,7 @@ pub fn openai_parse_response(body: str) -> tardigrade.agent.ModelReply fails { t
     let msg_opt = resp.choices[0].message
     let text: str = ""
     let tool_calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
-    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+    let reasoning: Option<str> = Option.None
     if msg_opt is .Some(msg) {
         let r_text: str = match msg.reasoning {
             .Some(r) => if r != "" { r.clone() } else { "" },
@@ -396,10 +396,7 @@ pub fn openai_parse_response(body: str) -> tardigrade.agent.ModelReply fails { t
             },
         }
         if r_text != "" {
-            reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
-                text: move r_text,
-                signature: Option.None,
-            })
+            reasoning = Option.Some(move r_text)
         }
         if msg.content is .Some(c) {
             text = c.clone()
@@ -744,12 +741,10 @@ pub fn openai_stream_finish(mut acc: OpenAiStreamAcc) -> tardigrade.agent.ModelR
             arg: move arg,
         })
     }
-    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
-    if acc.reasoning != "" {
-        reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
-            text: acc.reasoning.clone(),
-            signature: Option.None,
-        })
+    let reasoning: Option<str> = if acc.reasoning != "" {
+        Option.Some(acc.reasoning.clone())
+    } else {
+        Option.None
     }
     tardigrade.agent.ModelReply {
         text: acc.text.clone(),

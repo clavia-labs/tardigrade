@@ -803,7 +803,7 @@ priv fn rows_to_projected_messages(
                         pending_ids = Vec.new<str>()
                         out.push(tardigrade.agent.Message.UserParts { parts: move parts })
                     },
-                    .ModelReturned { text, tool_calls, reasoning, .. } => {
+                    .ModelReturned { text, tool_calls, reasoning, continuation, .. } => {
                         pending_ids = Vec.new<str>()
                         for j in 0..tool_calls.len() {
                             pending_ids.push(tool_calls[j].id.clone())
@@ -812,6 +812,7 @@ priv fn rows_to_projected_messages(
                             text: move text,
                             tool_calls: move tool_calls,
                             reasoning: move reasoning,
+                            continuation: move continuation,
                         })
                     },
                     .ToolReturned { call_id, output } => {
@@ -905,12 +906,12 @@ priv fn dispatch_summarize_http(
     op_fetch(tardigrade.model.join_url(sess.base_url, "/chat/completions"), out)
 }
 
-priv fn parse_model_reply(provider: str, body: str) -> Option<tardigrade.agent.ModelReply> {
+priv fn parse_model_reply(provider: str, model: str, body: str) -> Option<tardigrade.agent.ModelReply> {
     try {
         if provider == "anthropic" {
-            Option.Some(tardigrade.model.anthropic_parse_response(body)?)
+            Option.Some(tardigrade.model.anthropic_parse_response(body, model)?)
         } else if provider == "openai_responses" {
-            Option.Some(tardigrade.model.openai_responses_parse_response(body)?)
+            Option.Some(tardigrade.model.openai_responses_parse_response(body, model)?)
         } else {
             Option.Some(tardigrade.model.openai_parse_response(body)?)
         }
@@ -943,6 +944,7 @@ priv fn settle_model_reply(mut sess: Session, move reply: tardigrade.agent.Model
         text: move reply.text,
         tool_calls: move reply.tool_calls,
         reasoning: move reply.reasoning,
+        continuation: move reply.continuation,
         usage: reply.usage,
     })
     sync_graph_meta(g, handles, mut sess)
@@ -953,9 +955,9 @@ priv fn settle_model_reply(mut sess: Session, move reply: tardigrade.agent.Model
 priv fn finalize_stream_reply(mut sess: Session) -> str {
     let reply: tardigrade.agent.ModelReply = provide { tardigrade.agent.StreamSink.Noop } {
         if sess.provider == "anthropic" {
-            tardigrade.model.anthropic_stream_finish(mut sess.anth_acc)
+            tardigrade.model.anthropic_stream_finish(mut sess.anth_acc, sess.model)
         } else if sess.provider == "openai_responses" {
-            tardigrade.model.openai_responses_stream_finish(mut sess.resp_acc)
+            tardigrade.model.openai_responses_stream_finish(mut sess.resp_acc, sess.model)
         } else {
             tardigrade.model.openai_stream_finish(mut sess.oai_acc)
         }
@@ -1173,7 +1175,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let summary: str = match parse_model_reply(sess.provider, hr.body) {
+            let summary: str = match parse_model_reply(sess.provider, sess.model, hr.body) {
                 .Some(r) => if r.text != "" { r.text } else { sess.summary.clone() },
                 .None => sess.summary.clone(),
             }
@@ -1196,7 +1198,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             build_persist_sql(rec, sess.cp.view_of())
         },
         .WaitModelBufInfo => {
-            let expected_tag: str = "${sess.provider}:${sess.compacted_up_to}:${sess.tool_token_limit}:${sess.user_token_limit}"
+            let expected_tag: str = "${sess.provider}:${sess.model}:${sess.compacted_up_to}:${sess.tool_token_limit}:${sess.user_token_limit}"
             if hr.tag != expected_tag {
                 sess.phase = Phase.WaitModelBufReset
                 return op_buf_reset("prompt", expected_tag)
@@ -1226,7 +1228,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             let chunks: Vec<str> = Vec.new<str>()
             for i in 0..msgs.len() {
                 if sess.provider == "openai_responses" {
-                    chunks.push(tardigrade.model.openai_responses_encode_message(msgs[i].clone()))
+                    chunks.push(tardigrade.model.openai_responses_encode_message(msgs[i].clone(), sess.model))
                 } else {
                     chunks.push(tardigrade.model.openai_encode_message(msgs[i].clone()))
                 }
@@ -1287,7 +1289,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let reply = parse_model_reply(sess.provider, hr.body) ?? tardigrade.agent.ModelReply {
+            let reply = parse_model_reply(sess.provider, sess.model, hr.body) ?? tardigrade.agent.ModelReply {
                 text: "",
                 tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
             }

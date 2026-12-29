@@ -225,53 +225,47 @@ priv fn anthropic_build_request_ex(
                 b.push("content", std.json.Value.Str(output.clone()))
                 push_wire_block(mut wire, "user", b.finish())
             },
-            .Assistant { text, tool_calls, reasoning } => {
-                // Anthropic requires thinking/redacted_thinking blocks before text and tool_use,
-                // and requires a non-empty signature on thinking blocks.
-                for r in 0..reasoning.len() {
-                    match reasoning[r] {
-                        .Thinking { text: t, signature } => {
-                            if signature is .Some(sig) {
-                                if sig != "" {
-                                    let tb = std.json.object()
-                                    tb.push("type", std.json.Value.Str("thinking"))
-                                    tb.push("thinking", std.json.Value.Str(t.clone()))
-                                    tb.push("signature", std.json.Value.Str(sig.clone()))
-                                    push_wire_block(mut wire, "assistant", tb.finish())
+            .Assistant { text, tool_calls, continuation, .. } => {
+                let replayed: bool = false
+                if continuation is .Some(c) {
+                    if c.provider == "anthropic" && c.protocol == "messages" && c.model == cfg.model {
+                        let blocks_opt: Option<Vec<std.json.Value>> = try {
+                            Option.Some(std.json.decode<Vec<std.json.Value>>(c.payload)?)
+                        } catch {
+                            _ => Option.None,
+                        }
+                        if blocks_opt is .Some(blocks) {
+                            if blocks.len() > 0 {
+                                for b in 0..blocks.len() {
+                                    push_wire_block(mut wire, "assistant", blocks[b].clone())
                                 }
+                                replayed = true
                             }
-                        },
-                        .Redacted { data } => {
-                            if data != "" {
-                                let rb = std.json.object()
-                                rb.push("type", std.json.Value.Str("redacted_thinking"))
-                                rb.push("data", std.json.Value.Str(data.clone()))
-                                push_wire_block(mut wire, "assistant", rb.finish())
-                            }
-                        },
-                        .Encrypted { .. } => {},
+                        }
                     }
                 }
-                // Anthropic rejects trailing whitespace in the final assistant text block.
-                let clean_text: str = if is_last && tool_calls.len() == 0 {
-                    trim_end_ws(text)
-                } else {
-                    text.clone()
-                }
-                if clean_text != "" {
-                    let tb = std.json.object()
-                    tb.push("type", std.json.Value.Str("text"))
-                    tb.push("text", std.json.Value.Str(move clean_text))
-                    push_wire_block(mut wire, "assistant", tb.finish())
-                }
-                for j in 0..tool_calls.len() {
-                    let tc = tool_calls[j]
-                    let ub = std.json.object()
-                    ub.push("type", std.json.Value.Str("tool_use"))
-                    ub.push("id", std.json.Value.Str(tc.id.clone()))
-                    ub.push("name", std.json.Value.Str(tc.name.clone()))
-                    ub.push("input", parse_tool_input(tc.arg))
-                    push_wire_block(mut wire, "assistant", ub.finish())
+                if !replayed {
+                    // Anthropic rejects trailing whitespace in the final assistant text block.
+                    let clean_text: str = if is_last && tool_calls.len() == 0 {
+                        trim_end_ws(text)
+                    } else {
+                        text.clone()
+                    }
+                    if clean_text != "" {
+                        let tb = std.json.object()
+                        tb.push("type", std.json.Value.Str("text"))
+                        tb.push("text", std.json.Value.Str(move clean_text))
+                        push_wire_block(mut wire, "assistant", tb.finish())
+                    }
+                    for j in 0..tool_calls.len() {
+                        let tc = tool_calls[j]
+                        let ub = std.json.object()
+                        ub.push("type", std.json.Value.Str("tool_use"))
+                        ub.push("id", std.json.Value.Str(tc.id.clone()))
+                        ub.push("name", std.json.Value.Str(tc.name.clone()))
+                        ub.push("input", parse_tool_input(tc.arg))
+                        push_wire_block(mut wire, "assistant", ub.finish())
+                    }
                 }
             },
         }
@@ -375,7 +369,7 @@ priv fn anthropic_build_request_ex(
 }
 
 /// anthropic_parse_response decodes an Anthropic Messages JSON response body into ModelReply.
-pub fn anthropic_parse_response(body: str) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+pub fn anthropic_parse_response(body: str, model: str = "") -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
     let resp: AnthropicResp = try {
         std.json.decode<AnthropicResp>(body)?
     } catch {
@@ -390,31 +384,49 @@ pub fn anthropic_parse_response(body: str) -> tardigrade.agent.ModelReply fails 
     }
     let resp_id: str = resp.id ?? "msg"
     let text: str = ""
+    let reasoning_text: str = ""
     let tool_calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
-    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+    let replay_blocks = std.buf.new<std.json.Value>()
+    let has_continuation: bool = false
     for i in 0..resp.content.len() {
         let blk = resp.content[i]
         if blk.r#type == "text" {
             if blk.text is .Some(t) {
                 text.push(t)
+                if t != "" {
+                    let tb = std.json.object()
+                    tb.push("type", std.json.Value.Str("text"))
+                    tb.push("text", std.json.Value.Str(t.clone()))
+                    replay_blocks.push(tb.finish())
+                }
             }
         } else if blk.r#type == "thinking" {
             let t: str = match blk.thinking {
                 .Some(s) => s.clone(),
                 .None => "",
             }
-            let sig: Option<str> = match blk.signature {
-                .Some(s) => if s != "" { Option.Some(s.clone()) } else { Option.None },
-                .None => Option.None,
+            if t != "" {
+                if reasoning_text != "" { reasoning_text.push("\n") }
+                reasoning_text.push(t)
             }
-            reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
-                text: move t,
-                signature: move sig,
-            })
+            if blk.signature is .Some(sig) {
+                if sig != "" {
+                    let tb = std.json.object()
+                    tb.push("type", std.json.Value.Str("thinking"))
+                    tb.push("thinking", std.json.Value.Str(move t))
+                    tb.push("signature", std.json.Value.Str(sig.clone()))
+                    replay_blocks.push(tb.finish())
+                    has_continuation = true
+                }
+            }
         } else if blk.r#type == "redacted_thinking" {
             if blk.data is .Some(d) {
                 if d != "" {
-                    reasoning.push(tardigrade.agent.ReasoningBlock.Redacted { data: d.clone() })
+                    let rb = std.json.object()
+                    rb.push("type", std.json.Value.Str("redacted_thinking"))
+                    rb.push("data", std.json.Value.Str(d.clone()))
+                    replay_blocks.push(rb.finish())
+                    has_continuation = true
                 }
             }
         } else if blk.r#type == "tool_use" {
@@ -430,12 +442,33 @@ pub fn anthropic_parse_response(body: str) -> tardigrade.agent.ModelReply fails 
                 .Some(v) => std.json.encode<std.json.Value>(v),
                 .None => "{}",
             }
+            let ub = std.json.object()
+            ub.push("type", std.json.Value.Str("tool_use"))
+            ub.push("id", std.json.Value.Str(id.clone()))
+            ub.push("name", std.json.Value.Str(name.clone()))
+            ub.push("input", parse_tool_input(arg))
+            replay_blocks.push(ub.finish())
             tool_calls.push(tardigrade.agent.ToolCall {
                 id: move id,
                 name: move name,
                 arg: move arg,
             })
         }
+    }
+    let reasoning: Option<str> = if reasoning_text != "" {
+        Option.Some(move reasoning_text)
+    } else {
+        Option.None
+    }
+    let continuation: Option<tardigrade.agent.Continuation> = if has_continuation {
+        Option.Some(tardigrade.agent.Continuation {
+            provider: "anthropic",
+            protocol: "messages",
+            model: model.clone(),
+            payload: std.json.encode<std.json.Value>(std.json.Value.List(move replay_blocks)),
+        })
+    } else {
+        Option.None
     }
     let usage: Option<tardigrade.agent.ModelUsage> = match resp.usage {
         .Some(u) => Option.Some(tardigrade.agent.ModelUsage {
@@ -448,6 +481,7 @@ pub fn anthropic_parse_response(body: str) -> tardigrade.agent.ModelReply fails 
         text: move text,
         tool_calls: move tool_calls,
         reasoning: move reasoning,
+        continuation: move continuation,
         usage,
     }
 }
@@ -779,7 +813,7 @@ pub fn anthropic_stream_step(
 }
 
 /// anthropic_stream_finish finalizes acc into one ModelReply and ensures Done was emitted once.
-pub fn anthropic_stream_finish(mut acc: AnthropicStreamAcc) -> tardigrade.agent.ModelReply
+pub fn anthropic_stream_finish(mut acc: AnthropicStreamAcc, model: str = "") -> tardigrade.agent.ModelReply
     needs { tardigrade.agent.StreamSink }
 {
     if !acc.done_emitted {
@@ -798,23 +832,67 @@ pub fn anthropic_stream_finish(mut acc: AnthropicStreamAcc) -> tardigrade.agent.
             arg: move arg,
         })
     }
-    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+    let reasoning_text: str = ""
+    let replay_blocks = std.buf.new<std.json.Value>()
+    let has_continuation: bool = false
     for i in 0..acc.thinking.len() {
         let th = acc.thinking[i]
-        let sig: Option<str> = if th.signature != "" { Option.Some(th.signature.clone()) } else { Option.None }
-        reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
-            text: th.text.clone(),
-            signature: move sig,
-        })
+        if th.text != "" {
+            if reasoning_text != "" { reasoning_text.push("\n") }
+            reasoning_text.push(th.text)
+        }
+        if th.signature != "" {
+            let tb = std.json.object()
+            tb.push("type", std.json.Value.Str("thinking"))
+            tb.push("thinking", std.json.Value.Str(th.text.clone()))
+            tb.push("signature", std.json.Value.Str(th.signature.clone()))
+            replay_blocks.push(tb.finish())
+            has_continuation = true
+        }
     }
     for i in 0..acc.redacted.len() {
-        reasoning.push(tardigrade.agent.ReasoningBlock.Redacted {
-            data: acc.redacted[i].clone(),
+        let rb = std.json.object()
+        rb.push("type", std.json.Value.Str("redacted_thinking"))
+        rb.push("data", std.json.Value.Str(acc.redacted[i].clone()))
+        replay_blocks.push(rb.finish())
+        has_continuation = true
+    }
+    if has_continuation {
+        if acc.text != "" {
+            let tb = std.json.object()
+            tb.push("type", std.json.Value.Str("text"))
+            tb.push("text", std.json.Value.Str(acc.text.clone()))
+            replay_blocks.push(tb.finish())
+        }
+        for i in 0..tool_calls.len() {
+            let tc = tool_calls[i]
+            let ub = std.json.object()
+            ub.push("type", std.json.Value.Str("tool_use"))
+            ub.push("id", std.json.Value.Str(tc.id.clone()))
+            ub.push("name", std.json.Value.Str(tc.name.clone()))
+            ub.push("input", parse_tool_input(tc.arg))
+            replay_blocks.push(ub.finish())
+        }
+    }
+    let reasoning: Option<str> = if reasoning_text != "" {
+        Option.Some(move reasoning_text)
+    } else {
+        Option.None
+    }
+    let continuation: Option<tardigrade.agent.Continuation> = if has_continuation {
+        Option.Some(tardigrade.agent.Continuation {
+            provider: "anthropic",
+            protocol: "messages",
+            model: model.clone(),
+            payload: std.json.encode<std.json.Value>(std.json.Value.List(move replay_blocks)),
         })
+    } else {
+        Option.None
     }
     tardigrade.agent.ModelReply {
         text: acc.text.clone(),
         tool_calls: move tool_calls,
         reasoning: move reasoning,
+        continuation: move continuation,
     }
 }

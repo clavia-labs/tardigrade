@@ -81,7 +81,7 @@ priv fn encode_responses_reasoning_item(
 
 /// openai_responses_encode_message encodes one Message into one or more comma-separated
 /// OpenAI Responses API `input` JSON item objects.
-pub fn openai_responses_encode_message(msg: tardigrade.agent.Message) -> str {
+pub fn openai_responses_encode_message(msg: tardigrade.agent.Message, model: str = "") -> str {
     match msg {
         .System { text } => {
             let o = std.json.object()
@@ -111,18 +111,16 @@ pub fn openai_responses_encode_message(msg: tardigrade.agent.Message) -> str {
             o.push("content", std.json.Value.Str(move first))
             std.json.encode<std.json.Value>(o.finish())
         },
-        .Assistant { text, tool_calls, reasoning } => {
-            let out: str = ""
-            for r in 0..reasoning.len() {
-                if reasoning[r] is .Encrypted { id, encrypted_content, summary } {
-                    if encrypted_content != "" {
-                        if out != "" { out.push(",") }
-                        let ri = encode_responses_reasoning_item(id, encrypted_content, summary.view_of())
-                        out.push(std.json.encode<std.json.Value>(ri))
+        .Assistant { text, tool_calls, continuation, .. } => {
+            if continuation is .Some(c) {
+                if c.provider == "openai" && c.protocol == "responses" && c.model == model {
+                    if c.payload.len() > 2 && c.payload.byte(0) == 91u8 && c.payload.byte(c.payload.len() - 1) == 93u8 {
+                        return c.payload[1..(c.payload.len() - 1)].clone()
                     }
                 }
             }
-            if text != "" || (tool_calls.len() == 0 && out == "") {
+            let out: str = ""
+            if text != "" || tool_calls.len() == 0 {
                 let parts = std.buf.new<std.json.Value>()
                 if text != "" {
                     let p = std.json.object()
@@ -134,7 +132,6 @@ pub fn openai_responses_encode_message(msg: tardigrade.agent.Message) -> str {
                 m.push("type", std.json.Value.Str("message"))
                 m.push("role", std.json.Value.Str("assistant"))
                 m.push("content", std.json.Value.List(move parts))
-                if out != "" { out.push(",") }
                 out.push(std.json.encode<std.json.Value>(m.finish()))
             }
             for i in 0..tool_calls.len() {
@@ -285,34 +282,47 @@ priv fn openai_responses_build_request_ex(
                 o.push("content", encode_responses_user_parts(parts.view_of())?)
                 input_items.push(o.finish())
             },
-            .Assistant { text, tool_calls, reasoning } => {
-                for r in 0..reasoning.len() {
-                    if reasoning[r] is .Encrypted { id, encrypted_content, summary } {
-                        if encrypted_content != "" {
-                            input_items.push(encode_responses_reasoning_item(id, encrypted_content, summary.view_of()))
+            .Assistant { text, tool_calls, continuation, .. } => {
+                let replayed: bool = false
+                if continuation is .Some(c) {
+                    if c.provider == "openai" && c.protocol == "responses" && c.model == cfg.model {
+                        let items_opt: Option<Vec<std.json.Value>> = try {
+                            Option.Some(std.json.decode<Vec<std.json.Value>>(c.payload)?)
+                        } catch {
+                            _ => Option.None,
+                        }
+                        if items_opt is .Some(items) {
+                            if items.len() > 0 {
+                                for k in 0..items.len() {
+                                    input_items.push(items[k].clone())
+                                }
+                                replayed = true
+                            }
                         }
                     }
                 }
-                if text != "" {
-                    let parts = std.buf.new<std.json.Value>()
-                    let p = std.json.object()
-                    p.push("type", std.json.Value.Str("output_text"))
-                    p.push("text", std.json.Value.Str(text.clone()))
-                    parts.push(p.finish())
-                    let m = std.json.object()
-                    m.push("type", std.json.Value.Str("message"))
-                    m.push("role", std.json.Value.Str("assistant"))
-                    m.push("content", std.json.Value.List(move parts))
-                    input_items.push(m.finish())
-                }
-                for j in 0..tool_calls.len() {
-                    let tc = tool_calls[j]
-                    let fc = std.json.object()
-                    fc.push("type", std.json.Value.Str("function_call"))
-                    fc.push("call_id", std.json.Value.Str(tc.id.clone()))
-                    fc.push("name", std.json.Value.Str(tc.name.clone()))
-                    fc.push("arguments", std.json.Value.Str(ensure_json_arguments(tc.arg)))
-                    input_items.push(fc.finish())
+                if !replayed {
+                    if text != "" {
+                        let parts = std.buf.new<std.json.Value>()
+                        let p = std.json.object()
+                        p.push("type", std.json.Value.Str("output_text"))
+                        p.push("text", std.json.Value.Str(text.clone()))
+                        parts.push(p.finish())
+                        let m = std.json.object()
+                        m.push("type", std.json.Value.Str("message"))
+                        m.push("role", std.json.Value.Str("assistant"))
+                        m.push("content", std.json.Value.List(move parts))
+                        input_items.push(m.finish())
+                    }
+                    for j in 0..tool_calls.len() {
+                        let tc = tool_calls[j]
+                        let fc = std.json.object()
+                        fc.push("type", std.json.Value.Str("function_call"))
+                        fc.push("call_id", std.json.Value.Str(tc.id.clone()))
+                        fc.push("name", std.json.Value.Str(tc.name.clone()))
+                        fc.push("arguments", std.json.Value.Str(ensure_json_arguments(tc.arg)))
+                        input_items.push(fc.finish())
+                    }
                 }
             },
             .Tool { call_id, output } => {
@@ -425,7 +435,7 @@ priv fn openai_responses_build_request_ex(
 }
 
 /// openai_responses_parse_response decodes an OpenAI /v1/responses JSON response body into ModelReply.
-pub fn openai_responses_parse_response(body: str) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+pub fn openai_responses_parse_response(body: str, model: str = "") -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
     let resp: ResponsesResp = try {
         std.json.decode<ResponsesResp>(body)?
     } catch {
@@ -440,21 +450,37 @@ pub fn openai_responses_parse_response(body: str) -> tardigrade.agent.ModelReply
     }
     let resp_id: str = resp.id ?? "resp"
     let text: str = ""
+    let reasoning_text: str = ""
     let tool_calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
-    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+    let replay_items = std.buf.new<std.json.Value>()
+    let has_continuation: bool = false
 
     for i in 0..resp.output.len() {
         let item = resp.output[i]
         if item.r#type == "message" {
+            let msg_text: str = ""
             if item.content is .Some(parts) {
                 for j in 0..parts.len() {
                     let p = parts[j]
                     if p.r#type == "output_text" || p.r#type == "text" {
                         if p.text is .Some(t) {
                             text.push(t)
+                            msg_text.push(t)
                         }
                     }
                 }
+            }
+            if msg_text != "" {
+                let parts = std.buf.new<std.json.Value>()
+                let p = std.json.object()
+                p.push("type", std.json.Value.Str("output_text"))
+                p.push("text", std.json.Value.Str(move msg_text))
+                parts.push(p.finish())
+                let m = std.json.object()
+                m.push("type", std.json.Value.Str("message"))
+                m.push("role", std.json.Value.Str("assistant"))
+                m.push("content", std.json.Value.List(move parts))
+                replay_items.push(m.finish())
             }
         } else if item.r#type == "function_call" {
             let id: str = match item.call_id {
@@ -472,6 +498,12 @@ pub fn openai_responses_parse_response(body: str) -> tardigrade.agent.ModelReply
                 .Some(s) => if s != "" { s.clone() } else { "{}" },
                 .None => "{}",
             }
+            let fc = std.json.object()
+            fc.push("type", std.json.Value.Str("function_call"))
+            fc.push("call_id", std.json.Value.Str(id.clone()))
+            fc.push("name", std.json.Value.Str(name.clone()))
+            fc.push("arguments", std.json.Value.Str(ensure_json_arguments(arg)))
+            replay_items.push(fc.finish())
             tool_calls.push(tardigrade.agent.ToolCall {
                 id: move id,
                 name: move name,
@@ -483,39 +515,41 @@ pub fn openai_responses_parse_response(body: str) -> tardigrade.agent.ModelReply
                 for j in 0..parts.len() {
                     if parts[j].text is .Some(t) {
                         if t != "" {
+                            if reasoning_text != "" { reasoning_text.push("\n") }
+                            reasoning_text.push(t)
                             sum_texts.push(t.clone())
                         }
                     }
                 }
             }
-            let enc_opt: Option<str> = match item.encrypted_content {
-                .Some(e) => if e != "" { Option.Some(e.clone()) } else { Option.None },
-                .None => Option.None,
-            }
-            if enc_opt is .Some(enc) {
-                let rid: str = match item.id {
-                    .Some(s) => s.clone(),
-                    .None => "",
+            if item.encrypted_content is .Some(enc) {
+                if enc != "" {
+                    let rid: str = match item.id {
+                        .Some(s) => s.clone(),
+                        .None => "",
+                    }
+                    replay_items.push(encode_responses_reasoning_item(rid, enc, sum_texts.view_of()))
+                    has_continuation = true
                 }
-                reasoning.push(tardigrade.agent.ReasoningBlock.Encrypted {
-                    id: move rid,
-                    encrypted_content: move enc,
-                    summary: move sum_texts,
-                })
-            } else if sum_texts.len() > 0 {
-                let r_text: str = ""
-                for j in 0..sum_texts.len() {
-                    if j > 0 { r_text.push("\n") }
-                    r_text.push(sum_texts[j])
-                }
-                reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
-                    text: move r_text,
-                    signature: Option.None,
-                })
             }
         }
     }
 
+    let reasoning: Option<str> = if reasoning_text != "" {
+        Option.Some(move reasoning_text)
+    } else {
+        Option.None
+    }
+    let continuation: Option<tardigrade.agent.Continuation> = if has_continuation {
+        Option.Some(tardigrade.agent.Continuation {
+            provider: "openai",
+            protocol: "responses",
+            model: model.clone(),
+            payload: std.json.encode<std.json.Value>(std.json.Value.List(move replay_items)),
+        })
+    } else {
+        Option.None
+    }
     let usage: Option<tardigrade.agent.ModelUsage> = match resp.usage {
         .Some(u) => Option.Some(tardigrade.agent.ModelUsage {
             input_tokens: u.input_tokens ?? 0,
@@ -527,6 +561,7 @@ pub fn openai_responses_parse_response(body: str) -> tardigrade.agent.ModelReply
         text: move text,
         tool_calls: move tool_calls,
         reasoning: move reasoning,
+        continuation: move continuation,
         usage,
     }
 }
@@ -560,7 +595,7 @@ priv struct ResponsesActiveTool {
 pub struct OpenAiResponsesStreamAcc {
     priv text: str = "",
     priv reasoning: str = "",
-    priv encrypted: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>(),
+    priv encrypted_items: Vec<str> = Vec.new<str>(),
     priv tools: Vec<ResponsesActiveTool> = Vec.new<ResponsesActiveTool>(),
     priv usage: Option<tardigrade.agent.ModelUsage> = Option.None,
     priv finish_reason: Option<str> = Option.None,
@@ -706,11 +741,8 @@ pub fn openai_responses_stream_step(
                             .Some(s) => s.clone(),
                             .None => "",
                         }
-                        acc.encrypted.push(tardigrade.agent.ReasoningBlock.Encrypted {
-                            id: move rid,
-                            encrypted_content: enc.clone(),
-                            summary: move sum_texts,
-                        })
+                        let ri = encode_responses_reasoning_item(rid, enc, sum_texts.view_of())
+                        acc.encrypted_items.push(std.json.encode<std.json.Value>(ri))
                     }
                 }
             }
@@ -760,7 +792,7 @@ pub fn openai_responses_stream_step(
 }
 
 /// openai_responses_stream_finish finalizes acc into one ModelReply and ensures Done was emitted once.
-pub fn openai_responses_stream_finish(mut acc: OpenAiResponsesStreamAcc) -> tardigrade.agent.ModelReply
+pub fn openai_responses_stream_finish(mut acc: OpenAiResponsesStreamAcc, model: str = "") -> tardigrade.agent.ModelReply
     needs { tardigrade.agent.StreamSink }
 {
     if !acc.done_emitted {
@@ -779,21 +811,55 @@ pub fn openai_responses_stream_finish(mut acc: OpenAiResponsesStreamAcc) -> tard
             arg: move arg,
         })
     }
-    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
-    if acc.encrypted.len() > 0 {
-        for i in 0..acc.encrypted.len() {
-            reasoning.push(acc.encrypted[i].clone())
+    let reasoning: Option<str> = if acc.reasoning != "" {
+        Option.Some(acc.reasoning.clone())
+    } else {
+        Option.None
+    }
+    let continuation: Option<tardigrade.agent.Continuation> = if acc.encrypted_items.len() > 0 {
+        let payload: str = "["
+        for i in 0..acc.encrypted_items.len() {
+            if i > 0 { payload.push(",") }
+            payload.push(acc.encrypted_items[i])
         }
-    } else if acc.reasoning != "" {
-        reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
-            text: acc.reasoning.clone(),
-            signature: Option.None,
+        if acc.text != "" {
+            let parts = std.buf.new<std.json.Value>()
+            let p = std.json.object()
+            p.push("type", std.json.Value.Str("output_text"))
+            p.push("text", std.json.Value.Str(acc.text.clone()))
+            parts.push(p.finish())
+            let m = std.json.object()
+            m.push("type", std.json.Value.Str("message"))
+            m.push("role", std.json.Value.Str("assistant"))
+            m.push("content", std.json.Value.List(move parts))
+            payload.push(",")
+            payload.push(std.json.encode<std.json.Value>(m.finish()))
+        }
+        for i in 0..tool_calls.len() {
+            let tc = tool_calls[i]
+            let fc = std.json.object()
+            fc.push("type", std.json.Value.Str("function_call"))
+            fc.push("call_id", std.json.Value.Str(tc.id.clone()))
+            fc.push("name", std.json.Value.Str(tc.name.clone()))
+            fc.push("arguments", std.json.Value.Str(ensure_json_arguments(tc.arg)))
+            payload.push(",")
+            payload.push(std.json.encode<std.json.Value>(fc.finish()))
+        }
+        payload.push("]")
+        Option.Some(tardigrade.agent.Continuation {
+            provider: "openai",
+            protocol: "responses",
+            model: model.clone(),
+            payload: move payload,
         })
+    } else {
+        Option.None
     }
     tardigrade.agent.ModelReply {
         text: acc.text.clone(),
         tool_calls: move tool_calls,
         reasoning: move reasoning,
+        continuation: move continuation,
         usage: acc.usage,
     }
 }
