@@ -70,8 +70,8 @@ pub shareable service ThreadQuery {
     fn query(req: QueryReq) -> str fails { ThreadQueryError }
 }
 
-/// threads_contract returns the Contract for the built-in "threads" library.
-pub fn threads_contract() -> Contract {
+/// threads returns the Contract for the built-in "threads" library.
+pub fn threads() -> Contract {
     Contract {
         name: "threads",
         description: "Discover, full-text search (FTS5 snippets), page event slices, and run read-only SQL over durable thread event logs.",

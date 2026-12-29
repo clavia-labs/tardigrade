@@ -35,38 +35,38 @@ pub struct SqlCountRow {
     @std.Json(default: true) pub c: u64,
 }
 
-/// op_sql encodes a `sql` HostIo syscall.
-pub fn op_sql(sql: str, params_json: str = "[]") -> str {
-    let sql_j = std.json.encode(sql)
+/// sql encodes a `sql` HostIo syscall.
+pub fn sql(query: str, params_json: str = "[]") -> str {
+    let sql_j = std.json.encode(query)
     "{\"op\":\"sql\",\"sql\":$sql_j,\"params\":$params_json}"
 }
 
-/// op_sql_fts encodes a `sql` HostIo syscall that ensures the lazy FTS5 index exists first.
-pub fn op_sql_fts(sql: str, params_json: str = "[]") -> str {
-    let sql_j = std.json.encode(sql)
+/// sql_fts encodes a `sql` HostIo syscall that ensures the lazy FTS5 index exists first.
+pub fn sql_fts(query: str, params_json: str = "[]") -> str {
+    let sql_j = std.json.encode(query)
     "{\"op\":\"sql\",\"fts\":true,\"sql\":$sql_j,\"params\":$params_json}"
 }
 
-/// op_load_checkpoint encodes the `sql` syscall to fetch the latest durable checkpoint.
-pub fn op_load_checkpoint() -> str {
-    op_sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
+/// load_checkpoint encodes the `sql` syscall to fetch the latest durable checkpoint.
+pub fn load_checkpoint() -> str {
+    sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
 }
 
-/// op_buf_info encodes a `buf_info` HostIo syscall.
-pub fn op_buf_info(key: str) -> str {
+/// buf_info encodes a `buf_info` HostIo syscall.
+pub fn buf_info(key: str) -> str {
     let kj = std.json.encode(key)
     "{\"op\":\"buf_info\",\"key\":$kj}"
 }
 
-/// op_buf_reset encodes a `buf_reset` HostIo syscall.
-pub fn op_buf_reset(key: str, tag: str) -> str {
+/// buf_reset encodes a `buf_reset` HostIo syscall.
+pub fn buf_reset(key: str, tag: str) -> str {
     let kj = std.json.encode(key)
     let tj = std.json.encode(tag)
     "{\"op\":\"buf_reset\",\"key\":$kj,\"tag\":$tj}"
 }
 
-/// op_buf_append encodes a `buf_append` HostIo syscall.
-pub fn op_buf_append(key: str, chunks: [str]) -> str {
+/// buf_append encodes a `buf_append` HostIo syscall.
+pub fn buf_append(key: str, chunks: [str]) -> str {
     let kj = std.json.encode(key)
     let out: str = "{\"op\":\"buf_append\",\"key\":$kj,\"chunks\":["
     for i in 0..chunks.len() {
@@ -77,8 +77,8 @@ pub fn op_buf_append(key: str, chunks: [str]) -> str {
     out
 }
 
-/// op_fetch encodes a POST `fetch` HostIo syscall with bearer auth from `bearer_env`.
-pub fn op_fetch(url: str, body: str, bearer_env: str = "") -> str {
+/// fetch encodes a POST `fetch` HostIo syscall with optional bearer auth from `bearer_env`.
+pub fn fetch(url: str, body: str, bearer_env: str = "") -> str {
     let url_j = std.json.encode(url)
     let body_j = std.json.encode(body)
     if bearer_env != "" {
@@ -89,8 +89,8 @@ pub fn op_fetch(url: str, body: str, bearer_env: str = "") -> str {
     }
 }
 
-/// op_fetch_io encodes a general `fetch` HostIo syscall (method, headers, optional bearer_env and body).
-pub fn op_fetch_io(
+/// fetch_io encodes a general `fetch` HostIo syscall (method, headers, optional bearer_env and body).
+pub fn fetch_io(
     method: str,
     url: str,
     headers_json: str = "{}",
@@ -113,16 +113,16 @@ pub fn op_fetch_io(
     out
 }
 
-/// op_alarm encodes an `alarm` HostIo syscall.
-pub fn op_alarm(at_ms: Option<u64>) -> str {
+/// alarm encodes an `alarm` HostIo syscall.
+pub fn alarm(at_ms: Option<u64>) -> str {
     match at_ms {
         .Some(ms) => "{\"op\":\"alarm\",\"at_ms\":$ms}",
         .None => "{\"op\":\"alarm\",\"at_ms\":null}",
     }
 }
 
-/// op_respond encodes a terminal `respond` HostIo syscall.
-pub fn op_respond(status: u16, body: str) -> str {
+/// respond encodes a terminal `respond` HostIo syscall.
+pub fn respond(status: u16, body: str) -> str {
     let body_j = std.json.encode(body)
     "{\"op\":\"respond\",\"status\":$status,\"body\":$body_j}"
 }
@@ -172,14 +172,14 @@ pub fn pack_checkpoint(g: tardigrade.Graph) -> buf<u8> {
     cp_bytes
 }
 
-/// persist_events_sql encodes an atomic multi-statement SQLite transaction inserting `recs` and checkpoint `cp`.
-pub fn persist_events_sql(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
-    let sql: str = ""
+/// persist_events encodes an atomic multi-statement SQLite transaction inserting `recs` and checkpoint `cp`.
+pub fn persist_events(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
+    let query: str = ""
     let params: str = "["
     let first_param: bool = true
     for i in 0..recs.len() {
         let rec = recs[i]
-        if i > 0 { sql.push("; ") }
+        if i > 0 { query.push("; ") }
         if !first_param { params.push(",") }
         first_param = false
         let p_port = std.json.encode(rec.port)
@@ -189,28 +189,28 @@ pub fn persist_events_sql(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
             .Some(pos) => {
                 let p_atom = std.json.encode(pos.atom)
                 let p_sport = std.json.encode(pos.port)
-                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)")
+                query.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)")
                 params.push("$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport")
             },
             .None => {
-                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL)")
+                query.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL)")
                 params.push("$p_port,$p_name,$p_pay")
             },
         }
     }
-    if recs.len() > 0 { sql.push("; ") }
-    sql.push("INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)")
+    if recs.len() > 0 { query.push("; ") }
+    query.push("INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)")
     if !first_param { params.push(",") }
     let cp_b64: str = std.enc.base64_str(cp, std.enc.Base64.Standard)
     let p_cp = std.json.encode(cp_b64)
     params.push("$p_cp]")
-    op_sql(sql, params)
+    sql(query, params)
 }
 
-/// persist_event_sql encodes an atomic SQLite transaction inserting one EventRecord and checkpoint `cp`.
-pub fn persist_event_sql(rec: tardigrade.EventRecord, cp: [u8]) -> str {
+/// persist_event encodes an atomic SQLite transaction inserting one EventRecord and checkpoint `cp`.
+pub fn persist_event(rec: tardigrade.EventRecord, cp: [u8]) -> str {
     let recs: Vec<tardigrade.EventRecord> = [rec.clone()]
-    persist_events_sql(recs.view_of(), cp)
+    persist_events(recs.view_of(), cp)
 }
 
 /// unpack_session decodes a `bind.Pack` session byte slice or returns `fallback` when empty/invalid.
@@ -242,8 +242,8 @@ priv fn push_bytes_lp(mut out: buf<u8>, bytes: [u8]) {
     for i in 0..bytes.len() { out.push(bytes[i]) }
 }
 
-/// pack_drive_wire packs `[next_session_bytes: lp][op_json: lp]` into `out`, returning 0 or -1 with `needed`.
-pub fn pack_drive_wire<S: bind.Pack>(
+/// pack_wire packs `[next_session_bytes: lp][op_json: lp]` into `out`, returning 0 or -1 with `needed`.
+pub fn pack_wire<S: bind.Pack>(
     sess: S,
     op_json: str,
     mut out: [u8],
