@@ -41,7 +41,7 @@ a {
     background 0.15s;
 }
 button:hover,
-a:hover {
+:where(a:hover) {
   color: white;
 }
 h1 {
@@ -59,7 +59,7 @@ mark,
   clip-path: polygon(0 4%, 54% 0, 98% 3%, 100% 95%, 32% 100%, 1% 96%);
   box-decoration-break: clone;
 }
-h1 a:hover {
+h1 a:is(:hover, :focus-visible) {
   background: #fff;
 }
 .tabs button {
