@@ -5,6 +5,14 @@ import { ThemeToggle } from "../site/ThemeToggle"
 import { DocSearch } from "./Search"
 import { DEFAULT_DOC_ROUTE, docSections, type Doc } from "./load"
 
+export const SidebarTools = (): ReactElement => (
+    <div className="docs-sidebar-tools">
+      <a href="https://github.com/clavia-labs/tardigrade" target="_blank" rel="noreferrer" aria-label="GitHub" title="GitHub"><GithubLogo aria-hidden="true" /></a>
+      <Link to="/notes" aria-label="Field notes" title="Field notes"><Notebook aria-hidden="true" /></Link>
+      <ThemeToggle />
+    </div>
+)
+
 // HIDDEN_SECTIONS omits secondary sections from navigation while keeping their pages accessible.
 const HIDDEN_SECTIONS = new Set(["Platforms", "Guides", "References", "Examples", "Migration"])
 
@@ -61,11 +69,7 @@ export const Sidebar = ({ current }: { readonly current: Doc }): ReactElement =>
   }) : []
   return <aside className="guide-sidebar" data-open={open}>
     <div className="docs-sidebar-brand"><Link to="/" className="brand" aria-label="Tardigrade introduction"><span>Tardigrade</span></Link><button className="docs-menu-toggle" type="button" aria-label={open ? "Close navigation" : "Open navigation"} aria-expanded={open} aria-controls="docs-navigation" onClick={() => setOpen(!open)}>{open ? <X /> : <List />}</button></div>
-    <div className="docs-sidebar-tools">
-      <a href="https://github.com/clavia-labs/tardigrade" target="_blank" rel="noreferrer" aria-label="GitHub" title="GitHub"><GithubLogo aria-hidden="true" /></a>
-      <Link to="/notes" aria-label="Field notes" title="Field notes"><Notebook aria-hidden="true" /></Link>
-      <ThemeToggle />
-    </div>
+    {current.frontmatter.route === DEFAULT_DOC_ROUTE ? null : <SidebarTools />}
     <DocSearch />
     <nav ref={navigation} id="docs-navigation" className="docs-navigation" aria-label="Documentation">
       {note ? <div className="docs-note-nav">

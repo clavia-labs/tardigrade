@@ -535,15 +535,16 @@ details p {
 }
 @media (max-width: 780px) {
   #scene {
-    grid-template-columns: 45% 41%;
-    row-gap: 100px;
+    grid-template-columns: 39% 39%;
+    row-gap: 76px;
     max-width: 490px;
     margin: 24px auto 55px;
   }
   .station:first-child {
     grid-column: 1/-1;
     justify-self: start;
-    width: 85%;
+    width: 100%;
+    padding-left: 22px;
   }
   #entries li {
     font-size: 14px;
@@ -551,8 +552,8 @@ details p {
     grid-template-columns: 3ch 1fr;
   }
   .boundary {
-    left: 48%;
-    top: 314px;
+    left: 50%;
+    top: 290px;
   }
   .boundary span {
     left: 6px;
@@ -662,7 +663,7 @@ details p {
 .service-art.active {
   color: var(--red);
 }
-@media (max-width: 780px) {
+@media (max-width: 980px) {
   .agent-graph {
     display: block;
   }
@@ -671,7 +672,7 @@ details p {
   }
   .service {
     display: inline-block;
-    line-height: 5.3em;
+    line-height: 2.6em;
   }
   .services {
     position: absolute;
@@ -681,10 +682,10 @@ details p {
   }
   .service-art {
     font-size: clamp(12px, 2.5vw, 14px);
-    height: 5.3em;
+    height: 2.6em;
   }
   .service-art svg {
-    width: 4.5em;
+    width: 2em;
   }
   .service-art span {
     display: none;

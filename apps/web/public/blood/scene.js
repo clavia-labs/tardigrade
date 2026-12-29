@@ -59,35 +59,28 @@ function layout() {
   const right = atom.x + atom.r * 0.99,
     left = atom.x - atom.r * 0.99;
   const edge = world.x - world.r * 0.94;
-  if (call.y < atom.y - 120) {
-    const bend = bounds.width * 0.68;
+  if (matchMedia("(max-width: 780px)").matches) {
+    const entry = document.querySelector("#entries li:nth-child(3) em").getBoundingClientRect();
+    const y = entry.top - bounds.top + entry.height / 2;
+    const turn = result.y + 46;
+    const top = atom.y - atom.r * 0.88;
     wire(
-      [x, call.y],
+      [entry.left - bounds.left - 5, y],
       [
-        [bend + 60, call.y, bend, call.y + 94, atom.x + 20, call.y + 124],
-        [
-          atom.x,
-          call.y + 144,
-          atom.x,
-          atom.y - atom.r - 15,
-          atom.x,
-          atom.y - atom.r * 0.8,
-        ],
+        [5, y, 5, y + 6, 5, y + 18],
+        [5, turn + 12, atom.x, turn - 24, atom.x, top],
       ],
       "event",
-      atom.x - 30,
-      atom.y - atom.r - 6,
+      25,
+      turn + 24,
     );
-    const outer = bounds.width - 5;
+    const from = world.y - world.r * 0.94;
     wire(
-      [world.x + world.r * 0.67, world.y - world.r * 0.66],
-      [
-        [outer, world.y - world.r, outer, result.y, outer - 54, result.y],
-        [outer - 92, result.y, rx + 40, result.y, rx, result.y],
-      ],
+      [world.x, from],
+      [[world.x, result.y, world.x, result.y, rx, result.y]],
       "event",
-      outer - 57,
-      result.y - 10,
+      (rx + world.x) / 2,
+      result.y - 12,
     );
   } else {
     const mid = (x + left) / 2;

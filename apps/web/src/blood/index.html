@@ -476,7 +476,7 @@ impl tardigrade.Reduce&lt;i64, CounterEvent&gt; for Count {
         hidden
       >
         <div class="agent-graph">
-          <pre><code id="workflow-function"><b>fn</b> resume_workflow(name: <i>str</i>, payload: <i>str</i>) -&gt; <i>tardigrade.DrainReport</i>
+          <pre><code id="workflow-function"><b>fn</b> resume_workflow(name: <i>str</i>, payload: <i>str</i>) <span style="white-space: nowrap">-&gt;</span> <i>tardigrade.DrainReport</i>
   <b>needs</b> {
     <span class="service">std.tasks.Tasks,</span>
     <span class="service">tardigrade.services.EventLog,</span>
@@ -486,7 +486,7 @@ impl tardigrade.Reduce&lt;i64, CounterEvent&gt; for Count {
   }
   <b>fails</b> { tardigrade.services.EventLogError }
 {
-  <b>let</b> actor = tardigrade.Actor.wake(tardigrade.workflow.Program {})?
+  <b>let</b> actor = tardigrade.Actor.wake(<wbr>tardigrade.workflow.Program {})?
   tardigrade.workflow.signal(<b>mut</b> actor, name, payload)?
   tardigrade.workflow.run(<b>mut</b> actor)?
 }</code></pre>

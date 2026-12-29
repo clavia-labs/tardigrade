@@ -95,14 +95,14 @@ function wireServices(graph) {
   function layout() {
     const bounds = graph.getBoundingClientRect();
     const first = tokens[0].getBoundingClientRect();
-    const mobile = matchMedia("(max-width:780px)").matches;
+    const mobile = getComputedStyle(rail).position === "absolute";
     rail.style.top = mobile ? first.top - bounds.top + "px" : "";
     for (const { token, art, link } of links) {
       const a = token.getBoundingClientRect(),
         b = art.firstChild.getBoundingClientRect();
       const x = a.right - bounds.left + 9,
         y = a.top - bounds.top + a.height / 2;
-      const u = b.left - bounds.left + b.width * 0.08,
+      const u = b.left - bounds.left + (mobile ? -5 : b.width * 0.08),
         v = b.top - bounds.top + b.height / 2;
       const bend = mobile ? (x + u) / 2 : u - 0.095 * bounds.width;
       const d = `M${x} ${y} H${mobile ? x : Math.max(x, bounds.width * 0.36)} C${bend} ${y} ${bend} ${v} ${u} ${v}`;

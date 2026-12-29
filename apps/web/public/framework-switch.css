@@ -1,8 +1,8 @@
 nav.framework-switch {
   position: absolute;
   z-index: 9;
-  top: 62px;
-  right: max(5%, 50% - 390px);
+  top: 14px;
+  right: 24px;
   display: grid;
   grid-template-columns: 92px 58px;
   gap: 2px;
@@ -25,16 +25,22 @@ nav.framework-switch a[aria-current] {
   background: var(--ink, var(--red));
   color: var(--bg, #100e0d);
 }
+.framework-header .docs-sidebar-tools {
+  position: absolute;
+  top: 18px;
+  right: 196px;
+}
 @media (max-width: 800px) {
   nav.framework-switch {
     top: 24px;
     right: 6%;
   }
-  .guide-shell:has(.framework-switch) .docs-sidebar-brand .brand {
+  .framework-header + .guide-shell .docs-sidebar-brand .brand {
     display: none;
   }
-  .guide-shell:has(.framework-switch) .docs-sidebar-tools {
-    left: 42px;
+  .framework-header .docs-sidebar-tools {
+    top: 28px;
+    left: calc(6% + 42px);
     right: auto;
   }
 }
@@ -43,8 +49,8 @@ nav.framework-switch a[aria-current] {
     grid-template-columns: 74px 44px;
     font-size: 12px;
   }
-  .guide-shell:has(.framework-switch) .docs-sidebar-tools {
-    left: 38px;
+  .framework-header .docs-sidebar-tools {
+    left: calc(6% + 38px);
     gap: 0;
   }
 }
