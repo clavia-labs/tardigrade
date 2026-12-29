@@ -144,6 +144,27 @@ pub fn stream_close() -> str {
     "{\"op\":\"stream_close\"}"
 }
 
+/// sandbox encodes a `sandbox` HostIo syscall to run a JS script inside an isolated Dynamic Worker.
+pub fn sandbox(
+    script: str,
+    input: str,
+    results_json: str,
+    libraries: [str],
+    loader_env: str = "LOADER",
+) -> str {
+    let sj = std.json.encode(script)
+    let ij = std.json.encode(input)
+    let rj: str = if results_json == "" { "[]" } else { results_json.clone() }
+    let libs: str = "["
+    for i in 0..libraries.len() {
+        if i > 0 { libs.push(",") }
+        libs.push(std.json.encode(libraries[i]))
+    }
+    libs.push("]")
+    let lj = std.json.encode(loader_env)
+    "{\"op\":\"sandbox\",\"script\":$sj,\"input\":$ij,\"results\":$rj,\"libraries\":$libs,\"loader_env\":$lj}"
+}
+
 /// alarm encodes an `alarm` HostIo syscall.
 pub fn alarm(at_ms: Option<u64>) -> str {
     match at_ms {

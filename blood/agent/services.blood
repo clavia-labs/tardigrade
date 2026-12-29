@@ -34,6 +34,25 @@ pub fn tools(catalog: tardigrade.libraries.Catalog) -> Vec<ToolDef> {
     out
 }
 
+/// code_mode adapts a libraries Catalog into a single `execute` ToolDef for sandboxed JS orchestration.
+pub fn code_mode(catalog: tardigrade.libraries.Catalog) -> ToolDef {
+    let methods = catalog.methods()
+    let desc: str = "Run an async JavaScript function in an isolated sandbox with access to these async library methods (pass a single JSON object argument and await each call):\n"
+    for i in 0..methods.len() {
+        let q = methods[i]
+        desc.push("- ${q.library}.${q.spec.name}(args): ${q.spec.description} | schema: ${q.spec.parameters_json}\n")
+    }
+    desc.push("Return the final value from your script (e.g. `const a = await calc.mul({ a: 2, b: 3 }); return a;`).")
+    let params: str = tardigrade.libraries.Schema.object()
+        .req_str("code", "Async JavaScript body or function calling the available library methods and returning a result.")
+        .finish()
+    ToolDef {
+        name: "execute",
+        description: move desc,
+        parameters_json: move params,
+    }
+}
+
 /// LibraryTools adapts a validated libraries Catalog and Host into the agent Tools execution layer.
 pub layer LibraryTools(catalog: tardigrade.libraries.Catalog): Tools
     needs { tardigrade.libraries.Host }

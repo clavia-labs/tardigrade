@@ -4,7 +4,18 @@ export const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_IO_STEPS = 256;
 export const DEFAULT_MAX_STREAM_CHUNKS = 100_000;
 export const DEFAULT_ACTOR_BINDING = "ACTORS";
+export const DEFAULT_LOADER_BINDING = "LOADER";
 export const DEFAULT_ACTOR_PREFIX = "/v1/actors";
+
+export type SandboxRunner = (
+	loader: unknown,
+	req: {
+		script: string;
+		input: string;
+		results: unknown[];
+		libraries: string[];
+	},
+) => Promise<unknown>;
 
 export interface BloodExports {
 	memory: WebAssembly.Memory;
@@ -44,6 +55,14 @@ export type HostIo =
 	| { op: "stream_open"; status: number; headers?: Record<string, string> }
 	| { op: "stream_write"; chunk: string }
 	| { op: "stream_close" }
+	| {
+			op: "sandbox";
+			script: string;
+			input?: string;
+			results?: unknown[];
+			libraries: string[];
+			loader_env?: string;
+	  }
 	| { op: "alarm"; at_ms: number | null }
 	| { op: "respond"; status: number; headers?: Record<string, string>; body: string };
 
@@ -81,6 +100,7 @@ function decodeDriveWire(buf: Uint8Array): { session: Uint8Array; io: HostIo } {
  */
 export abstract class TardigradeDO<E extends Record<string, unknown> = Record<string, unknown>> extends DurableObject<E> {
 	static wasm: WebAssembly.Module;
+	static sandboxRunner?: SandboxRunner;
 	protected ex: BloodExports;
 	protected fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS;
 	protected maxIoSteps = DEFAULT_MAX_IO_STEPS;
@@ -387,6 +407,35 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 			}
 			return JSON.stringify({ kind: "ok" });
 		}
+		if (io.op === "sandbox") {
+			const runner = (this.constructor as typeof TardigradeDO).sandboxRunner;
+			if (!runner) {
+				return JSON.stringify({
+					kind: "sandbox",
+					body: JSON.stringify({ kind: "Failed", error: "sandbox runner is not configured on this Worker" }),
+				});
+			}
+			const loaderKey = io.loader_env || DEFAULT_LOADER_BINDING;
+			const loader = this.env[loaderKey];
+			if (!loader) {
+				return JSON.stringify({
+					kind: "sandbox",
+					body: JSON.stringify({ kind: "Failed", error: `missing worker loader binding: ${loaderKey}` }),
+				});
+			}
+			try {
+				const outcome = await runner(loader, {
+					script: io.script,
+					input: io.input ?? "",
+					results: io.results ?? [],
+					libraries: io.libraries,
+				});
+				return JSON.stringify({ kind: "sandbox", body: JSON.stringify(outcome) });
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return JSON.stringify({ kind: "sandbox", body: JSON.stringify({ kind: "Failed", error: msg }) });
+			}
+		}
 		if (io.op === "alarm") {
 			if (io.at_ms !== null) {
 				await this.ctx.storage.setAlarm(io.at_ms);
@@ -543,6 +592,7 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 export interface HostOptions {
 	binding?: string;
 	prefix?: string;
+	sandbox?: SandboxRunner;
 }
 
 /**
@@ -556,6 +606,7 @@ export function host(wasmModule: WebAssembly.Module, options: HostOptions = {}) 
 
 	class ActorObject<E extends Record<string, unknown> = Record<string, unknown>> extends TardigradeDO<E> {
 		static override wasm = wasmModule;
+		static override sandboxRunner = options.sandbox;
 	}
 
 	return {
