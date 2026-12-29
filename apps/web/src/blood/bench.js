@@ -1,12 +1,3 @@
-const { summary } = await fetch("/blood/million.json").then((response) =>
-  response.json(),
-);
-const { summary: isolate, limitMiB } = await fetch("/blood/isolate.json").then(
-  (response) => response.json(),
-);
-const { worker, nativeAgentMacArm64 } = await fetch("/blood/size.json").then(
-  (response) => response.json(),
-);
 document.querySelector("#native-size").textContent =
   (nativeAgentMacArm64 / 1024 ** 2).toFixed(2) + " MiB";
 const comparisonTabs = document.querySelector("#bench-tabs").content;
