@@ -1,0 +1,191 @@
+namespace tardigrade.platform.native
+
+/// DEFAULT_BASH_TIMEOUT_MS is the default timeout in milliseconds for `workspace.bash`.
+pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let i: u64 = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == 47u8 {
+            if i == 0 {
+                return Option.None
+            }
+            return Option.Some(path[0..i].clone())
+        }
+    }
+    Option.None
+}
+
+priv fn join_root(root: str, rel: str) -> str {
+    let end: u64 = root.len()
+    while end > 0 && root.byte(end - 1) == 47u8 {
+        end = end - 1
+    }
+    if end == 0 {
+        rel.clone()
+    } else {
+        "${root[0..end]}/${rel}"
+    }
+}
+
+priv fn read_utf8_file(full: str, method: str) -> str
+    needs { std.sys.Fs }
+    fails { tardigrade.libraries.Error }
+{
+    let exists: bool = try {
+        std.sys.Fs.exists(full)?
+    } catch {
+        err => fail tardigrade.libraries.Error.Failed {
+            library: "workspace",
+            method: method.clone(),
+            message: "fs exists failed: $err",
+        },
+    }
+    if !exists {
+        fail tardigrade.libraries.Error.Failed {
+            library: "workspace",
+            method: method.clone(),
+            message: "file not found: $full",
+        }
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        err => fail tardigrade.libraries.Error.Failed {
+            library: "workspace",
+            method: method.clone(),
+            message: "fs read failed: $err",
+        },
+    }
+    let text_opt: Option<str> = try {
+        Option.Some(std.text.from_utf8(bytes)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(text) = move text_opt else {
+        fail tardigrade.libraries.Error.Failed {
+            library: "workspace",
+            method: method.clone(),
+            message: "file is not valid UTF-8: $full",
+        }
+    }
+    move text
+}
+
+priv fn write_utf8_file(full: str, content: str, method: str) -> ()
+    needs { std.sys.Fs }
+    fails { tardigrade.libraries.Error }
+{
+    if parent_dir(full) is .Some(dir) {
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            err => fail tardigrade.libraries.Error.Failed {
+                library: "workspace",
+                method: method.clone(),
+                message: "make_dir_all failed: $err",
+            },
+        }
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(full, bytes)?
+    } catch {
+        err => fail tardigrade.libraries.Error.Failed {
+            library: "workspace",
+            method: method.clone(),
+            message: "fs write failed: $err",
+        },
+    }
+}
+
+/// LocalWorkspace provides tardigrade.libraries.Host for `workspace.{read,write,edit,bash}`
+/// jailed to `root` using std.sys.Fs and std.sys.Process.
+pub layer LocalWorkspace(root: str, bash_timeout_ms: u64): tardigrade.libraries.Host
+    needs { std.sys.Fs, std.sys.Process }
+{
+    fn invoke(library: str, method: str, arg: str) -> str fails { tardigrade.libraries.Error } {
+        if library != "workspace" {
+            fail tardigrade.libraries.Error.UnknownLibrary { name: library.clone() }
+        }
+        if method == "read" {
+            let req: tardigrade.libraries.WorkspaceReadReq =
+                tardigrade.libraries.decode_args<tardigrade.libraries.WorkspaceReadReq>("workspace", "read", arg)?
+            let .Some(rel) = tardigrade.libraries.workspace_normalize_path(req.path) else {
+                fail tardigrade.libraries.Error.Failed {
+                    library: "workspace",
+                    method: "read",
+                    message: "invalid workspace path: ${req.path}",
+                }
+            }
+            let content: str = read_utf8_file(join_root(root, rel), "read")?
+            let offset: u64 = req.offset ?? 1
+            let limit: u64 = req.limit ?? tardigrade.libraries.DEFAULT_WORKSPACE_READ_LIMIT
+            return tardigrade.libraries.workspace_slice_lines(rel, content, offset, limit)
+        }
+        if method == "write" {
+            let req: tardigrade.libraries.WorkspaceWriteReq =
+                tardigrade.libraries.decode_args<tardigrade.libraries.WorkspaceWriteReq>("workspace", "write", arg)?
+            let .Some(rel) = tardigrade.libraries.workspace_normalize_path(req.path) else {
+                fail tardigrade.libraries.Error.Failed {
+                    library: "workspace",
+                    method: "write",
+                    message: "invalid workspace path: ${req.path}",
+                }
+            }
+            write_utf8_file(join_root(root, rel), req.content, "write")?
+            let pj = std.json.encode(rel)
+            return "{\"ok\":true,\"path\":$pj,\"bytes\":${req.content.len()}}"
+        }
+        if method == "edit" {
+            let req: tardigrade.libraries.WorkspaceEditReq =
+                tardigrade.libraries.decode_args<tardigrade.libraries.WorkspaceEditReq>("workspace", "edit", arg)?
+            let .Some(rel) = tardigrade.libraries.workspace_normalize_path(req.path) else {
+                fail tardigrade.libraries.Error.Failed {
+                    library: "workspace",
+                    method: "edit",
+                    message: "invalid workspace path: ${req.path}",
+                }
+            }
+            let full: str = join_root(root, rel)
+            let content: str = read_utf8_file(full, "edit")?
+            let updated: str = tardigrade.libraries.workspace_edit_text(content, req.old_text, req.new_text)?
+            write_utf8_file(full, updated, "edit")?
+            let pj = std.json.encode(rel)
+            return "{\"ok\":true,\"path\":$pj,\"bytes\":${updated.len()}}"
+        }
+        if method == "bash" {
+            let req: tardigrade.libraries.WorkspaceBashReq =
+                tardigrade.libraries.decode_args<tardigrade.libraries.WorkspaceBashReq>("workspace", "bash", arg)?
+            let cmd = std.sys.command("sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, req.command)
+            std.sys.in_dir(mut cmd, root)
+            if bash_timeout_ms > 0 {
+                std.sys.timeout(mut cmd, bash_timeout_ms * 1_000_000)
+            }
+            let out: std.sys.Output = try {
+                std.sys.Process.run_status(cmd)?
+            } catch {
+                err => fail tardigrade.libraries.Error.Failed {
+                    library: "workspace",
+                    method: "bash",
+                    message: "bash failed: $err",
+                },
+            }
+            let code: i64 = match out.status {
+                .Code { code: c } => c.to_i64(),
+                .Signal { number: s } => 0 - s.to_i64(),
+                .Unknown => -1,
+            }
+            let sj = std.json.encode(out.stdout)
+            let ej = std.json.encode(out.stderr)
+            return "{\"exit_code\":$code,\"timed_out\":${out.timed_out},\"stdout\":$sj,\"stderr\":$ej}"
+        }
+        fail tardigrade.libraries.Error.UnknownMethod {
+            library: "workspace",
+            method: method.clone(),
+        }
+    }
+}
