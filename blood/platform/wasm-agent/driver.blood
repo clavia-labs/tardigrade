@@ -7,10 +7,69 @@ namespace tardigrade.wasm.agent
 
 pub const DEFAULT_SYSTEM_PROMPT: str = "You are a concise durable agent running on Tardigrade (Blood Wasm + Cloudflare Durable Objects). Use tools when helpful."
 
+pub const DEFAULT_PROVIDER: str = "openai"
+pub const DEFAULT_OPENAI_MODEL: str = "gpt-4o-mini"
+pub const DEFAULT_ANTHROPIC_MODEL: str = "claude-sonnet-4-5-20250929"
 pub const DEFAULT_MAX_ROUNDS: u64 = 16
 pub const DEFAULT_HISTORY_LIMIT: u64 = 100
 pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
 pub const DEFAULT_HYDRATE_PAGE_SIZE: u64 = 50
+
+priv layer NoObjectStorage: tardigrade.services.ObjectStorage {
+    fn put(_bytes: [u8]) -> tardigrade.services.ObjectRef fails { tardigrade.services.ObjectStorageError } {
+        fail tardigrade.services.ObjectStorageError {
+            kind: tardigrade.services.ObjectStorageErrorKind.Write,
+            reference: Option.None,
+            message: "object storage unavailable in wasm-agent",
+        }
+    }
+
+    fn get(reference: tardigrade.services.ObjectRef) -> Vec<u8> fails { tardigrade.services.ObjectStorageError } {
+        fail tardigrade.services.ObjectStorageError {
+            kind: tardigrade.services.ObjectStorageErrorKind.Missing,
+            reference: Option.Some(reference.clone()),
+            message: "object storage unavailable in wasm-agent",
+        }
+    }
+
+    fn url(_reference: tardigrade.services.ObjectRef, _media_type: Option<str>) -> Option<str> fails { tardigrade.services.ObjectStorageError } {
+        Option.None
+    }
+}
+
+priv fn normalize_provider(raw: str) -> str {
+    if raw == "anthropic" {
+        "anthropic"
+    } else if raw == "openai_responses" || raw == "responses" {
+        "openai_responses"
+    } else {
+        "openai"
+    }
+}
+
+priv fn all_tool_defs(custom: [tardigrade.agent.ToolDef]) -> Vec<tardigrade.agent.ToolDef> {
+    let out: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>()
+    let tc = tardigrade.libraries.threads()
+    for i in 0..tc.methods.len() {
+        let m = tc.methods[i]
+        let pj: str = if m.parameters_json == "" { tardigrade.agent.DEFAULT_TOOL_PARAMETERS_JSON } else { m.parameters_json.clone() }
+        out.push(tardigrade.agent.ToolDef {
+            name: "threads_${m.name}",
+            description: m.description.clone(),
+            parameters_json: move pj,
+        })
+    }
+    for i in 0..custom.len() {
+        let d = custom[i]
+        let pj: str = if d.parameters_json == "" { tardigrade.agent.DEFAULT_TOOL_PARAMETERS_JSON } else { d.parameters_json.clone() }
+        out.push(tardigrade.agent.ToolDef {
+            name: wire_tool_name(d.name),
+            description: d.description.clone(),
+            parameters_json: move pj,
+        })
+    }
+    out
+}
 
 priv fn wire_tool_name(name: str) -> str {
     let out: str = ""
@@ -51,6 +110,20 @@ priv fn build_openai_tools_json(custom: [tardigrade.agent.ToolDef]) -> str {
     out
 }
 
+priv fn build_responses_tools_json(custom: [tardigrade.agent.ToolDef]) -> str {
+    let defs = all_tool_defs(custom)
+    let out: str = "["
+    for i in 0..defs.len() {
+        if i > 0 { out.push(",") }
+        let d = defs[i]
+        let nj = std.json.encode(d.name)
+        let dj = std.json.encode(d.description)
+        out.push("{\"type\":\"function\",\"name\":$nj,\"description\":$dj,\"parameters\":${d.parameters_json}}")
+    }
+    out.push("]")
+    out
+}
+
 priv fn resolve_custom_tool_name(custom: [tardigrade.agent.ToolDef], wire_name: str) -> str {
     for i in 0..custom.len() {
         if custom[i].name == wire_name || wire_tool_name(custom[i].name) == wire_name {
@@ -62,18 +135,25 @@ priv fn resolve_custom_tool_name(custom: [tardigrade.agent.ToolDef], wire_name: 
 
 @derive(std.Json)
 priv struct DriveEnv {
+    @std.Json(default: true) pub MODEL_PROVIDER: str,
     @std.Json(default: true) pub OPENAI_MODEL: str,
     @std.Json(default: true) pub OPENAI_BASE_URL: str,
     @std.Json(default: true) pub OPENAI_CONTEXT_WINDOW: str,
+    @std.Json(default: true) pub ANTHROPIC_MODEL: str,
+    @std.Json(default: true) pub ANTHROPIC_BASE_URL: str,
+    @std.Json(default: true) pub ANTHROPIC_CONTEXT_WINDOW: str,
 }
 
 @derive(std.Json)
 priv struct DriveReq {
     pub kind: str, // "message" | "history" | "delete" | "alarm"
     @std.Json(default: true) pub env: Option<DriveEnv>,
+    @std.Json(default: true) pub provider: str,
     @std.Json(default: true) pub text: str,
     @std.Json(default: true) pub model: str,
     @std.Json(default: true) pub base_url: str,
+    @std.Json(default: true) pub max_tokens: Option<u64>,
+    @std.Json(default: true) pub reasoning_effort: str,
     @std.Json(default: true) pub now_ms: u64,
     @std.Json(default: true) pub now_iso: str,
     @std.Json(default: true) pub limit: u64,
@@ -106,6 +186,7 @@ priv enum Phase {
     WaitModelBufReset,
     WaitModelRows,
     WaitModelBufAppend,
+    WaitAnthropicRows,
     WaitModelHttp,
     WaitToolSql,
     WaitCustomToolIo,
@@ -128,8 +209,11 @@ priv struct Session {
     pub system: str,
     pub custom_tools: Vec<tardigrade.agent.ToolDef>,
     pub text: str,
+    pub provider: str,
     pub model: str,
     pub base_url: str,
+    pub max_tokens: Option<u64>,
+    pub reasoning_effort: str,
     pub now_ms: u64,
     pub now_iso: str,
     pub history_limit: u64,
@@ -178,8 +262,11 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
         system: program.system.clone(),
         custom_tools: program.tools.clone(),
         text: "",
-        model: "gpt-4o-mini",
-        base_url: "https://api.openai.com/v1",
+        provider: DEFAULT_PROVIDER,
+        model: DEFAULT_OPENAI_MODEL,
+        base_url: tardigrade.model.DEFAULT_OPENAI_BASE_URL,
+        max_tokens: Option.None,
+        reasoning_effort: "",
         now_ms: 0,
         now_iso: "",
         history_limit: DEFAULT_HISTORY_LIMIT,
@@ -257,27 +344,73 @@ priv fn op_fetch_io(
 }
 
 priv fn op_fetch_prompt_buf(
-    url: str,
-    model: str,
-    system: str,
-    summary: str,
+    sess: Session,
     buf_key: str,
-    tools_json: str,
 ) -> str {
-    let prefix: str = "{\"model\":"
-    prefix.push(std.json.encode(model))
-    prefix.push(",\"messages\":[")
-    prefix.push(tardigrade.model.openai_encode_message(tardigrade.agent.Message.System { text: system.clone() }))
-    if summary != "" {
-        prefix.push(",")
-        prefix.push(tardigrade.model.openai_encode_message(tardigrade.agent.Message.System { text: "Conversation summary: $summary" }))
+    if sess.provider == "openai_responses" {
+        let url: str = tardigrade.model.join_url(sess.base_url, "/responses")
+        let instructions: str = if sess.summary != "" {
+            "${sess.system}\n\nConversation summary: ${sess.summary}"
+        } else {
+            sess.system.clone()
+        }
+        let prefix: str = "{\"model\":"
+        prefix.push(std.json.encode(sess.model))
+        prefix.push(",\"store\":false,\"instructions\":")
+        prefix.push(std.json.encode(instructions))
+        if sess.max_tokens is .Some(n) {
+            prefix.push(",\"max_output_tokens\":$n")
+        }
+        if sess.reasoning_effort != "" {
+            let ef_j = std.json.encode(sess.reasoning_effort)
+            prefix.push(",\"reasoning\":{\"effort\":$ef_j}")
+        }
+        prefix.push(",\"input\":[")
+        let tools_json: str = build_responses_tools_json(sess.custom_tools.view_of())
+        let suffix: str = "],\"tools\":$tools_json}"
+        let url_j = std.json.encode(url)
+        let pre_j = std.json.encode(prefix)
+        let suf_j = std.json.encode(suffix)
+        let bk_j = std.json.encode(buf_key)
+        return "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":\"OPENAI_API_KEY\",\"body\":[{\"text\":$pre_j},{\"buf\":$bk_j,\"item_sep\":\",\"},{\"text\":$suf_j}]}"
     }
+    let url: str = tardigrade.model.join_url(sess.base_url, "/chat/completions")
+    let prefix: str = "{\"model\":"
+    prefix.push(std.json.encode(sess.model))
+    if sess.max_tokens is .Some(n) {
+        prefix.push(",\"max_tokens\":$n")
+    }
+    if sess.reasoning_effort != "" {
+        let ef_j = std.json.encode(sess.reasoning_effort)
+        prefix.push(",\"reasoning_effort\":$ef_j")
+    }
+    prefix.push(",\"messages\":[")
+    prefix.push(tardigrade.model.openai_encode_message(tardigrade.agent.Message.System { text: sess.system.clone() }))
+    if sess.summary != "" {
+        prefix.push(",")
+        prefix.push(tardigrade.model.openai_encode_message(tardigrade.agent.Message.System { text: "Conversation summary: ${sess.summary}" }))
+    }
+    let tools_json: str = build_openai_tools_json(sess.custom_tools.view_of())
     let suffix: str = "],\"tools\":$tools_json}"
     let url_j = std.json.encode(url)
     let pre_j = std.json.encode(prefix)
     let suf_j = std.json.encode(suffix)
     let bk_j = std.json.encode(buf_key)
     "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":\"OPENAI_API_KEY\",\"body\":[{\"text\":$pre_j},{\"buf\":$bk_j,\"item_prefix\":\",\"},{\"text\":$suf_j}]}"
+}
+
+priv fn op_fetch_anthropic(base_url: str, body: str) -> str {
+    let url: str = tardigrade.model.join_url(base_url, "/v1/messages")
+    let ver_j = std.json.encode(tardigrade.model.DEFAULT_ANTHROPIC_VERSION)
+    let headers_json: str = "{\"accept\":\"application/json\",\"anthropic-version\":$ver_j}"
+    tardigrade.wasm.fetch_io(
+        "POST",
+        url,
+        headers_json,
+        "",
+        Option.Some(body.clone()),
+        "{\"x-api-key\":\"ANTHROPIC_API_KEY\"}",
+    )
 }
 
 priv fn op_alarm(at_ms: Option<u64>) -> str {
@@ -385,6 +518,13 @@ priv fn advance_loop(mut sess: Session) -> str needs { tardigrade.wasm.IoHandler
     }
 
     if sess.active_eff_tag == "model" {
+        if sess.provider == "anthropic" {
+            sess.phase = Phase.WaitAnthropicRows
+            return op_sql(
+                "SELECT seq, port, name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT -1 OFFSET ?",
+                "[${sess.compacted_up_to}]",
+            )
+        }
         sess.phase = Phase.WaitModelBufInfo
         return op_buf_info("prompt")
     }
@@ -645,37 +785,76 @@ priv fn rows_to_event_records(rows_json: str) -> Vec<tardigrade.EventRecord> {
     out
 }
 
-priv fn build_summarize_body(
-    model: str,
-    prior_summary: str,
+priv fn dispatch_summarize_http(
+    sess: Session,
     messages: Vec<tardigrade.agent.Message>,
 ) -> str {
     let prompt = tardigrade.model.build_summarize_messages(
         tardigrade.model.DEFAULT_SUMMARIZE_SYSTEM,
-        prior_summary,
+        sess.summary,
         messages,
     )
+    if sess.provider == "anthropic" {
+        let cfg = tardigrade.model.AnthropicConfig {
+            model: sess.model.clone(),
+            base_url: sess.base_url.clone(),
+            max_tokens: sess.max_tokens ?? tardigrade.model.DEFAULT_MAX_TOKENS,
+        }
+        let body: str = provide { NoObjectStorage } {
+            try {
+                tardigrade.model.anthropic_build_request(cfg, prompt)?
+            } catch {
+                _ => "{}",
+            }
+        }
+        return op_fetch_anthropic(sess.base_url, body)
+    }
+    if sess.provider == "openai_responses" {
+        let cfg = tardigrade.model.OpenAiResponsesConfig {
+            model: sess.model.clone(),
+            base_url: sess.base_url.clone(),
+            max_output_tokens: sess.max_tokens,
+        }
+        let body: str = provide { NoObjectStorage } {
+            try {
+                tardigrade.model.openai_responses_build_request(cfg, prompt)?
+            } catch {
+                _ => "{}",
+            }
+        }
+        return op_fetch(tardigrade.model.join_url(sess.base_url, "/responses"), body)
+    }
     let out: str = "{\"model\":"
-    out.push(std.json.encode(model))
+    out.push(std.json.encode(sess.model))
     out.push(",\"messages\":[")
     for i in 0..prompt.len() {
         if i > 0 { out.push(",") }
         out.push(tardigrade.model.openai_encode_message(prompt[i].clone()))
     }
     out.push("]}")
-    out
+    op_fetch(tardigrade.model.join_url(sess.base_url, "/chat/completions"), out)
 }
 
-priv fn parse_model_reply(body: str) -> Option<tardigrade.agent.ModelReply> {
+priv fn parse_model_reply(provider: str, body: str) -> Option<tardigrade.agent.ModelReply> {
     try {
-        Option.Some(tardigrade.model.openai_parse_response(body)?)
+        if provider == "anthropic" {
+            Option.Some(tardigrade.model.anthropic_parse_response(body)?)
+        } else if provider == "openai_responses" {
+            Option.Some(tardigrade.model.openai_responses_parse_response(body)?)
+        } else {
+            Option.Some(tardigrade.model.openai_parse_response(body)?)
+        }
     } catch {
         _ => Option.None,
     }
 }
 
 priv fn fail_http(mut sess: Session, status: u16, body: str) -> str {
-    let err = tardigrade.model.openai_parse_error_body(status, body)
+    let err = if sess.provider == "anthropic" {
+        tardigrade.model.anthropic_parse_error_body(status, body)
+    } else {
+        tardigrade.model.openai_parse_error_body(status, body)
+    }
     let (kind_str, retryable, http_status): (str, bool, u16) = match err.kind {
         .Transport => ("transport", true, 502),
         .Timeout => ("timeout", true, 504),
@@ -722,15 +901,40 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             return op_respond(400, "{\"error\":\"invalid request\",\"kind\":\"invalid_request\"}")
         }
         if req.env is .Some(e) {
-            if e.OPENAI_MODEL != "" { sess.model = e.OPENAI_MODEL.clone() }
-            if e.OPENAI_BASE_URL != "" { sess.base_url = strip_trailing_slash(e.OPENAI_BASE_URL) }
-            if e.OPENAI_CONTEXT_WINDOW != "" {
-                let w: u64 = std.num.parse_u64(e.OPENAI_CONTEXT_WINDOW) ?? 0
-                if w > 0 { sess.context_window_tokens = w }
+            if e.MODEL_PROVIDER != "" { sess.provider = normalize_provider(e.MODEL_PROVIDER) }
+        }
+        if req.provider != "" {
+            sess.provider = normalize_provider(req.provider)
+        }
+        if sess.provider == "anthropic" {
+            sess.model = DEFAULT_ANTHROPIC_MODEL
+            sess.base_url = tardigrade.model.DEFAULT_ANTHROPIC_BASE_URL
+            sess.context_window_tokens = tardigrade.model.DEFAULT_ANTHROPIC_CONTEXT_WINDOW
+            if req.env is .Some(e) {
+                if e.ANTHROPIC_MODEL != "" { sess.model = e.ANTHROPIC_MODEL.clone() }
+                if e.ANTHROPIC_BASE_URL != "" { sess.base_url = strip_trailing_slash(e.ANTHROPIC_BASE_URL) }
+                if e.ANTHROPIC_CONTEXT_WINDOW != "" {
+                    let w: u64 = std.num.parse_u64(e.ANTHROPIC_CONTEXT_WINDOW) ?? 0
+                    if w > 0 { sess.context_window_tokens = w }
+                }
+            }
+        } else {
+            sess.model = DEFAULT_OPENAI_MODEL
+            sess.base_url = tardigrade.model.DEFAULT_OPENAI_BASE_URL
+            sess.context_window_tokens = tardigrade.model.DEFAULT_OPENAI_CONTEXT_WINDOW
+            if req.env is .Some(e) {
+                if e.OPENAI_MODEL != "" { sess.model = e.OPENAI_MODEL.clone() }
+                if e.OPENAI_BASE_URL != "" { sess.base_url = strip_trailing_slash(e.OPENAI_BASE_URL) }
+                if e.OPENAI_CONTEXT_WINDOW != "" {
+                    let w: u64 = std.num.parse_u64(e.OPENAI_CONTEXT_WINDOW) ?? 0
+                    if w > 0 { sess.context_window_tokens = w }
+                }
             }
         }
         if req.model != "" { sess.model = req.model.clone() }
         if req.base_url != "" { sess.base_url = strip_trailing_slash(req.base_url) }
+        if req.max_tokens is .Some(n) { sess.max_tokens = Option.Some(n) }
+        if req.reasoning_effort != "" { sess.reasoning_effort = req.reasoning_effort.clone() }
         sess.now_ms = req.now_ms
         sess.now_iso = req.now_iso.clone()
         if req.context_window_tokens is .Some(w) { sess.context_window_tokens = w }
@@ -830,15 +1034,14 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             sess.compact_bytes_delta = split.compacted_bytes
             sess.compact_turns_delta = split.compacted_turns
             let slice = tardigrade.agent.decode_message_events(recs.view_of(), 0, split.up_to)
-            let body = build_summarize_body(sess.model, sess.summary, slice)
             sess.phase = Phase.WaitCompactHttp
-            op_fetch("${sess.base_url}/chat/completions", body)
+            dispatch_summarize_http(sess, slice)
         },
         .WaitCompactHttp => {
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let summary: str = match parse_model_reply(hr.body) {
+            let summary: str = match parse_model_reply(sess.provider, hr.body) {
                 .Some(r) => if r.text != "" { r.text } else { sess.summary.clone() },
                 .None => sess.summary.clone(),
             }
@@ -861,7 +1064,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             build_persist_sql(rec, sess.cp.view_of())
         },
         .WaitModelBufInfo => {
-            let expected_tag: str = "${sess.compacted_up_to}:${sess.tool_token_limit}:${sess.user_token_limit}"
+            let expected_tag: str = "${sess.provider}:${sess.compacted_up_to}:${sess.tool_token_limit}:${sess.user_token_limit}"
             if hr.tag != expected_tag {
                 sess.phase = Phase.WaitModelBufReset
                 return op_buf_reset("prompt", expected_tag)
@@ -885,18 +1088,15 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             sess.hydrate_more = msgs.len() >= DEFAULT_HYDRATE_PAGE_SIZE
             if msgs.len() == 0 {
                 sess.phase = Phase.WaitModelHttp
-                return op_fetch_prompt_buf(
-                    "${sess.base_url}/chat/completions",
-                    sess.model,
-                    sess.system,
-                    sess.summary,
-                    "prompt",
-                    build_openai_tools_json(sess.custom_tools.view_of()),
-                )
+                return op_fetch_prompt_buf(sess, "prompt")
             }
             let chunks: Vec<str> = Vec.new<str>()
             for i in 0..msgs.len() {
-                chunks.push(tardigrade.model.openai_encode_message(msgs[i].clone()))
+                if sess.provider == "openai_responses" {
+                    chunks.push(tardigrade.model.openai_responses_encode_message(msgs[i].clone()))
+                } else {
+                    chunks.push(tardigrade.model.openai_encode_message(msgs[i].clone()))
+                }
             }
             sess.phase = Phase.WaitModelBufAppend
             op_buf_append("prompt", chunks.view_of())
@@ -911,20 +1111,39 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                 )
             }
             sess.phase = Phase.WaitModelHttp
-            op_fetch_prompt_buf(
-                "${sess.base_url}/chat/completions",
-                sess.model,
-                sess.system,
-                sess.summary,
-                "prompt",
-                build_openai_tools_json(sess.custom_tools.view_of()),
-            )
+            op_fetch_prompt_buf(sess, "prompt")
+        },
+        .WaitAnthropicRows => {
+            let projected = rows_to_projected_messages(hr.rows_json, sess.tool_token_limit, sess.user_token_limit)
+            let msgs: Vec<tardigrade.agent.Message> = Vec.new<tardigrade.agent.Message>()
+            msgs.push(tardigrade.agent.Message.System { text: sess.system.clone() })
+            if sess.summary != "" {
+                msgs.push(tardigrade.agent.Message.System { text: "Conversation summary: ${sess.summary}" })
+            }
+            for i in 0..projected.len() {
+                msgs.push(projected[i].clone())
+            }
+            let cfg = tardigrade.model.AnthropicConfig {
+                model: sess.model.clone(),
+                base_url: sess.base_url.clone(),
+                max_tokens: sess.max_tokens ?? tardigrade.model.DEFAULT_MAX_TOKENS,
+            }
+            let tools = all_tool_defs(sess.custom_tools.view_of())
+            let body: str = provide { NoObjectStorage } {
+                try {
+                    tardigrade.model.anthropic_build_request(cfg, msgs, tools)?
+                } catch {
+                    _ => "{}",
+                }
+            }
+            sess.phase = Phase.WaitModelHttp
+            op_fetch_anthropic(sess.base_url, body)
         },
         .WaitModelHttp => {
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let reply = parse_model_reply(hr.body) ?? tardigrade.agent.ModelReply {
+            let reply = parse_model_reply(sess.provider, hr.body) ?? tardigrade.agent.ModelReply {
                 text: "",
                 tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
             }
@@ -942,6 +1161,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             let rec = g.settle(pos, handles.messages, tardigrade.agent.Event.ModelReturned {
                 text: move reply.text,
                 tool_calls: move reply.tool_calls,
+                reasoning: move reply.reasoning,
                 usage: reply.usage,
             })
             sync_graph_meta(g, handles, mut sess)

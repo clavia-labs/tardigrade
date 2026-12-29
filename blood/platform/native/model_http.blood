@@ -547,3 +547,223 @@ pub layer AnthropicStreamModel(
         reply.text
     }
 }
+
+/// openai_responses_complete executes one OpenAI /v1/responses call over http.Client.
+pub fn openai_responses_complete(
+    cfg: tardigrade.model.OpenAiResponsesConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+    timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
+) -> tardigrade.agent.ModelReply
+    needs { http.Client, tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    let url: str = tardigrade.model.join_url(cfg.base_url, "/responses")
+    let payload: str = tardigrade.model.openai_responses_build_request(cfg, messages, tools)?
+    let headers: Vec<(str, str)> = [("accept", "application/json")]
+    if cfg.organization is .Some(org) {
+        if org != "" {
+            headers.push(("openai-organization", org.clone()))
+        }
+    }
+    if cfg.project is .Some(proj) {
+        if proj != "" {
+            headers.push(("openai-project", proj.clone()))
+        }
+    }
+    let bearer: Option<str> = match cfg.api_key {
+        .Some(k) => if k != "" { Option.Some(k.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let opts = http.RequestOptions {
+        bearer,
+        headers: move headers,
+        timeout: Option.Some(timeout),
+        max_response_bytes: Option.None,
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.post(url, http.ClientBody.Json { data: move payload }, opts)?
+    } catch {
+        err => fail map_transport_error("openai", err),
+    }
+    if !resp.is_ok() {
+        fail openai_error_from_response(resp)
+    }
+    let body: str = try {
+        resp.text()?
+    } catch {
+        err => fail map_transport_error("openai", err),
+    }
+    tardigrade.model.openai_responses_parse_response(body)?
+}
+
+/// OpenAiResponsesModel provides tardigrade.agent.Model backed by OpenAI /v1/responses.
+pub layer OpenAiResponsesModel(
+    cfg: tardigrade.model.OpenAiResponsesConfig,
+    timeout: http.ClientTimeout,
+): tardigrade.agent.Model
+    needs { http.Client, tardigrade.services.ObjectStorage }
+{
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        openai_responses_complete(cfg, messages, tools, timeout)?
+    }
+
+    fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        let sum_cfg = tardigrade.model.OpenAiResponsesConfig {
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            max_output_tokens: cfg.max_output_tokens,
+            temperature: cfg.temperature,
+            reasoning_effort: Option.None,
+            reasoning_summary: Option.None,
+            prompt_cache_key: cfg.prompt_cache_key.clone(),
+            prompt_cache_retention: cfg.prompt_cache_retention.clone(),
+            store: cfg.store,
+            response_format: tardigrade.agent.ResponseFormat.Text,
+            organization: cfg.organization.clone(),
+            project: cfg.project.clone(),
+            summarize_system: cfg.summarize_system.clone(),
+        }
+        let prompt = tardigrade.model.build_summarize_messages(cfg.summarize_system, prior_summary, messages)
+        let reply = openai_responses_complete(sum_cfg, prompt, Vec.new<tardigrade.agent.ToolDef>(), timeout)?
+        reply.text
+    }
+}
+
+/// openai_responses_complete_stream streams an OpenAI /v1/responses call, emitting deltas to StreamSink.
+pub fn openai_responses_complete_stream(
+    cfg: tardigrade.model.OpenAiResponsesConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+    timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
+) -> tardigrade.agent.ModelReply
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
+    fails { tardigrade.agent.ModelError }
+{
+    let url: str = tardigrade.model.join_url(cfg.base_url, "/responses")
+    let payload: str = tardigrade.model.openai_responses_build_stream_request(cfg, messages, tools)?
+    let headers: Vec<(str, str)> = [("accept", "text/event-stream")]
+    if cfg.organization is .Some(org) {
+        if org != "" {
+            headers.push(("openai-organization", org.clone()))
+        }
+    }
+    if cfg.project is .Some(proj) {
+        if proj != "" {
+            headers.push(("openai-project", proj.clone()))
+        }
+    }
+    let bearer: Option<str> = match cfg.api_key {
+        .Some(k) => if k != "" { Option.Some(k.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let opts = http.RequestOptions {
+        bearer,
+        headers: move headers,
+        timeout: Option.Some(timeout),
+        max_response_bytes: Option.None,
+    }
+    let opened = open_post_stream("openai", url, move payload, opts)?
+    let (status, resp_headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body_handle)
+
+    if status < 200u16 || status >= 300u16 {
+        let err_bytes = read_body_bounded("openai", mut body_handle, DEFAULT_MAX_ERROR_BODY_BYTES)?
+        let err_resp = http.ClientResponse {
+            status,
+            headers: resp_headers,
+            body: move err_bytes,
+            method: http.Method.Post,
+            url,
+        }
+        fail openai_error_from_response(err_resp)
+    }
+
+    let parser = http.SseParser.new()
+    let acc = tardigrade.model.OpenAiResponsesStreamAcc.new()
+    let finished: bool = false
+    loop {
+        if finished {
+            break
+        }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body_handle, http.CLIENT_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail map_transport_error("openai", err),
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let at: u64 = 0
+        loop {
+            let ev_opt: Option<http.SseEvent> = try {
+                parser.step(data.view_of(), mut at)?
+            } catch {
+                http.BadReply { at: bad_at } => fail tardigrade.agent.ModelError {
+                    provider: "openai",
+                    status: 200,
+                    request_id: first_header(resp_headers, "x-request-id", "request-id"),
+                    error_type: Option.None,
+                    message: "malformed sse frame at byte $bad_at",
+                    kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+                },
+            }
+            let .Some(ev) = move ev_opt else { break }
+            if tardigrade.model.openai_responses_stream_step(mut acc, ev.event, ev.data)? {
+                finished = true
+                break
+            }
+        }
+        if done {
+            break
+        }
+    }
+    tardigrade.model.openai_responses_stream_finish(mut acc)
+}
+
+/// OpenAiResponsesStreamModel provides tardigrade.agent.Model using SSE streaming on /v1/responses.
+pub layer OpenAiResponsesStreamModel(
+    cfg: tardigrade.model.OpenAiResponsesConfig,
+    timeout: http.ClientTimeout,
+): tardigrade.agent.Model
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
+{
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        openai_responses_complete_stream(cfg, messages, tools, timeout)?
+    }
+
+    fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        let sum_cfg = tardigrade.model.OpenAiResponsesConfig {
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            max_output_tokens: cfg.max_output_tokens,
+            temperature: cfg.temperature,
+            reasoning_effort: Option.None,
+            reasoning_summary: Option.None,
+            prompt_cache_key: cfg.prompt_cache_key.clone(),
+            prompt_cache_retention: cfg.prompt_cache_retention.clone(),
+            store: cfg.store,
+            response_format: tardigrade.agent.ResponseFormat.Text,
+            organization: cfg.organization.clone(),
+            project: cfg.project.clone(),
+            summarize_system: cfg.summarize_system.clone(),
+        }
+        let prompt = tardigrade.model.build_summarize_messages(cfg.summarize_system, prior_summary, messages)
+        let reply = openai_responses_complete(sum_cfg, prompt, Vec.new<tardigrade.agent.ToolDef>(), timeout)?
+        reply.text
+    }
+}
