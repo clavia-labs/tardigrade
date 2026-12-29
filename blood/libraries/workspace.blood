@@ -1,0 +1,206 @@
+namespace tardigrade.libraries
+
+/// DEFAULT_WORKSPACE_READ_LIMIT is the default maximum number of lines returned by workspace.read.
+pub const DEFAULT_WORKSPACE_READ_LIMIT: u64 = 200
+
+/// DEFAULT_WORKSPACE_MAX_BYTES is the default maximum UTF-8 byte length returned by workspace.read.
+pub const DEFAULT_WORKSPACE_MAX_BYTES: u64 = 32_768
+
+/// DEFAULT_WORKSPACE_SYSTEM is the default system guidance for agents using the workspace library.
+pub const DEFAULT_WORKSPACE_SYSTEM: str = "Use workspace tools to inspect and modify files and run shell commands. Paths are relative to the workspace."
+
+/// WorkspaceReadReq is the JSON input for `workspace.read`.
+@derive(std.Json)
+pub struct WorkspaceReadReq {
+    pub path: str,
+    @std.Json(default: true) pub offset: Option<u64>,
+    @std.Json(default: true) pub limit: Option<u64>,
+}
+
+/// WorkspaceWriteReq is the JSON input for `workspace.write`.
+@derive(std.Json)
+pub struct WorkspaceWriteReq {
+    pub path: str,
+    pub content: str,
+}
+
+/// WorkspaceEditReq is the JSON input for `workspace.edit`.
+@derive(std.Json)
+pub struct WorkspaceEditReq {
+    pub path: str,
+    pub old_text: str,
+    pub new_text: str,
+}
+
+/// WorkspaceBashReq is the JSON input for `workspace.bash`.
+@derive(std.Json)
+pub struct WorkspaceBashReq {
+    pub command: str,
+}
+
+/// workspace returns the actor-agnostic typed Contract for the `workspace` library.
+pub fn workspace() -> Contract {
+    let read_params: str = Schema.object()
+        .req_str("path", "Relative path of the file to read.")
+        .opt_int("offset", "1-based starting line number (default 1).")
+        .opt_int("limit", "Maximum number of lines to return (default 200).")
+        .finish()
+
+    let write_params: str = Schema.object()
+        .req_str("path", "Relative path of the file to create or overwrite.")
+        .req_str("content", "Full UTF-8 text content to write.")
+        .finish()
+
+    let edit_params: str = Schema.object()
+        .req_str("path", "Relative path of the file to edit.")
+        .req_str("old_text", "Exact non-empty substring to replace (must occur once).")
+        .req_str("new_text", "Replacement text.")
+        .finish()
+
+    let bash_params: str = Schema.object()
+        .req_str("command", "Shell command to run in the workspace.")
+        .finish()
+
+    Contract {
+        name: "workspace",
+        description: "Inspect and modify files and run shell commands in a workspace.",
+        methods: [
+            MethodSpec {
+                name: "read",
+                description: "Read workspace file content with 1-based line offset and limit.",
+                parameters_json: move read_params,
+                hints: MethodHints { read_only: true, destructive: false, idempotent: true, open_world: false },
+            },
+            MethodSpec {
+                name: "write",
+                description: "Create or overwrite a file in the workspace.",
+                parameters_json: move write_params,
+                hints: MethodHints { read_only: false, destructive: true, idempotent: true, open_world: false },
+            },
+            MethodSpec {
+                name: "edit",
+                description: "Replace one exact non-empty occurrence of old_text in a workspace file.",
+                parameters_json: move edit_params,
+                hints: MethodHints { read_only: false, destructive: true, idempotent: false, open_world: false },
+            },
+            MethodSpec {
+                name: "bash",
+                description: "Run a shell command in the workspace and return stdout, stderr, and exit code.",
+                parameters_json: move bash_params,
+                hints: MethodHints { read_only: false, destructive: true, idempotent: false, open_world: true },
+            },
+        ],
+    }
+}
+
+/// workspace_normalize_path validates a relative workspace path and rejects absolute paths or `..` traversal.
+pub fn workspace_normalize_path(raw: str) -> Option<str> {
+    if raw == "" {
+        return Option.None
+    }
+    let clean: str = if raw.len() >= 2 && raw.byte(0) == 46u8 && raw.byte(1) == 47u8 {
+        raw[2..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if clean == "" || clean.byte(0) == 47u8 {
+        return Option.None
+    }
+    let seg_start: u64 = 0
+    for i in 0..(clean.len() + 1) {
+        if i == clean.len() || clean.byte(i) == 47u8 {
+            let seg: str = clean[seg_start..i].clone()
+            if seg == ".." || seg == "" {
+                return Option.None
+            }
+            seg_start = i + 1
+        }
+    }
+    Option.Some(move clean)
+}
+
+/// workspace_slice_lines slices UTF-8 file text by 1-based line offset, line limit, and byte cap.
+pub fn workspace_slice_lines(
+    path: str,
+    content: str,
+    offset: u64 = 1,
+    limit: u64 = DEFAULT_WORKSPACE_READ_LIMIT,
+    max_bytes: u64 = DEFAULT_WORKSPACE_MAX_BYTES,
+) -> str {
+    let start_line: u64 = if offset == 0 { 1 } else { offset }
+    let max_lines: u64 = if limit == 0 { DEFAULT_WORKSPACE_READ_LIMIT } else { limit }
+    let lines: Vec<str> = Vec.new<str>()
+    let cur: u64 = 0
+    for i in 0..content.len() {
+        if content.byte(i) == 10u8 {
+            lines.push(content[cur..i].clone())
+            cur = i + 1
+        }
+    }
+    if cur <= content.len() && (cur < content.len() || content == "") {
+        lines.push(content[cur..content.len()].clone())
+    }
+    let total_lines: u64 = lines.len()
+    let out: str = ""
+    let shown: u64 = 0
+    let truncated: bool = false
+    if start_line <= total_lines {
+        let idx: u64 = start_line - 1
+        while idx < total_lines && shown < max_lines {
+            let line: str = lines[idx].clone()
+            let add_len: u64 = line.len() + (if shown > 0 { 1 } else { 0 })
+            if out.len() + add_len > max_bytes && shown > 0 {
+                truncated = true
+                break
+            }
+            if shown > 0 { out.push("\n") }
+            out.push(line)
+            shown = shown + 1
+            idx = idx + 1
+        }
+        if idx < total_lines {
+            truncated = true
+        }
+    }
+    let end_line: u64 = if shown > 0 { start_line + shown - 1 } else { start_line }
+    let pj = std.json.encode(path)
+    let cj = std.json.encode(out)
+    "{\"path\":$pj,\"offset\":$start_line,\"end_line\":$end_line,\"total_lines\":$total_lines,\"truncated\":$truncated,\"content\":$cj}"
+}
+
+/// workspace_edit_text replaces one exact non-empty occurrence of `old_text` with `new_text`.
+pub fn workspace_edit_text(
+    content: str,
+    old_text: str,
+    new_text: str,
+) -> str fails { Error } {
+    if old_text == "" {
+        fail Error.Failed {
+            library: "workspace",
+            method: "edit",
+            message: "old_text must be non-empty",
+        }
+    }
+    let first_opt: Option<u64> = try { Option.Some(content.find(old_text)?) } catch { _ => Option.None }
+    let .Some(pos) = first_opt else {
+        fail Error.Failed {
+            library: "workspace",
+            method: "edit",
+            message: "old_text not found in file",
+        }
+    }
+    let after: u64 = pos + old_text.len()
+    let rest: str = content[after..content.len()].clone()
+    let second_opt: Option<u64> = try { Option.Some(rest.find(old_text)?) } catch { _ => Option.None }
+    if second_opt is .Some(_) {
+        fail Error.Failed {
+            library: "workspace",
+            method: "edit",
+            message: "old_text matched multiple times; provide more surrounding context",
+        }
+    }
+    let out: str = content[0..pos].clone()
+    out.push(new_text)
+    out.push(rest)
+    out
+}

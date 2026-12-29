@@ -254,6 +254,11 @@ priv struct SqlTextRow {
 }
 
 @derive(std.Json)
+priv struct SqlContentRow {
+    @std.Json(default: true) pub content: str,
+}
+
+@derive(std.Json)
 priv struct ExecuteReq {
     @std.Json(default: true) pub code: str,
 }
@@ -367,6 +372,10 @@ priv struct Session {
     pub read_offset: u64,
     pub read_limit: u64,
     pub read_find: str,
+    pub ws_path: str,
+    pub ws_old_text: str,
+    pub ws_new_text: str,
+    pub ws_bytes: u64,
     pub rounds: u64,
     pub compacted: bool,
     pub compacted_up_to: u64,
@@ -441,6 +450,10 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
         read_offset: 0,
         read_limit: tardigrade.libraries.DEFAULT_READ_LIMIT,
         read_find: "",
+        ws_path: "",
+        ws_old_text: "",
+        ws_new_text: "",
+        ws_bytes: 0,
         rounds: 0,
         compacted: false,
         compacted_up_to: 0,
@@ -928,6 +941,69 @@ priv fn dispatch_library_call(mut sess: Session, call_name: str, raw_arg: str) -
         sess.current_tool_output = "threads_query"
         return op_sql(r.sql, "[]")
     }
+    if norm_name == "workspace_read" {
+        let parsed: Option<tardigrade.libraries.WorkspaceReadReq> = try {
+            Option.Some(std.json.decode<tardigrade.libraries.WorkspaceReadReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let .Some(r) = parsed else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid workspace_read args\"}")
+        }
+        let .Some(rel) = tardigrade.libraries.workspace_normalize_path(r.path) else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid workspace path\"}")
+        }
+        sess.ws_path = rel.clone()
+        sess.read_offset = r.offset ?? 1
+        sess.read_limit = r.limit ?? tardigrade.libraries.DEFAULT_WORKSPACE_READ_LIMIT
+        sess.phase = Phase.WaitToolSql
+        sess.current_tool_output = "workspace_read"
+        let pj = std.json.encode(rel)
+        return op_sql(
+            "CREATE TABLE IF NOT EXISTS workspace_files (path TEXT PRIMARY KEY, content TEXT NOT NULL); SELECT content FROM workspace_files WHERE path = ?",
+            "[$pj]",
+        )
+    }
+    if norm_name == "workspace_write" {
+        let parsed: Option<tardigrade.libraries.WorkspaceWriteReq> = try {
+            Option.Some(std.json.decode<tardigrade.libraries.WorkspaceWriteReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let .Some(r) = parsed else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid workspace_write args\"}")
+        }
+        let .Some(rel) = tardigrade.libraries.workspace_normalize_path(r.path) else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid workspace path\"}")
+        }
+        sess.ws_path = rel.clone()
+        sess.ws_bytes = r.content.len()
+        sess.phase = Phase.WaitToolSql
+        sess.current_tool_output = "workspace_write"
+        let pj = std.json.encode(rel)
+        let cj = std.json.encode(r.content)
+        return op_sql(
+            "CREATE TABLE IF NOT EXISTS workspace_files (path TEXT PRIMARY KEY, content TEXT NOT NULL); INSERT OR REPLACE INTO workspace_files (path, content) VALUES (?, ?)",
+            "[$pj,$cj]",
+        )
+    }
+    if norm_name == "workspace_edit" {
+        let parsed: Option<tardigrade.libraries.WorkspaceEditReq> = try {
+            Option.Some(std.json.decode<tardigrade.libraries.WorkspaceEditReq>(raw_arg)?)
+        } catch { _ => Option.None }
+        let .Some(r) = parsed else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid workspace_edit args\"}")
+        }
+        let .Some(rel) = tardigrade.libraries.workspace_normalize_path(r.path) else {
+            return finish_tool_output(mut sess, "{\"error\":\"invalid workspace path\"}")
+        }
+        sess.ws_path = rel.clone()
+        sess.ws_old_text = r.old_text.clone()
+        sess.ws_new_text = r.new_text.clone()
+        sess.phase = Phase.WaitToolSql
+        sess.current_tool_output = "workspace_edit_read"
+        let pj = std.json.encode(rel)
+        return op_sql(
+            "CREATE TABLE IF NOT EXISTS workspace_files (path TEXT PRIMARY KEY, content TEXT NOT NULL); SELECT content FROM workspace_files WHERE path = ?",
+            "[$pj]",
+        )
+    }
     let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), call_name)
     match tardigrade.wasm.IoHandler.start(resolved_name, raw_arg) {
         .Done { output } => finish_tool_output(mut sess, output),
@@ -1243,7 +1319,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
 
         if req.kind == "delete" {
             sess.phase = Phase.WaitDeleteSql
-            return op_sql("DELETE FROM events; DELETE FROM checkpoints; DELETE FROM effect_attempts;", "[]")
+            return op_sql("DELETE FROM events; DELETE FROM checkpoints; DELETE FROM effect_attempts; DROP TABLE IF EXISTS workspace_files;", "[]")
         }
         if req.kind == "cancel" {
             sess.phase = Phase.WaitCancelAbort
@@ -1648,6 +1724,60 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             if sess.current_tool_output == "threads_query" {
                 let out = "{\"rows\":${hr.rows_json}}"
                 return finish_tool_output(mut sess, out)
+            }
+            if sess.current_tool_output == "workspace_read" {
+                let rows_opt: Option<Vec<SqlContentRow>> = try {
+                    Option.Some(std.json.decode<Vec<SqlContentRow>>(hr.rows_json)?)
+                } catch { _ => Option.None }
+                let .Some(rows) = rows_opt else {
+                    return finish_tool_output(mut sess, "{\"error\":\"file not found: ${sess.ws_path}\"}")
+                }
+                if rows.len() == 0 {
+                    return finish_tool_output(mut sess, "{\"error\":\"file not found: ${sess.ws_path}\"}")
+                }
+                let out = tardigrade.libraries.workspace_slice_lines(
+                    sess.ws_path,
+                    rows[0].content,
+                    sess.read_offset,
+                    sess.read_limit,
+                )
+                return finish_tool_output(mut sess, out)
+            }
+            if sess.current_tool_output == "workspace_write" {
+                let pj = std.json.encode(sess.ws_path)
+                return finish_tool_output(mut sess, "{\"ok\":true,\"path\":$pj,\"bytes\":${sess.ws_bytes}}")
+            }
+            if sess.current_tool_output == "workspace_edit_read" {
+                let rows_opt: Option<Vec<SqlContentRow>> = try {
+                    Option.Some(std.json.decode<Vec<SqlContentRow>>(hr.rows_json)?)
+                } catch { _ => Option.None }
+                let .Some(rows) = rows_opt else {
+                    return finish_tool_output(mut sess, "{\"error\":\"file not found: ${sess.ws_path}\"}")
+                }
+                if rows.len() == 0 {
+                    return finish_tool_output(mut sess, "{\"error\":\"file not found: ${sess.ws_path}\"}")
+                }
+                let edit_err: Option<str> = Option.None
+                let updated_opt: Option<str> = try {
+                    Option.Some(tardigrade.libraries.workspace_edit_text(rows[0].content, sess.ws_old_text, sess.ws_new_text)?)
+                } catch {
+                    err => {
+                        edit_err = Option.Some("$err")
+                        Option.None
+                    },
+                }
+                let .Some(updated) = move updated_opt else {
+                    let ej = std.json.encode(edit_err ?? "workspace edit failed")
+                    return finish_tool_output(mut sess, "{\"error\":$ej}")
+                }
+                sess.ws_bytes = updated.len()
+                sess.current_tool_output = "workspace_write"
+                let pj = std.json.encode(sess.ws_path)
+                let cj = std.json.encode(updated)
+                return op_sql(
+                    "INSERT OR REPLACE INTO workspace_files (path, content) VALUES (?, ?)",
+                    "[$pj,$cj]",
+                )
             }
             finish_tool_output(mut sess, sess.current_tool_output.clone())
         },

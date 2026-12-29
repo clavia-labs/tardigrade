@@ -30,6 +30,7 @@ priv fn build_catalog() -> tardigrade.libraries.Catalog {
         .finish()
 
     tardigrade.libraries.Catalog.new([
+        tardigrade.libraries.workspace(),
         tardigrade.libraries.Contract {
             name: "calc",
             description: "Exact integer arithmetic.",
