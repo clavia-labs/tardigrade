@@ -249,6 +249,7 @@ priv fn anthropic_build_request_ex(
                                 push_wire_block(mut wire, "assistant", rb.finish())
                             }
                         },
+                        .Encrypted { .. } => {},
                     }
                 }
                 // Anthropic rejects trailing whitespace in the final assistant text block.

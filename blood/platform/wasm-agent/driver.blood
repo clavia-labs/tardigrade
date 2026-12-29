@@ -192,6 +192,7 @@ priv struct DriveReq {
     @std.Json(default: true) pub base_url: str,
     @std.Json(default: true) pub max_tokens: Option<u64>,
     @std.Json(default: true) pub reasoning_effort: str,
+    @std.Json(default: true) pub thinking_budget_tokens: Option<u64>,
     @std.Json(default: true) pub stream: bool,
     @std.Json(default: true) pub now_ms: u64,
     @std.Json(default: true) pub now_iso: str,
@@ -257,6 +258,7 @@ priv struct Session {
     pub base_url: str,
     pub max_tokens: Option<u64>,
     pub reasoning_effort: str,
+    pub thinking_budget_tokens: Option<u64>,
     pub stream: bool,
     pub stream_opened: bool,
     pub stream_round_done: bool,
@@ -317,6 +319,7 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
         base_url: tardigrade.model.DEFAULT_OPENAI_BASE_URL,
         max_tokens: Option.None,
         reasoning_effort: "",
+        thinking_budget_tokens: Option.None,
         stream: false,
         stream_opened: false,
         stream_round_done: false,
@@ -425,7 +428,7 @@ priv fn op_fetch_prompt_buf(
         }
         if sess.reasoning_effort != "" {
             let ef_j = std.json.encode(sess.reasoning_effort)
-            prefix.push(",\"reasoning\":{\"effort\":$ef_j}")
+            prefix.push(",\"reasoning\":{\"effort\":$ef_j},\"include\":[\"reasoning.encrypted_content\"]")
         }
         prefix.push(",\"input\":[")
         let tools_json: str = build_responses_tools_json(sess.custom_tools.view_of())
@@ -1050,6 +1053,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
         if req.base_url != "" { sess.base_url = strip_trailing_slash(req.base_url) }
         if req.max_tokens is .Some(n) { sess.max_tokens = Option.Some(n) }
         if req.reasoning_effort != "" { sess.reasoning_effort = req.reasoning_effort.clone() }
+        if req.thinking_budget_tokens is .Some(b) { sess.thinking_budget_tokens = Option.Some(b) }
         sess.now_ms = req.now_ms
         sess.now_iso = req.now_iso.clone()
         if req.context_window_tokens is .Some(w) { sess.context_window_tokens = w }
@@ -1257,6 +1261,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                 model: sess.model.clone(),
                 base_url: sess.base_url.clone(),
                 max_tokens: sess.max_tokens ?? tardigrade.model.DEFAULT_MAX_TOKENS,
+                thinking_budget_tokens: sess.thinking_budget_tokens,
             }
             let tools = all_tool_defs(sess.custom_tools.view_of())
             let body: str = provide { NoObjectStorage } {

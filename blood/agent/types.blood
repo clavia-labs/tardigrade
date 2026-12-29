@@ -154,6 +154,7 @@ pub enum ContentPart {
 pub enum ReasoningBlock {
     Thinking { text: str, signature: Option<str> = Option.None },
     Redacted { data: str },
+    Encrypted { id: str, encrypted_content: str, summary: Vec<str> = Vec.new<str>() },
 }
 
 /// ResponseFormat selects plain text or JSON structured output constraints.
