@@ -70,78 +70,87 @@ pub shareable service ThreadQuery {
     fn query(req: QueryReq) -> str fails { ThreadQueryError }
 }
 
-/// threads_contract returns the LibraryContract for the built-in "threads" library.
-pub fn threads_contract() -> LibraryContract {
-    LibraryContract {
+/// threads_contract returns the Contract for the built-in "threads" library.
+pub fn threads_contract() -> Contract {
+    Contract {
         name: "threads",
         description: "Discover, full-text search (FTS5 snippets), page event slices, and run read-only SQL over durable thread event logs.",
         methods: [
             MethodSpec {
                 name: "describe",
                 description: "Inspect table columns, distinct event types, counts, and seq ranges for a thread (defaults to self).",
-                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+                parameters_json: Schema.object()
+                    .opt_str("thread")
+                    .opt_str("event_type")
+                    .opt_int("limit")
+                    .finish(),
                 hints: MethodHints { read_only: true, idempotent: true },
             },
             MethodSpec {
                 name: "search",
                 description: "Run an FTS5 full-text search over a thread's durable event history, returning ranked snippets.",
-                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"through_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+                parameters_json: Schema.object()
+                    .opt_str("thread")
+                    .req_str("query")
+                    .opt_str("event_type")
+                    .opt_int("from_seq")
+                    .opt_int("through_seq")
+                    .opt_int("limit")
+                    .finish(),
                 hints: MethodHints { read_only: true, idempotent: true },
             },
             MethodSpec {
                 name: "read",
                 description: "Read a bounded byte window from a single event by seq, either from offset or centered on a find substring.",
-                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"find\":{\"type\":\"string\"}},\"required\":[\"seq\"]}",
+                parameters_json: Schema.object()
+                    .opt_str("thread")
+                    .req_int("seq")
+                    .opt_int("offset")
+                    .opt_int("limit")
+                    .opt_str("find")
+                    .finish(),
                 hints: MethodHints { read_only: true, idempotent: true },
             },
             MethodSpec {
                 name: "query",
                 description: "Execute a read-only SQL SELECT query over a thread's events table (bounded by max_rows and max_bytes).",
-                parameters_json: "{\"type\":\"object\",\"properties\":{\"thread\":{\"type\":\"string\"},\"sql\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}",
+                parameters_json: Schema.object()
+                    .opt_str("thread")
+                    .req_str("sql")
+                    .opt_int("max_rows")
+                    .opt_int("max_bytes")
+                    .finish(),
                 hints: MethodHints { read_only: true, idempotent: true },
             },
         ],
     }
 }
 
-priv fn decode_req<T: std.Json>(method: str, raw: str) -> T fails { LibraryError } {
-    let parsed: Option<T> = try {
-        Option.Some(std.json.decode<T>(raw)?)
-    } catch {
-        _ => Option.None,
-    }
-    let .Some(req) = parsed else {
-        fail LibraryError.Failed { library: "threads", method: method.clone(), message: "invalid JSON arguments" }
-    }
-    req
-}
-
 /// dispatch_threads decodes JSON arguments and dispatches a "threads" library method to ThreadQuery.
 pub fn dispatch_threads(
     method: str,
     arg: str,
-) -> str needs { ThreadQuery } fails { LibraryError } {
-    let raw: str = if arg == "" { "{}" } else { arg }
+) -> str needs { ThreadQuery } fails { Error } {
     try {
         if method == "describe" {
-            return ThreadQuery.describe(decode_req<DescribeReq>("describe", raw)?)?
+            return ThreadQuery.describe(decode_args<DescribeReq>("threads", "describe", arg)?)?
         }
         if method == "search" {
-            return ThreadQuery.search(decode_req<SearchReq>("search", raw)?)?
+            return ThreadQuery.search(decode_args<SearchReq>("threads", "search", arg)?)?
         }
         if method == "read" {
-            return ThreadQuery.read(decode_req<ReadReq>("read", raw)?)?
+            return ThreadQuery.read(decode_args<ReadReq>("threads", "read", arg)?)?
         }
         if method == "query" {
-            return ThreadQuery.query(decode_req<QueryReq>("query", raw)?)?
+            return ThreadQuery.query(decode_args<QueryReq>("threads", "query", arg)?)?
         }
     } catch {
         ThreadQueryError { message } => {
-            fail LibraryError.Failed { library: "threads", method: method.clone(), message }
+            fail Error.Failed { library: "threads", method: method.clone(), message }
         },
         _ => ?,
     }
-    fail LibraryError.UnknownMethod { library: "threads", method: method.clone() }
+    fail Error.UnknownMethod { library: "threads", method: method.clone() }
 }
 
 priv fn utf8_floor(s: str, pos: u64) -> u64 {

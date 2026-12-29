@@ -19,36 +19,39 @@ pub struct MethodHints {
     pub open_world: bool = true,
 }
 
-/// MethodSpec describes one typed method exposed by a LibraryContract.
+/// DEFAULT_METHOD_PARAMETERS_JSON is the default JSON Schema for a method with no explicit parameters.
+pub const DEFAULT_METHOD_PARAMETERS_JSON: str = "{\"type\":\"object\",\"properties\":{}}"
+
+/// MethodSpec describes one typed method exposed by a Contract.
 @derive(Eq, Show)
 pub struct MethodSpec {
     pub name: str,
     pub description: str = "",
-    pub parameters_json: str = tardigrade.agent.DEFAULT_TOOL_PARAMETERS_JSON,
+    pub parameters_json: str = DEFAULT_METHOD_PARAMETERS_JSON,
     pub hints: MethodHints = MethodHints {},
     pub execution: ExecutionMode = DEFAULT_EXECUTION_MODE,
     pub timeout_ms: Option<u64> = Option.None,
 }
 
-/// LibraryContract bundles a named capability namespace and its method contracts.
+/// Contract bundles a named capability namespace and its method contracts.
 @derive(Eq, Show)
-pub struct LibraryContract {
+pub struct Contract {
     pub name: str,
     pub description: str = "",
     pub methods: Vec<MethodSpec>,
 }
 
-/// LibraryError reports dispatch or execution failures from LibraryHost.
+/// Error reports dispatch or execution failures from Host.
 @derive(Eq, Show)
-pub enum LibraryError {
+pub enum Error {
     UnknownLibrary { name: str },
     UnknownMethod { library: str, method: str },
     Failed { library: str, method: str, message: str },
 }
 
-/// LibraryHost is the shareable service implemented by the host to execute library methods.
-pub shareable service LibraryHost {
-    fn invoke(library: str, method: str, arg: str) -> str fails { LibraryError }
+/// Host is the shareable service implemented by the runtime to execute library methods.
+pub shareable service Host {
+    fn invoke(library: str, method: str, arg: str) -> str fails { Error }
 }
 
 /// QualifiedMethod pairs a library name with one of its MethodSpecs.
@@ -58,13 +61,13 @@ pub struct QualifiedMethod {
     pub spec: MethodSpec,
 }
 
-/// Libraries holds validated LibraryContracts and maps "<library>.<method>" tool calls.
+/// Catalog holds validated Contracts and resolves "<library>.<method>" calls.
 /// Duplicate library names or duplicate method names within a library trap at construction.
-pub struct Libraries {
-    libraries: Vec<LibraryContract>,
+pub struct Catalog {
+    libraries: Vec<Contract>,
 }
 
-priv fn has_duplicate_library(libs: [LibraryContract]) -> bool {
+priv fn has_duplicate_library(libs: [Contract]) -> bool {
     for i in 0..libs.len() {
         if libs[i].name == "" {
             return true
@@ -92,26 +95,26 @@ priv fn has_duplicate_method(methods: [MethodSpec]) -> bool {
     false
 }
 
-/// Libraries.new validates and constructs Libraries from `contracts`.
+/// Catalog.new validates and constructs a Catalog from `contracts`.
 /// Empty or duplicate library/method names trap at construction.
-pub fn Libraries.new(contracts: Vec<LibraryContract>) -> Libraries {
+pub fn Catalog.new(contracts: Vec<Contract>) -> Catalog {
     assert !has_duplicate_library(contracts.view_of())
     for i in 0..contracts.len() {
         assert !has_duplicate_method(contracts[i].methods.view_of())
     }
-    Libraries { libraries: contracts.clone() }
+    Catalog { libraries: contracts.clone() }
 }
 
-/// Libraries.len returns the number of registered libraries.
-pub fn Libraries.len(libs: Libraries) -> u64 {
-    libs.libraries.len()
+/// Catalog.len returns the number of registered libraries.
+pub fn Catalog.len(catalog: Catalog) -> u64 {
+    catalog.libraries.len()
 }
 
-/// Libraries.tool_defs flattens all library methods into "<library>.<method>" ToolDefs for providers.
-pub fn Libraries.tool_defs(libs: Libraries) -> Vec<tardigrade.agent.ToolDef> {
-    let out: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>()
-    for i in 0..libs.libraries.len() {
-        let lib = libs.libraries[i]
+/// Catalog.methods flattens all library methods into QualifiedMethod entries.
+pub fn Catalog.methods(catalog: Catalog) -> Vec<QualifiedMethod> {
+    let out: Vec<QualifiedMethod> = Vec.new<QualifiedMethod>()
+    for i in 0..catalog.libraries.len() {
+        let lib = catalog.libraries[i]
         for j in 0..lib.methods.len() {
             let m = lib.methods[j]
             let desc: str = if m.description != "" {
@@ -121,10 +124,16 @@ pub fn Libraries.tool_defs(libs: Libraries) -> Vec<tardigrade.agent.ToolDef> {
             } else {
                 ""
             }
-            out.push(tardigrade.agent.ToolDef {
-                name: "${lib.name}.${m.name}",
-                description: move desc,
-                parameters_json: m.parameters_json.clone(),
+            out.push(QualifiedMethod {
+                library: lib.name.clone(),
+                spec: MethodSpec {
+                    name: m.name.clone(),
+                    description: move desc,
+                    parameters_json: m.parameters_json.clone(),
+                    hints: m.hints,
+                    execution: m.execution,
+                    timeout_ms: m.timeout_ms,
+                },
             })
         }
     }
@@ -150,17 +159,17 @@ pub fn split_qualified(name: str) -> Option<(str, str)> {
     }
 }
 
-/// Libraries.lookup resolves a qualified "<library>.<method>" name to its MethodSpec.
-pub fn Libraries.lookup(libs: Libraries, qualified_name: str) -> Option<QualifiedMethod> {
+/// Catalog.lookup resolves a qualified "<library>.<method>" name to its MethodSpec.
+pub fn Catalog.lookup(catalog: Catalog, qualified_name: str) -> Option<QualifiedMethod> {
     let parts = split_qualified(qualified_name)
     let .Some((lib_name, method_name)) = parts else { return Option.None }
-    for i in 0..libs.libraries.len() {
-        if libs.libraries[i].name == lib_name {
-            for j in 0..libs.libraries[i].methods.len() {
-                if libs.libraries[i].methods[j].name == method_name {
+    for i in 0..catalog.libraries.len() {
+        if catalog.libraries[i].name == lib_name {
+            for j in 0..catalog.libraries[i].methods.len() {
+                if catalog.libraries[i].methods[j].name == method_name {
                     return Option.Some(QualifiedMethod {
                         library: lib_name.clone(),
-                        spec: libs.libraries[i].methods[j].clone(),
+                        spec: catalog.libraries[i].methods[j].clone(),
                     })
                 }
             }
@@ -170,37 +179,29 @@ pub fn Libraries.lookup(libs: Libraries, qualified_name: str) -> Option<Qualifie
     Option.None
 }
 
-/// Libraries.is_background reports whether `qualified_name` declares ExecutionMode.Background.
-pub fn Libraries.is_background(libs: Libraries, qualified_name: str) -> bool {
-    match libs.lookup(qualified_name) {
+/// Catalog.is_background reports whether `qualified_name` declares ExecutionMode.Background.
+pub fn Catalog.is_background(catalog: Catalog, qualified_name: str) -> bool {
+    match catalog.lookup(qualified_name) {
         .Some(q) => q.spec.execution is .Background,
         .None => false,
     }
 }
 
-/// Libraries.dispatch executes a ToolCall against LibraryHost, formatting errors as tool output.
-pub fn Libraries.dispatch(
-    libs: Libraries,
-    call: tardigrade.agent.ToolCall,
-) -> str needs { LibraryHost } {
-    let found = libs.lookup(call.name)
+/// Catalog.invoke executes a qualified "<library>.<method>" call against Host.
+pub fn Catalog.invoke(
+    catalog: Catalog,
+    qualified_name: str,
+    arg: str,
+) -> str needs { Host } {
+    let found = catalog.lookup(qualified_name)
     let .Some(q) = found else {
-        return "error: unknown tool ${call.name}"
+        return "error: unknown method $qualified_name"
     }
     try {
-        LibraryHost.invoke(q.library, q.spec.name, call.arg)?
+        Host.invoke(q.library, q.spec.name, arg)?
     } catch {
-        LibraryError.UnknownLibrary { name } => "error: unknown library $name",
-        LibraryError.UnknownMethod { library, method } => "error: unknown method ${library}.${method}",
-        LibraryError.Failed { library, method, message } => "error: ${library}.${method} failed: $message",
-    }
-}
-
-/// Libraries.Tools bridges validated Libraries and LibraryHost into tardigrade.agent.Tools.
-pub layer Libraries.Tools(libs: Libraries): tardigrade.agent.Tools
-    needs { LibraryHost }
-{
-    fn run(call: tardigrade.agent.ToolCall) -> str {
-        libs.dispatch(call)
+        Error.UnknownLibrary { name } => "error: unknown library $name",
+        Error.UnknownMethod { library, method } => "error: unknown method ${library}.${method}",
+        Error.Failed { library, method, message } => "error: ${library}.${method} failed: $message",
     }
 }

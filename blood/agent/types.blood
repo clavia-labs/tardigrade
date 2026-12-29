@@ -25,7 +25,7 @@ pub const DEFAULT_CANCELLED_TOOL_OUTPUT: str = "cancelled"
 pub const DEFAULT_TOOL_PARAMETERS_JSON: str = "{\"type\":\"object\",\"properties\":{}}"
 
 /// ToolDef describes one callable tool exposed to a language model.
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 pub struct ToolDef {
     pub name: str,
     pub description: str = "",
@@ -80,10 +80,11 @@ pub struct ProjectionPolicy {
     pub strategy: ClipStrategy = ClipStrategy.HeadTail,
 }
 
-/// Program configures an agent actor's prompt and compaction policy.
+/// Program configures an agent actor's system prompt, tool contracts, and compaction policy.
 @derive(Eq, Show, bind.Pack)
 pub struct Program {
     pub system: str = "You are a helpful assistant.",
+    pub tools: Vec<ToolDef> = Vec.new<ToolDef>(),
     pub compaction: Compaction = Compaction {},
 }
 

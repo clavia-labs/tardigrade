@@ -13,7 +13,6 @@ pub struct AnthropicConfig {
     pub prompt_caching: bool = false,
     pub cache_ttl: Option<str> = Option.None,
     pub response_format: tardigrade.agent.ResponseFormat = tardigrade.agent.ResponseFormat.Text,
-    pub tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
     pub timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
     pub summarize_system: str = DEFAULT_SUMMARIZE_SYSTEM,
 }
@@ -162,31 +161,34 @@ priv fn push_anthropic_user_parts(
     }
 }
 
-/// anthropic_build_request encodes messages and config into an Anthropic Messages API JSON payload.
+/// anthropic_build_request encodes messages, tools, and config into an Anthropic Messages API JSON payload.
 pub fn anthropic_build_request(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> str
     needs { tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
-    anthropic_build_request_ex(cfg, messages, false)?
+    anthropic_build_request_ex(cfg, messages, tools, false)?
 }
 
 /// anthropic_build_stream_request encodes a streaming Anthropic Messages API JSON payload.
 pub fn anthropic_build_stream_request(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> str
     needs { tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
-    anthropic_build_request_ex(cfg, messages, true)?
+    anthropic_build_request_ex(cfg, messages, tools, true)?
 }
 
 priv fn anthropic_build_request_ex(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tool_defs: Vec<tardigrade.agent.ToolDef>,
     stream: bool,
 ) -> str
     needs { tardigrade.services.ObjectStorage }
@@ -351,17 +353,17 @@ priv fn anthropic_build_request_ex(
         root.push("output_config", oc.finish())
     }
     root.push("messages", std.json.Value.List(move wire_msgs))
-    if cfg.tools.len() > 0 {
+    if tool_defs.len() > 0 {
         let tools = std.buf.new<std.json.Value>()
-        for i in 0..cfg.tools.len() {
-            let td = cfg.tools[i]
+        for i in 0..tool_defs.len() {
+            let td = tool_defs[i]
             let item = std.json.object()
             item.push("name", std.json.Value.Str(td.name.clone()))
             if td.description != "" {
                 item.push("description", std.json.Value.Str(td.description.clone()))
             }
             item.push("input_schema", parse_json_object(td.parameters_json))
-            if cfg.prompt_caching && i + 1 == cfg.tools.len() {
+            if cfg.prompt_caching && i + 1 == tool_defs.len() {
                 item.push("cache_control", make_cache_control(cfg.cache_ttl))
             }
             tools.push(item.finish())
@@ -483,12 +485,13 @@ priv fn anthropic_error_from_response(resp: http.ClientResponse) -> tardigrade.a
 pub fn anthropic_complete(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> tardigrade.agent.ModelReply
     needs { http.Client, tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/v1/messages")
-    let payload: str = anthropic_build_request(cfg, messages)?
+    let payload: str = anthropic_build_request(cfg, messages, tools)?
     let headers: Vec<(str, str)> = [
         ("accept", "application/json"),
         ("anthropic-version", cfg.api_version.clone()),
@@ -531,8 +534,8 @@ pub layer AnthropicModel(cfg: AnthropicConfig): tardigrade.agent.Model
         }
     }
 
-    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
-        anthropic_complete(cfg, messages)?
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        anthropic_complete(cfg, messages, tools)?
     }
 
     fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
@@ -547,7 +550,6 @@ pub layer AnthropicModel(cfg: AnthropicConfig): tardigrade.agent.Model
             prompt_caching: false,
             cache_ttl: Option.None,
             response_format: tardigrade.agent.ResponseFormat.Text,
-            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             summarize_system: cfg.summarize_system.clone(),
         }
@@ -874,12 +876,13 @@ pub fn anthropic_stream_finish(mut acc: AnthropicStreamAcc) -> tardigrade.agent.
 pub fn anthropic_complete_stream(
     cfg: AnthropicConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> tardigrade.agent.ModelReply
     needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/v1/messages")
-    let payload: str = anthropic_build_stream_request(cfg, messages)?
+    let payload: str = anthropic_build_stream_request(cfg, messages, tools)?
     let headers: Vec<(str, str)> = [
         ("accept", "text/event-stream"),
         ("anthropic-version", cfg.api_version.clone()),
@@ -962,8 +965,8 @@ pub layer AnthropicStreamModel(cfg: AnthropicConfig): tardigrade.agent.Model
         }
     }
 
-    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
-        anthropic_complete_stream(cfg, messages)?
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        anthropic_complete_stream(cfg, messages, tools)?
     }
 
     fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
@@ -978,7 +981,6 @@ pub layer AnthropicStreamModel(cfg: AnthropicConfig): tardigrade.agent.Model
             prompt_caching: false,
             cache_ttl: Option.None,
             response_format: tardigrade.agent.ResponseFormat.Text,
-            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             summarize_system: cfg.summarize_system.clone(),
         }

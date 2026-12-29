@@ -9,7 +9,7 @@ pub layer ModelStub: tardigrade.agent.Model {
         }
     }
 
-    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+    fn complete(messages: Vec<tardigrade.agent.Message>, _tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         let n: u64 = messages.len()
         if n == 0 {
             return tardigrade.agent.ModelReply {
@@ -58,6 +58,10 @@ pub layer ToolsStub: tardigrade.agent.Tools {
 priv fn demo_agent() -> tardigrade.agent.Program {
     tardigrade.agent.Program {
         system: "You are a concise travel assistant.",
+        tools: [
+            tardigrade.agent.ToolDef { name: "weather", description: "Get weather for a city" },
+            tardigrade.agent.ToolDef { name: "time", description: "Get local time for a city" },
+        ],
         compaction: tardigrade.agent.Compaction {},
     }
 }

@@ -1,0 +1,141 @@
+namespace tardigrade.libraries
+
+/// Schema builds JSON Schema object definitions without hand-escaped JSON strings.
+pub struct Schema {
+    props: Vec<(str, str)>,
+    required: Vec<str>,
+}
+
+/// Schema.object creates an empty JSON Schema object builder.
+pub fn Schema.object() -> Schema {
+    Schema {
+        props: Vec.new<(str, str)>(),
+        required: Vec.new<str>(),
+    }
+}
+
+priv fn field_schema(ty: str, description: str) -> str {
+    if description == "" {
+        "{\"type\":\"$ty\"}"
+    } else {
+        let dj = std.json.encode(description)
+        "{\"type\":\"$ty\",\"description\":$dj}"
+    }
+}
+
+priv fn push_field(move s: Schema, name: str, schema_json: str, req: bool) -> Schema {
+    let props = move s.props
+    let required = move s.required
+    props.push((name.clone(), schema_json.clone()))
+    if req {
+        required.push(name.clone())
+    }
+    Schema { props: move props, required: move required }
+}
+
+/// Schema.req_str adds a required string property.
+pub fn Schema.req_str(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("string", description), true)
+}
+
+/// Schema.opt_str adds an optional string property.
+pub fn Schema.opt_str(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("string", description), false)
+}
+
+/// Schema.req_int adds a required integer property.
+pub fn Schema.req_int(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("integer", description), true)
+}
+
+/// Schema.opt_int adds an optional integer property.
+pub fn Schema.opt_int(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("integer", description), false)
+}
+
+/// Schema.req_num adds a required number property.
+pub fn Schema.req_num(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("number", description), true)
+}
+
+/// Schema.opt_num adds an optional number property.
+pub fn Schema.opt_num(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("number", description), false)
+}
+
+/// Schema.req_bool adds a required boolean property.
+pub fn Schema.req_bool(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("boolean", description), true)
+}
+
+/// Schema.opt_bool adds an optional boolean property.
+pub fn Schema.opt_bool(move s: Schema, name: str, description: str = "") -> Schema {
+    push_field(move s, name, field_schema("boolean", description), false)
+}
+
+/// Schema.req_raw adds a required property with a custom JSON Schema fragment.
+pub fn Schema.req_raw(move s: Schema, name: str, schema_json: str) -> Schema {
+    push_field(move s, name, schema_json, true)
+}
+
+/// Schema.opt_raw adds an optional property with a custom JSON Schema fragment.
+pub fn Schema.opt_raw(move s: Schema, name: str, schema_json: str) -> Schema {
+    push_field(move s, name, schema_json, false)
+}
+
+/// Schema.finish serializes the object schema into a JSON Schema string.
+pub fn Schema.finish(s: Schema) -> str {
+    let out: str = "{\"type\":\"object\",\"properties\":{"
+    for i in 0..s.props.len() {
+        if i > 0 { out.push(",") }
+        let (k, v) = s.props[i]
+        out.push(std.json.encode(k))
+        out.push(":")
+        out.push(v)
+    }
+    out.push("}")
+    if s.required.len() > 0 {
+        out.push(",\"required\":[")
+        for i in 0..s.required.len() {
+            if i > 0 { out.push(",") }
+            out.push(std.json.encode(s.required[i]))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// decode_args decodes a raw JSON tool argument string into a typed request struct `T`.
+pub fn decode_args<T: std.Json>(library: str, method: str, raw: str) -> T fails { Error } {
+    let input: str = if raw == "" { "{}" } else { raw.clone() }
+    let parsed: Option<T> = try {
+        Option.Some(std.json.decode<T>(input)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(req) = parsed else {
+        fail Error.Failed {
+            library: library.clone(),
+            method: method.clone(),
+            message: "invalid JSON arguments",
+        }
+    }
+    req
+}
+
+/// encode_result serializes a typed library response struct `T` into JSON text.
+pub fn encode_result<T: std.Json>(value: T) -> str {
+    std.json.encode<T>(value)
+}
+
+/// handle decodes `raw` into `Req`, runs `f`, and encodes the `Resp` to JSON.
+pub fn handle<Req: std.Json, Resp: std.Json>(
+    library: str,
+    method: str,
+    raw: str,
+    f: fn(Req) -> Resp,
+) -> str fails { Error } {
+    let req: Req = decode_args<Req>(library, method, raw)?
+    encode_result(f(req))
+}

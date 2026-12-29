@@ -7,12 +7,58 @@ namespace tardigrade.wasm
 
 pub const DEFAULT_SYSTEM_PROMPT: str = "You are a concise durable agent running on Tardigrade (Blood Wasm + Cloudflare Durable Objects). Use tools when helpful."
 
-pub const DEFAULT_TOOLS_JSON: str = "[{\"type\":\"function\",\"function\":{\"name\":\"threads_describe\",\"description\":\"Inspect event types, counts, and seq ranges in this thread's EventLog.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"event_type\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_search\",\"description\":\"Run an FTS5 full-text search over this thread's EventLog, returning ranked snippets and seq numbers.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"event_type\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"through_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_read\",\"description\":\"Read a bounded byte window from a single event by seq, either from offset or centered on a find substring.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"seq\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"find\":{\"type\":\"string\"}},\"required\":[\"seq\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"threads_query\",\"description\":\"Execute a read-only SQL SELECT over this thread's events table.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}}}]"
-
 pub const DEFAULT_MAX_ROUNDS: u64 = 16
 pub const DEFAULT_HISTORY_LIMIT: u64 = 100
 pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
 pub const DEFAULT_HYDRATE_PAGE_SIZE: u64 = 50
+
+priv fn wire_tool_name(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b == 46u8 {
+            out.push("_")
+        } else {
+            out.push(name[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn push_openai_tool_json(mut out: str, first: bool, name: str, description: str, params_json: str) {
+    if !first { out.push(",") }
+    let nj = std.json.encode(wire_tool_name(name))
+    let dj = std.json.encode(description)
+    let pj: str = if params_json == "" { tardigrade.agent.DEFAULT_TOOL_PARAMETERS_JSON } else { params_json.clone() }
+    out.push("{\"type\":\"function\",\"function\":{\"name\":$nj,\"description\":$dj,\"parameters\":$pj}}")
+}
+
+priv fn build_openai_tools_json(custom: [tardigrade.agent.ToolDef]) -> str {
+    let out: str = "["
+    let first: bool = true
+    let tc = tardigrade.libraries.threads_contract()
+    for i in 0..tc.methods.len() {
+        let m = tc.methods[i]
+        push_openai_tool_json(mut out, first, "threads_${m.name}", m.description, m.parameters_json)
+        first = false
+    }
+    for i in 0..custom.len() {
+        let d = custom[i]
+        push_openai_tool_json(mut out, first, d.name, d.description, d.parameters_json)
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+priv fn resolve_custom_tool_name(custom: [tardigrade.agent.ToolDef], wire_name: str) -> str {
+    for i in 0..custom.len() {
+        if custom[i].name == wire_name || wire_tool_name(custom[i].name) == wire_name {
+            return custom[i].name.clone()
+        }
+    }
+    wire_name.clone()
+}
 
 @derive(std.Json)
 priv struct DriveEnv {
@@ -91,6 +137,7 @@ priv enum Phase {
     WaitModelBufAppend,
     WaitModelHttp,
     WaitToolSql,
+    WaitCustomToolIo,
     WaitToolPersist,
     WaitFinalAlarm,
     WaitFinalCount,
@@ -107,6 +154,8 @@ priv enum Phase {
 priv struct Session {
     pub phase: Phase,
     pub is_alarm: bool,
+    pub system: str,
+    pub custom_tools: Vec<tardigrade.agent.ToolDef>,
     pub text: str,
     pub model: str,
     pub base_url: str,
@@ -151,10 +200,12 @@ priv struct Session {
     pub history_json: str,
 }
 
-priv fn empty_session() -> Session {
+priv fn empty_session(program: tardigrade.agent.Program) -> Session {
     Session {
         phase: Phase.LoadCheckpoint,
         is_alarm: false,
+        system: program.system.clone(),
+        custom_tools: program.tools.clone(),
         text: "",
         model: "gpt-4o-mini",
         base_url: "https://api.openai.com/v1",
@@ -162,8 +213,8 @@ priv fn empty_session() -> Session {
         now_iso: "",
         history_limit: DEFAULT_HISTORY_LIMIT,
         context_window_tokens: tardigrade.agent.DEFAULT_CONTEXT_WINDOW_TOKENS,
-        compact_at_percent: tardigrade.agent.DEFAULT_COMPACT_AT_PERCENT,
-        compact_to_percent: tardigrade.agent.DEFAULT_COMPACT_TO_PERCENT,
+        compact_at_percent: program.compaction.compact_at_percent,
+        compact_to_percent: program.compaction.compact_to_percent,
         tool_token_limit: tardigrade.agent.DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT,
         user_token_limit: tardigrade.agent.DEFAULT_USER_MESSAGE_TOKEN_LIMIT,
         read_seq: 0,
@@ -239,6 +290,29 @@ priv fn op_fetch(url: str, body: str, bearer_env: str = "OPENAI_API_KEY") -> str
     "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":$auth_j,\"body\":$body_j}"
 }
 
+priv fn op_fetch_io(
+    method: str,
+    url: str,
+    headers_json: str,
+    bearer_env: str,
+    body: Option<str>,
+) -> str {
+    let m_j = std.json.encode(if method == "" { "GET" } else { method.clone() })
+    let u_j = std.json.encode(url)
+    let h_j: str = if headers_json == "" { "{}" } else { headers_json.clone() }
+    let out: str = "{\"op\":\"fetch\",\"method\":$m_j,\"url\":$u_j,\"headers\":$h_j"
+    if bearer_env != "" {
+        let a_j = std.json.encode(bearer_env)
+        out.push(",\"bearer_env\":$a_j")
+    }
+    if body is .Some(b) {
+        let b_j = std.json.encode(b)
+        out.push(",\"body\":$b_j")
+    }
+    out.push("}")
+    out
+}
+
 priv fn op_fetch_prompt_buf(
     url: str,
     model: str,
@@ -284,7 +358,7 @@ priv fn strip_trailing_slash(s: str) -> str {
 }
 
 priv fn restore_session_graph(sess: Session) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
-    restore_graph(sess.cp.view_of(), sess.compact_at_percent, sess.compact_to_percent)
+    restore_graph(sess.cp.view_of(), sess.system, sess.compact_at_percent, sess.compact_to_percent)
 }
 
 priv fn persist_events_sql(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
@@ -370,7 +444,7 @@ priv fn sync_graph_meta(g: tardigrade.Graph, handles: tardigrade.agent.Atoms, mu
     }
 }
 
-priv fn advance_loop(mut sess: Session) -> str {
+priv fn advance_loop(mut sess: Session) -> str needs { IoHandler } {
     if sess.active_eff_tag == "" || sess.rounds >= DEFAULT_MAX_ROUNDS {
         sess.phase = Phase.WaitFinalAlarm
         let alarm_at: Option<u64> = if sess.active_eff_tag != "" {
@@ -461,7 +535,7 @@ priv fn is_readonly_sql(sql: str) -> bool {
     false
 }
 
-priv fn dispatch_current_tool(mut sess: Session) -> str {
+priv fn dispatch_current_tool(mut sess: Session) -> str needs { IoHandler } {
     let port: str = sess.tool_eff_ports[sess.tool_idx].clone()
     let tc = find_tool_call(sess, port)
     let raw_arg: str = if tc.arg == "" { "{}" } else { tc.arg.clone() }
@@ -557,7 +631,18 @@ priv fn dispatch_current_tool(mut sess: Session) -> str {
         sess.current_tool_output = "threads_query"
         return op_sql(r.sql, "[]")
     }
-    finish_tool_output(mut sess, "unknown tool: ${tc.name}")
+    let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), tc.name)
+    match IoHandler.start(resolved_name, raw_arg) {
+        .Done { output } => finish_tool_output(mut sess, output),
+        .Sql { sql, params_json, fts } => {
+            sess.phase = Phase.WaitCustomToolIo
+            if fts { op_sql_fts(sql, params_json) } else { op_sql(sql, params_json) }
+        },
+        .Fetch { method, url, headers_json, bearer_env, body } => {
+            sess.phase = Phase.WaitCustomToolIo
+            op_fetch_io(method, url, headers_json, bearer_env, body)
+        },
+    }
 }
 
 priv fn rows_to_projected_messages(
@@ -667,7 +752,7 @@ priv fn format_executed_tools(tools: [ExecutedTool]) -> str {
     out
 }
 
-priv fn drive_step(mut sess: Session, input_str: str) -> str {
+priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler } {
     if sess.phase == Phase.LoadCheckpoint && sess.text == "" && !sess.is_alarm {
         // Initial request entry
         let req_opt: Option<DriveReq> = try {
@@ -859,10 +944,10 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
                 return op_fetch_prompt_buf(
                     "${sess.base_url}/chat/completions",
                     sess.model,
-                    DEFAULT_SYSTEM_PROMPT,
+                    sess.system,
                     sess.summary,
                     "prompt",
-                    DEFAULT_TOOLS_JSON,
+                    build_openai_tools_json(sess.custom_tools.view_of()),
                 )
             }
             let chunks: Vec<str> = Vec.new<str>()
@@ -885,10 +970,10 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             op_fetch_prompt_buf(
                 "${sess.base_url}/chat/completions",
                 sess.model,
-                DEFAULT_SYSTEM_PROMPT,
+                sess.system,
                 sess.summary,
                 "prompt",
-                DEFAULT_TOOLS_JSON,
+                build_openai_tools_json(sess.custom_tools.view_of()),
             )
         },
         .WaitModelHttp => {
@@ -963,6 +1048,21 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             }
             finish_tool_output(mut sess, sess.current_tool_output.clone())
         },
+        .WaitCustomToolIo => {
+            let port: str = sess.tool_eff_ports[sess.tool_idx].clone()
+            let tc = find_tool_call(sess, port)
+            let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), tc.name)
+            let raw_arg: str = if tc.arg == "" { "{}" } else { tc.arg.clone() }
+            let reply: IoReply = if hr.kind == "sql_err" {
+                IoReply.SqlError { error: hr.error.clone() }
+            } else if hr.kind == "sql" {
+                IoReply.Sql { rows_json: hr.rows_json.clone() }
+            } else {
+                IoReply.Http { status: hr.status, body: hr.body.clone() }
+            }
+            let output: str = IoHandler.resume(resolved_name, raw_arg, reply)
+            finish_tool_output(mut sess, output)
+        },
         .WaitToolPersist => {
             if sess.tool_idx + 1 < sess.tool_eff_ports.len() {
                 sess.tool_idx = sess.tool_idx + 1
@@ -1035,15 +1135,34 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
     }
 }
 
-/// tdg_drive advances the Wasm-native HostIo state machine by one step.
+priv layer ToolsIoHandler: IoHandler
+    needs { tardigrade.agent.Tools }
+{
+    fn start(method: str, arg: str) -> IoStep {
+        IoStep.Done {
+            output: tardigrade.agent.Tools.run(tardigrade.agent.ToolCall {
+                id: "",
+                name: method.clone(),
+                arg: arg.clone(),
+            }),
+        }
+    }
+
+    fn resume(method: str, _arg: str, _reply: IoReply) -> str {
+        "error: unexpected IO resume for pure tool $method"
+    }
+}
+
+/// drive_agent_io advances the Wasm HostIo agent state machine using `program.tools` for schemas
+/// and `IoHandler` for executing tools that may yield `sql` or `fetch` HostIo syscalls.
 /// Wire output: [next_session_bytes: lp][op_json: lp]
-@export("tdg_drive")
-pub fn tdg_drive(
+pub fn drive_agent_io(
+    program: tardigrade.agent.Program,
     sess_in: [u8],
     input_json: [u8],
     mut out: [u8],
     mut needed: u64,
-) -> i32 {
+) -> i32 needs { IoHandler } {
     let sess: Session = if sess_in.len() > 0 {
         let s_opt: Option<Session> = try {
             let r: bind.Reader = bind.reader(sess_in)?
@@ -1053,10 +1172,10 @@ pub fn tdg_drive(
         }
         match s_opt {
             .Some(s) => move s,
-            .None => empty_session(),
+            .None => empty_session(program),
         }
     } else {
-        empty_session()
+        empty_session(program)
     }
 
     let input_str: str = std.text.from_utf8(input_json.to_vec()) ?? "{}"
@@ -1070,4 +1189,36 @@ pub fn tdg_drive(
     push_str_lp(mut wire, op_json)
 
     copy_out(wire.view_of(), mut out, mut needed)
+}
+
+/// drive_agent advances the Wasm HostIo agent state machine using any pure `Tools` layer.
+pub fn drive_agent(
+    program: tardigrade.agent.Program,
+    sess_in: [u8],
+    input_json: [u8],
+    mut out: [u8],
+    mut needed: u64,
+) -> i32 needs { tardigrade.agent.Tools } {
+    provide { ToolsIoHandler } {
+        drive_agent_io(program, sess_in, input_json, mut out, mut needed)
+    }
+}
+
+/// tdg_drive is the default Wasm export for an agent with built-in `threads_*` tools.
+@export("tdg_drive")
+pub fn tdg_drive(
+    sess_in: [u8],
+    input_json: [u8],
+    mut out: [u8],
+    mut needed: u64,
+) -> i32 {
+    provide { tardigrade.agent.Tools.Empty } {
+        drive_agent(
+            tardigrade.agent.Program { system: DEFAULT_SYSTEM_PROMPT },
+            sess_in,
+            input_json,
+            mut out,
+            mut needed,
+        )
+    }
 }
