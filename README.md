@@ -17,6 +17,8 @@ Tardigrade is a TypeScript framework for building durable, event-driven actors. 
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/event-log-equation-dark.svg"><img src="assets/event-log-equation.svg" alt="{ view, effects } = f(event log)" width="240" height="34"></picture></p>
 
+For a native and WebAssembly implementation in [Blood](https://github.com/anomalyco/blood), go to [blood/README.md](blood/README.md).
+
 ## Quickstart
 
 Start with a [counter actor](#counter-actor) to learn the primitives, or build an [agent actor](#agent-actor) with tools and context compaction.
