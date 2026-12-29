@@ -1,5 +1,5 @@
 Workspace {
-    members: ["atoms", "core", "agent", "libraries", "workflow", "model", "platform/native", "platform/wasm", "platform/wasm-agent", "examples/counter", "examples/counter-wasm", "examples/custom-agent-wasm", "examples/agent", "bench"]
+    members: ["atoms", "core", "agent", "libraries", "workflow", "model", "platform/native", "platform/wasm", "platform/wasm-agent", "examples/counter", "examples/counter-wasm", "examples/cloudflare/agent/actor", "examples/agent", "bench"]
     toolchain: "0.0.23"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

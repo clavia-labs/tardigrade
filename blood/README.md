@@ -187,23 +187,21 @@ See [examples/agent/main.blood](examples/agent/main.blood) for the full agent ex
 
 ## Hosting
 
-### Compile to WebAssembly
+### Cloudflare Workers (3 commands)
 
-Compile the agent actor to a freestanding Wasm module:
+[examples/cloudflare/agent](examples/cloudflare/agent) is a self-contained Cloudflare Worker starter with a custom `caps: []` Blood agent (`calc` pure compute + `web.fetch_json` HTTP syscall + built-in `threads_*` SQLite memory):
 
 ```sh
-cd platform/wasm-agent
-blood build --emit cdylib --target wasm32-unknown-unknown --release --opt z \
-  -o ../../examples/cf-worker/src/tardigrade_agent.wasm
+cd examples/cloudflare/agent
+bun install
+bun run deploy
 ```
 
-### Cloudflare Workers
-
-Host any compiled Blood actor Wasm module in a Durable Object using `host`:
+Use `bun run dev` to run locally. Both `dev` and `deploy` compile `actor/main.blood` to `src/agent.wasm` and wrap it in a 5-line Worker:
 
 ```ts
-import wasmModule from "./tardigrade_agent.wasm";
-import { host } from "../../../platform/cloudflare/src/index.ts";
+import wasmModule from "./agent.wasm";
+import { host } from "@tardigrade/blood-cloudflare";
 
 const worker = host(wasmModule as WebAssembly.Module, { binding: "AGENT", prefix: "/agent" });
 export const AgentDO = worker.ActorObject;
@@ -212,15 +210,15 @@ export default worker;
 
 `TardigradeDO` stores events and checkpoints in Durable Object SQLite, drives the Wasm HostIo state machine (SQL, buffers, HTTP fetch, streaming, and alarms), and keeps all actor logic inside Wasm.
 
-Run locally or deploy:
+Send a streaming turn to your deployed agent:
 
 ```sh
-cd examples/cf-worker
-cf dev
-cf deploy
+curl -N -X POST https://<your-worker>.workers.dev/agent/demo/message \
+  -H "content-type: application/json" \
+  -d '{"provider":"openai_responses","text":"Compute 1337 * 42 using calc.mul, then summarize.","stream":true}'
 ```
 
-See [examples/cf-worker/src/index.ts](examples/cf-worker/src/index.ts) for the Worker setup, [examples/custom-agent-wasm/main.blood](examples/custom-agent-wasm/main.blood) for a custom library Wasm agent, and [examples/agent/main.blood](examples/agent/main.blood) for a native Blood process.
+To run as a native Blood process instead, see [examples/agent/main.blood](examples/agent/main.blood).
 
 ## Contributing
 
