@@ -1,11 +1,9 @@
 for (const box of document.querySelectorAll(".prompt")) {
   const code = box.querySelector("code");
   const copy = box.querySelector("button");
-  const skill = code.querySelector("a").href;
   let feedback;
   copy.onclick = async () => {
-    const text = code.textContent.trim();
-    const task = text.includes(skill) ? text : text + "\n" + skill;
+    const task = code.textContent.trim();
     try {
       await navigator.clipboard.writeText(task);
       copy.textContent = "copied";
