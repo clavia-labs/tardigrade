@@ -8,4 +8,4 @@ dist/
 !.env.example
 *.log
 .DS_Store
-src/tardigrade_agent.wasm
+src/*.wasm

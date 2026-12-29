@@ -1,0 +1,21 @@
+{
+	"name": "tardigrade-cloudflare-agent",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build:wasm": "cd actor && blood build --emit cdylib --target wasm32-unknown-unknown --release --opt z -o ../src/agent.wasm",
+		"dev": "bun run build:wasm && cf dev",
+		"build": "bun run build:wasm && cf build",
+		"deploy": "bun run build:wasm && cf deploy",
+		"typecheck": "cf workers types && tsc"
+	},
+	"dependencies": {
+		"@tardigrade/blood-cloudflare": "file:../../../platform/cloudflare"
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "latest",
+		"cf": "latest",
+		"typescript": "^7.0.2",
+		"vite": "^8.3.0"
+	}
+}

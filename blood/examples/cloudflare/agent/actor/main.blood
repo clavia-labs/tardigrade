@@ -1,4 +1,4 @@
-namespace custom_agent_wasm
+namespace cf_agent
 
 // Custom caps:[] Blood Wasm agent demonstrating Catalog + IoHandler (pure compute + fetch syscall)
 // running on the unmodified Cloudflare TardigradeDO host(wasm).
