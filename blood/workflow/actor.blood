@@ -64,7 +64,7 @@ pub fn cancel(
 }
 
 priv fn invoke_call(call: Call) -> Event
-    needs { tardigrade.libraries.LibraryHost, tardigrade.services.Clock }
+    needs { tardigrade.libraries.Host, tardigrade.services.Clock }
 {
     if call.method == "clock.now" {
         let now_ms: u64 = tardigrade.services.Clock.now_ms()
@@ -78,7 +78,7 @@ priv fn invoke_call(call: Call) -> Event
         }
     }
     let res = try {
-        tardigrade.libraries.LibraryHost.invoke(library, method, call.arg)?
+        tardigrade.libraries.Host.invoke(library, method, call.arg)?
     }
     match move res {
         .Ok(output) => Event.MethodReturned { id: call.id, output: move output },
@@ -106,7 +106,7 @@ priv fn parse_timer_id(port: str) -> Option<u64> {
 }
 
 priv fn execute_pending(p: tardigrade.PendingEffect) -> tardigrade.EffectOutcome
-    needs { Sandbox, tardigrade.libraries.LibraryHost, tardigrade.services.Clock }
+    needs { Sandbox, tardigrade.libraries.Host, tardigrade.services.Clock }
 {
     if p.name == "script" {
         let req_opt: Option<RunScriptCmd> = try {
@@ -166,7 +166,7 @@ priv fn execute_pending(p: tardigrade.PendingEffect) -> tardigrade.EffectOutcome
 /// Effects implements `tardigrade.Effects` for workflow commands ("script", "method", "alarm")
 /// so a workflow actor can run directly on `Actor.run_loop`.
 pub layer Effects: tardigrade.Effects
-    needs { Sandbox, tardigrade.libraries.LibraryHost, tardigrade.services.Clock }
+    needs { Sandbox, tardigrade.libraries.Host, tardigrade.services.Clock }
 {
     fn run(p: tardigrade.PendingEffect) -> tardigrade.EffectOutcome {
         execute_pending(p)
@@ -184,7 +184,7 @@ pub fn run(
         tardigrade.services.EventLog,
         tardigrade.services.Clock,
         Sandbox,
-        tardigrade.libraries.LibraryHost,
+        tardigrade.libraries.Host,
     }
     fails { tardigrade.services.EventLogError }
 {

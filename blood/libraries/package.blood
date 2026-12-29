@@ -1,7 +1,5 @@
 Package {
     name: "tardigrade.libraries"
     caps: []
-    deps: [
-        Dep { name: "tardigrade.agent", source: .Path { path: "../agent" }, caps: [] }
-    ]
+    deps: []
 }

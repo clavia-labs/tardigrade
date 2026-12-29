@@ -39,7 +39,7 @@ pub layer BenchModel: tardigrade.agent.Model {
         }
     }
 
-    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+    fn complete(messages: Vec<tardigrade.agent.Message>, _tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
         let n: u64 = messages.len()
         let last_user: u64 = 0
         let planned: u64 = 0
@@ -95,6 +95,7 @@ pub layer BenchTools: tardigrade.agent.Tools {
 pub fn bench_agent() -> tardigrade.agent.Program {
     tardigrade.agent.Program {
         system: "You are a benchmark agent. Call lookup as instructed, then answer briefly.",
+        tools: [tardigrade.agent.ToolDef { name: "lookup", description: "Look up record by id" }],
         compaction: tardigrade.agent.Compaction {
             compact_at_percent: 0,
         },

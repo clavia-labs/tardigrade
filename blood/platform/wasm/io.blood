@@ -1,0 +1,28 @@
+namespace tardigrade.wasm
+
+/// IoStep is one HostIo request yielded by a Wasm actor or library handler.
+/// Done completes immediately; Sql and Fetch yield to the dumb IO host and resume via IoHandler.resume.
+pub enum IoStep {
+    Done { output: str },
+    Sql { sql: str, params_json: str = "[]", fts: bool = false },
+    Fetch {
+        method: str = "GET",
+        url: str,
+        headers_json: str = "{}",
+        bearer_env: str = "",
+        body: Option<str> = Option.None,
+    },
+}
+
+/// IoReply carries the dumb IO host's response back to a suspended Wasm handler.
+pub enum IoReply {
+    Sql { rows_json: str },
+    SqlError { error: str },
+    Http { status: u16, body: str },
+}
+
+/// IoHandler is the actor-agnostic Wasm RPC handler that can yield `sql` or `fetch` HostIo syscalls.
+pub shareable service IoHandler {
+    fn start(method: str, arg: str) -> IoStep
+    fn resume(method: str, arg: str, reply: IoReply) -> str
+}

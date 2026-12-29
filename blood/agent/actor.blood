@@ -3,6 +3,7 @@ namespace tardigrade.agent
 /// Atoms bundles the O(1) control-plane atoms for a full agent actor.
 pub struct Atoms {
     pub system: atoms.Atom<str>,
+    pub tool_defs: atoms.Atom<Vec<ToolDef>>,
     pub model: tardigrade.State<Option<ModelInfo>, ModelEvent>,
     pub messages: tardigrade.State<MessagesIndex, Event>,
     pub compaction: tardigrade.State<CompactionState, CompactionEvent>,
@@ -17,14 +18,16 @@ pub struct Atoms {
 /// build_agent composes O(1) messages index, model info, tools, compaction, inference, and background tasks.
 pub fn build_agent(mut g: tardigrade.Graph, cfg: Program) -> Atoms {
     let system = g.constant(cfg.system.clone())
+    let tool_defs = g.constant(cfg.tools.clone())
     let model = model_atom(mut g)
     let messages = messages_atom(mut g)
     let (pending_tools, tools) = tools_atoms(mut g)
     let compact = compact_atoms(mut g, messages, model, pending_tools, cfg.compaction)
-    let infer = infer_atom(mut g, system, messages, compact.state, pending_tools, compact.needs_compact)
+    let infer = infer_atom(mut g, system, tool_defs, messages, compact.state, pending_tools, compact.needs_compact)
     let bg = tasks_atoms(mut g)
     Atoms {
         system,
+        tool_defs,
         model,
         messages,
         compaction: compact.state,
@@ -240,7 +243,7 @@ pub fn run(
                 }
                 if req_opt is .Some(mr) {
                     let ctx = load_context(mr.system, mr.compaction)?
-                    let reply = Model.complete(ctx)?
+                    let reply = Model.complete(ctx, mr.tools)?
                     if a.settle(
                         p.pos,
                         a.atoms.messages,
@@ -388,7 +391,7 @@ pub layer Effects: tardigrade.Effects
             if req_opt is .Some(mr) {
                 return try {
                     let ctx = load_context(mr.system, mr.compaction)?
-                    let reply = Model.complete(ctx)?
+                    let reply = Model.complete(ctx, mr.tools)?
                     tardigrade.EffectOutcome.event(
                         p.pos,
                         "messages",

@@ -4,11 +4,12 @@ namespace tardigrade.wasm
 
 priv fn build_wasm_agent(
     mut g: tardigrade.Graph,
+    system: str,
     compact_at_percent: u64,
     compact_to_percent: u64,
 ) -> tardigrade.agent.Atoms {
     tardigrade.agent.build_agent(mut g, tardigrade.agent.Program {
-        system: DEFAULT_SYSTEM_PROMPT,
+        system: system.clone(),
         compaction: tardigrade.agent.Compaction {
             compact_at_percent,
             compact_to_percent,
@@ -42,11 +43,12 @@ priv fn copy_out(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
 
 priv fn restore_graph(
     cp_in: [u8],
+    system: str = DEFAULT_SYSTEM_PROMPT,
     compact_at_percent: u64 = tardigrade.agent.DEFAULT_COMPACT_AT_PERCENT,
     compact_to_percent: u64 = tardigrade.agent.DEFAULT_COMPACT_TO_PERCENT,
 ) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
     let g: tardigrade.Graph = tardigrade.Graph.new()
-    let handles: tardigrade.agent.Atoms = build_wasm_agent(mut g, compact_at_percent, compact_to_percent)
+    let handles: tardigrade.agent.Atoms = build_wasm_agent(mut g, system, compact_at_percent, compact_to_percent)
     if cp_in.len() > 0 {
         let cp_opt: Option<tardigrade.Checkpoint> = try {
             let r: bind.Reader = bind.reader(cp_in)?

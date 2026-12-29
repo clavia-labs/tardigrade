@@ -12,7 +12,6 @@ pub struct OpenAiConfig {
     pub prompt_cache_key: Option<str> = Option.None,
     pub prompt_cache_retention: Option<str> = Option.None,
     pub response_format: tardigrade.agent.ResponseFormat = tardigrade.agent.ResponseFormat.Text,
-    pub tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
     pub timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
     pub organization: Option<str> = Option.None,
     pub project: Option<str> = Option.None,
@@ -70,26 +69,28 @@ priv struct OpenAiErrEnvelope {
     error: OpenAiErrDetail,
 }
 
-/// openai_build_request encodes messages and config into an OpenAI Chat Completions JSON payload.
+/// openai_build_request encodes messages, tools, and config into an OpenAI Chat Completions JSON payload.
 pub fn openai_build_request(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> str
     needs { tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
-    openai_build_request_ex(cfg, messages, false)?
+    openai_build_request_ex(cfg, messages, tools, false)?
 }
 
 /// openai_build_stream_request encodes a streaming OpenAI Chat Completions JSON payload.
 pub fn openai_build_stream_request(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> str
     needs { tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
-    openai_build_request_ex(cfg, messages, true)?
+    openai_build_request_ex(cfg, messages, tools, true)?
 }
 
 priv fn encode_openai_user_parts(
@@ -167,6 +168,7 @@ priv fn encode_openai_user_parts(
 priv fn openai_build_request_ex(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tool_defs: Vec<tardigrade.agent.ToolDef>,
     stream: bool,
 ) -> str
     needs { tardigrade.services.ObjectStorage }
@@ -281,10 +283,10 @@ priv fn openai_build_request_ex(
             root.push("response_format", rf.finish())
         },
     }
-    if cfg.tools.len() > 0 {
+    if tool_defs.len() > 0 {
         let tools = std.buf.new<std.json.Value>()
-        for i in 0..cfg.tools.len() {
-            let td = cfg.tools[i]
+        for i in 0..tool_defs.len() {
+            let td = tool_defs[i]
             let f = std.json.object()
             f.push("name", std.json.Value.Str(td.name.clone()))
             if td.description != "" {
@@ -463,12 +465,13 @@ priv fn openai_error_from_response(resp: http.ClientResponse) -> tardigrade.agen
 pub fn openai_complete(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> tardigrade.agent.ModelReply
     needs { http.Client, tardigrade.services.ObjectStorage }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/chat/completions")
-    let payload: str = openai_build_request(cfg, messages)?
+    let payload: str = openai_build_request(cfg, messages, tools)?
     let headers: Vec<(str, str)> = [("accept", "application/json")]
     if cfg.organization is .Some(org) {
         if org != "" {
@@ -517,8 +520,8 @@ pub layer OpenAiModel(cfg: OpenAiConfig): tardigrade.agent.Model
         }
     }
 
-    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
-        openai_complete(cfg, messages)?
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        openai_complete(cfg, messages, tools)?
     }
 
     fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
@@ -532,7 +535,6 @@ pub layer OpenAiModel(cfg: OpenAiConfig): tardigrade.agent.Model
             prompt_cache_key: cfg.prompt_cache_key.clone(),
             prompt_cache_retention: cfg.prompt_cache_retention.clone(),
             response_format: tardigrade.agent.ResponseFormat.Text,
-            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             organization: cfg.organization.clone(),
             project: cfg.project.clone(),
@@ -767,12 +769,13 @@ pub fn openai_stream_finish(mut acc: OpenAiStreamAcc) -> tardigrade.agent.ModelR
 pub fn openai_complete_stream(
     cfg: OpenAiConfig,
     messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
 ) -> tardigrade.agent.ModelReply
     needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
     fails { tardigrade.agent.ModelError }
 {
     let url: str = join_url(cfg.base_url, "/chat/completions")
-    let payload: str = openai_build_stream_request(cfg, messages)?
+    let payload: str = openai_build_stream_request(cfg, messages, tools)?
     let headers: Vec<(str, str)> = [("accept", "text/event-stream")]
     if cfg.organization is .Some(org) {
         if org != "" {
@@ -861,8 +864,8 @@ pub layer OpenAiStreamModel(cfg: OpenAiConfig): tardigrade.agent.Model
         }
     }
 
-    fn complete(messages: Vec<tardigrade.agent.Message>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
-        openai_complete_stream(cfg, messages)?
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        openai_complete_stream(cfg, messages, tools)?
     }
 
     fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
@@ -876,7 +879,6 @@ pub layer OpenAiStreamModel(cfg: OpenAiConfig): tardigrade.agent.Model
             prompt_cache_key: cfg.prompt_cache_key.clone(),
             prompt_cache_retention: cfg.prompt_cache_retention.clone(),
             response_format: tardigrade.agent.ResponseFormat.Text,
-            tools: Vec.new<tardigrade.agent.ToolDef>(),
             timeout: cfg.timeout,
             organization: cfg.organization.clone(),
             project: cfg.project.clone(),
