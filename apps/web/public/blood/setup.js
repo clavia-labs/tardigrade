@@ -30,13 +30,14 @@ async function showStars() {
 }
 showStars();
 
+const actorPrompt = document.getElementById("actor-prompt");
 const idea = document.getElementById("actor-idea");
 const copyIdea = document.getElementById("copy-idea");
 let resetIdea;
 copyIdea.onclick = async () => {
-  const actor = idea.value.trim() || idea.placeholder;
-  const task = prompt.innerText.trim() + "\n\nBuild a durable actor in Blood for this idea: " + actor +
-    ". Define its events, state, reducers, derived values and effects. Show how to run it and test recovery from the event log.";
+  const actor = idea.value.trim();
+  const skill = actorPrompt.querySelector("a").href;
+  const task = actorPrompt.textContent + "\n" + skill + (actor ? "\n\nMy idea: " + actor : "");
   try {
     await navigator.clipboard.writeText(task);
     copyIdea.textContent = "Copied";

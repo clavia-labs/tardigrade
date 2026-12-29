@@ -383,12 +383,14 @@ impl tardigrade.Reduce&lt;i64, CounterEvent&gt; for Count {
           </div>
         </section>
         <section id="own-demo" role="tabpanel" tabindex="0" aria-labelledby="own-title" hidden>
-          <label for="actor-idea">What would you build as an actor?</label>
           <div class="prompt">
-            <input id="actor-idea" placeholder="A tee time booking assistant" maxlength="240" />
+            <div class="actor-request">
+              <code id="actor-prompt">Refer to the <a href="https://github.com/clavia-labs/tardigrade/blob/main/blood/SKILL.md">Blood skill</a> and help me build an actor.</code>
+              <input id="actor-idea" aria-label="Actor idea (optional)" placeholder="Describe your idea (optional)" maxlength="240" />
+            </div>
             <button id="copy-idea" type="button" aria-live="polite">Copy prompt</button>
           </div>
-          <p>Paste the prompt into your coding agent. It includes your idea and a link to the <a href="https://github.com/clavia-labs/tardigrade/blob/main/blood/SKILL.md">Blood skill ↗</a>.</p>
+          <p>Paste the prompt into your coding agent to get started.</p>
         </section>
       </div>
     </section>

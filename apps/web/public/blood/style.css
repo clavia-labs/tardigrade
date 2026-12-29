@@ -793,7 +793,8 @@ header {
 #own-title { min-width: 2em; }
 #own-demo { margin-top: 26px; }
 #own-demo .prompt { width: 100%; margin-top: 12px; }
-#actor-idea { flex: 1; min-width: 0; border: 0; font: inherit; color: inherit; background: transparent; }
+.actor-request { flex: 1; min-width: 0; }
+#actor-idea { display: block; width: 100%; margin-top: 10px; padding: 0; min-width: 0; border: 0; font: inherit; color: inherit; background: transparent; }
 #copy-idea { flex: none; width: 11ch; color: var(--red); white-space: nowrap; }
 #own-demo p { color: var(--grey); font-size: 14px; }
 @media (max-width: 420px) {
