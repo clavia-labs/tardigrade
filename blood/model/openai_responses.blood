@@ -1,0 +1,698 @@
+namespace tardigrade.model
+
+/// OpenAiResponsesConfig configures an OpenAI /v1/responses provider.
+pub struct OpenAiResponsesConfig {
+    pub model: str,
+    pub context_window_tokens: u64 = DEFAULT_OPENAI_CONTEXT_WINDOW,
+    pub api_key: Option<str> = Option.None,
+    pub base_url: str = DEFAULT_OPENAI_BASE_URL,
+    pub max_output_tokens: Option<u64> = Option.None,
+    pub temperature: Option<f64> = Option.None,
+    pub reasoning_effort: Option<str> = Option.None,
+    pub reasoning_summary: Option<str> = Option.None,
+    pub prompt_cache_key: Option<str> = Option.None,
+    pub prompt_cache_retention: Option<str> = Option.None,
+    pub store: bool = false,
+    pub response_format: tardigrade.agent.ResponseFormat = tardigrade.agent.ResponseFormat.Text,
+    pub organization: Option<str> = Option.None,
+    pub project: Option<str> = Option.None,
+    pub summarize_system: str = DEFAULT_SUMMARIZE_SYSTEM,
+}
+
+@derive(std.Json)
+priv struct ResponsesContentPart {
+    @std.Json(default: true) r#type: str,
+    @std.Json(default: true) text: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ResponsesSummaryPart {
+    @std.Json(default: true) r#type: str,
+    @std.Json(default: true) text: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ResponsesOutputItem {
+    @std.Json(default: true) r#type: str,
+    @std.Json(default: true) id: Option<str>,
+    @std.Json(default: true) call_id: Option<str>,
+    @std.Json(default: true) name: Option<str>,
+    @std.Json(default: true) arguments: Option<str>,
+    @std.Json(default: true) content: Option<Vec<ResponsesContentPart>>,
+    @std.Json(default: true) summary: Option<Vec<ResponsesSummaryPart>>,
+}
+
+@derive(std.Json)
+priv struct ResponsesUsage {
+    @std.Json(default: true) input_tokens: Option<u64>,
+    @std.Json(default: true) output_tokens: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct ResponsesResp {
+    @std.Json(default: true) id: Option<str>,
+    @std.Json(default: true) status: Option<str>,
+    @std.Json(default: true) output: Vec<ResponsesOutputItem>,
+    @std.Json(default: true) usage: Option<ResponsesUsage>,
+}
+
+/// openai_responses_encode_message encodes one Message into one or more comma-separated
+/// OpenAI Responses API `input` JSON item objects.
+pub fn openai_responses_encode_message(msg: tardigrade.agent.Message) -> str {
+    match msg {
+        .System { text } => {
+            let o = std.json.object()
+            o.push("type", std.json.Value.Str("message"))
+            o.push("role", std.json.Value.Str("developer"))
+            o.push("content", std.json.Value.Str(text.clone()))
+            std.json.encode<std.json.Value>(o.finish())
+        },
+        .User { text } => {
+            let o = std.json.object()
+            o.push("type", std.json.Value.Str("message"))
+            o.push("role", std.json.Value.Str("user"))
+            o.push("content", std.json.Value.Str(text.clone()))
+            std.json.encode<std.json.Value>(o.finish())
+        },
+        .UserParts { parts } => {
+            let first: str = ""
+            for i in 0..parts.len() {
+                if parts[i] is .Text { text } {
+                    first = text.clone()
+                    break
+                }
+            }
+            let o = std.json.object()
+            o.push("type", std.json.Value.Str("message"))
+            o.push("role", std.json.Value.Str("user"))
+            o.push("content", std.json.Value.Str(move first))
+            std.json.encode<std.json.Value>(o.finish())
+        },
+        .Assistant { text, tool_calls, .. } => {
+            let out: str = ""
+            if text != "" || tool_calls.len() == 0 {
+                let parts = std.buf.new<std.json.Value>()
+                if text != "" {
+                    let p = std.json.object()
+                    p.push("type", std.json.Value.Str("output_text"))
+                    p.push("text", std.json.Value.Str(text.clone()))
+                    parts.push(p.finish())
+                }
+                let m = std.json.object()
+                m.push("type", std.json.Value.Str("message"))
+                m.push("role", std.json.Value.Str("assistant"))
+                m.push("content", std.json.Value.List(move parts))
+                out.push(std.json.encode<std.json.Value>(m.finish()))
+            }
+            for i in 0..tool_calls.len() {
+                if out != "" { out.push(",") }
+                let tc = tool_calls[i]
+                let fc = std.json.object()
+                fc.push("type", std.json.Value.Str("function_call"))
+                fc.push("call_id", std.json.Value.Str(tc.id.clone()))
+                fc.push("name", std.json.Value.Str(tc.name.clone()))
+                fc.push("arguments", std.json.Value.Str(ensure_json_arguments(tc.arg)))
+                out.push(std.json.encode<std.json.Value>(fc.finish()))
+            }
+            out
+        },
+        .Tool { call_id, output } => {
+            let o = std.json.object()
+            o.push("type", std.json.Value.Str("function_call_output"))
+            o.push("call_id", std.json.Value.Str(call_id.clone()))
+            o.push("output", std.json.Value.Str(output.clone()))
+            std.json.encode<std.json.Value>(o.finish())
+        },
+    }
+}
+
+priv fn encode_responses_user_parts(
+    parts: [tardigrade.agent.ContentPart],
+) -> std.json.Value
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    if parts.len() == 0 {
+        return std.json.Value.Str("")
+    }
+    let arr = std.buf.new<std.json.Value>()
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text { text } => {
+                let p = std.json.object()
+                p.push("type", std.json.Value.Str("input_text"))
+                p.push("text", std.json.Value.Str(text.clone()))
+                arr.push(p.finish())
+            },
+            .ImageUrl { url, detail } => {
+                let p = std.json.object()
+                p.push("type", std.json.Value.Str("input_image"))
+                p.push("image_url", std.json.Value.Str(url.clone()))
+                if detail is .Some(d) {
+                    if d != "" {
+                        p.push("detail", std.json.Value.Str(d.clone()))
+                    }
+                }
+                arr.push(p.finish())
+            },
+            .File { media_type, filename, byte_size: _, object, detail } => {
+                let resolved = resolve_file("openai", object, media_type)?
+                if starts_with_prefix(media_type, "image/") {
+                    let norm_mt: str = normalize_image_media_type(media_type)
+                    let url_str: str = match resolved {
+                        .Url { url } => move url,
+                        .Base64 { data } => ensure_data_uri(norm_mt, data),
+                    }
+                    let p = std.json.object()
+                    p.push("type", std.json.Value.Str("input_image"))
+                    p.push("image_url", std.json.Value.Str(move url_str))
+                    if detail is .Some(d) {
+                        if d != "" {
+                            p.push("detail", std.json.Value.Str(d.clone()))
+                        }
+                    }
+                    arr.push(p.finish())
+                } else {
+                    let fname: str = match filename {
+                        .Some(f) => if f != "" { f.clone() } else { "document.pdf" },
+                        .None => "document.pdf",
+                    }
+                    let p = std.json.object()
+                    p.push("type", std.json.Value.Str("input_file"))
+                    p.push("filename", std.json.Value.Str(move fname))
+                    match resolved {
+                        .Url { url } => p.push("file_url", std.json.Value.Str(move url)),
+                        .Base64 { data } => p.push("file_data", std.json.Value.Str(ensure_data_uri(media_type, data))),
+                    }
+                    arr.push(p.finish())
+                }
+            },
+        }
+    }
+    std.json.Value.List(move arr)
+}
+
+/// openai_responses_build_request encodes messages, tools, and config into an OpenAI /v1/responses JSON payload.
+pub fn openai_responses_build_request(
+    cfg: OpenAiResponsesConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    openai_responses_build_request_ex(cfg, messages, tools, false)?
+}
+
+/// openai_responses_build_stream_request encodes a streaming OpenAI /v1/responses JSON payload.
+pub fn openai_responses_build_stream_request(
+    cfg: OpenAiResponsesConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    openai_responses_build_request_ex(cfg, messages, tools, true)?
+}
+
+priv fn openai_responses_build_request_ex(
+    cfg: OpenAiResponsesConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tool_defs: Vec<tardigrade.agent.ToolDef>,
+    stream: bool,
+) -> str
+    needs { tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    let instructions: str = ""
+    let input_items = std.buf.new<std.json.Value>()
+
+    for i in 0..messages.len() {
+        match messages[i] {
+            .System { text } => {
+                if text != "" {
+                    if instructions != "" {
+                        instructions.push("\n\n")
+                    }
+                    instructions.push(text)
+                }
+            },
+            .User { text } => {
+                let o = std.json.object()
+                o.push("type", std.json.Value.Str("message"))
+                o.push("role", std.json.Value.Str("user"))
+                o.push("content", std.json.Value.Str(text.clone()))
+                input_items.push(o.finish())
+            },
+            .UserParts { parts } => {
+                let o = std.json.object()
+                o.push("type", std.json.Value.Str("message"))
+                o.push("role", std.json.Value.Str("user"))
+                o.push("content", encode_responses_user_parts(parts.view_of())?)
+                input_items.push(o.finish())
+            },
+            .Assistant { text, tool_calls, .. } => {
+                if text != "" {
+                    let parts = std.buf.new<std.json.Value>()
+                    let p = std.json.object()
+                    p.push("type", std.json.Value.Str("output_text"))
+                    p.push("text", std.json.Value.Str(text.clone()))
+                    parts.push(p.finish())
+                    let m = std.json.object()
+                    m.push("type", std.json.Value.Str("message"))
+                    m.push("role", std.json.Value.Str("assistant"))
+                    m.push("content", std.json.Value.List(move parts))
+                    input_items.push(m.finish())
+                }
+                for j in 0..tool_calls.len() {
+                    let tc = tool_calls[j]
+                    let fc = std.json.object()
+                    fc.push("type", std.json.Value.Str("function_call"))
+                    fc.push("call_id", std.json.Value.Str(tc.id.clone()))
+                    fc.push("name", std.json.Value.Str(tc.name.clone()))
+                    fc.push("arguments", std.json.Value.Str(ensure_json_arguments(tc.arg)))
+                    input_items.push(fc.finish())
+                }
+            },
+            .Tool { call_id, output } => {
+                let o = std.json.object()
+                o.push("type", std.json.Value.Str("function_call_output"))
+                o.push("call_id", std.json.Value.Str(call_id.clone()))
+                o.push("output", std.json.Value.Str(output.clone()))
+                input_items.push(o.finish())
+            },
+        }
+    }
+
+    if input_items.len() == 0 {
+        let o = std.json.object()
+        o.push("type", std.json.Value.Str("message"))
+        o.push("role", std.json.Value.Str("user"))
+        o.push("content", std.json.Value.Str(""))
+        input_items.push(o.finish())
+    }
+
+    let root = std.json.object()
+    root.push("model", std.json.Value.Str(cfg.model.clone()))
+    root.push("store", std.json.Value.Bool(cfg.store))
+    if instructions != "" {
+        root.push("instructions", std.json.Value.Str(move instructions))
+    }
+    root.push("input", std.json.Value.List(move input_items))
+    if stream {
+        root.push("stream", std.json.Value.Bool(true))
+    }
+    if cfg.max_output_tokens is .Some(n) {
+        root.push("max_output_tokens", std.json.Value.Number(std.json.Number { text: "$n" }))
+    }
+    let has_effort: bool = match cfg.reasoning_effort {
+        .Some(e) => e != "",
+        .None => false,
+    }
+    let has_summary: bool = match cfg.reasoning_summary {
+        .Some(s) => s != "",
+        .None => false,
+    }
+    if has_effort || has_summary {
+        let r = std.json.object()
+        if cfg.reasoning_effort is .Some(e) {
+            if e != "" {
+                r.push("effort", std.json.Value.Str(e.clone()))
+            }
+        }
+        if cfg.reasoning_summary is .Some(s) {
+            if s != "" {
+                r.push("summary", std.json.Value.Str(s.clone()))
+            }
+        }
+        root.push("reasoning", r.finish())
+    } else if cfg.temperature is .Some(t) {
+        root.push("temperature", std.json.Value.Number(std.json.Number { text: "$t" }))
+    }
+    if cfg.prompt_cache_key is .Some(ck) {
+        if ck != "" {
+            root.push("prompt_cache_key", std.json.Value.Str(ck.clone()))
+        }
+    }
+    if cfg.prompt_cache_retention is .Some(cr) {
+        if cr != "" {
+            root.push("prompt_cache_retention", std.json.Value.Str(cr.clone()))
+        }
+    }
+    match cfg.response_format {
+        .Text => {},
+        .JsonObject => {
+            let fmt = std.json.object()
+            fmt.push("type", std.json.Value.Str("json_object"))
+            let txt = std.json.object()
+            txt.push("format", fmt.finish())
+            root.push("text", txt.finish())
+        },
+        .JsonSchema { name, schema_json, strict } => {
+            let fmt = std.json.object()
+            fmt.push("type", std.json.Value.Str("json_schema"))
+            fmt.push("name", std.json.Value.Str(name.clone()))
+            fmt.push("schema", parse_json_object(schema_json))
+            fmt.push("strict", std.json.Value.Bool(strict))
+            let txt = std.json.object()
+            txt.push("format", fmt.finish())
+            root.push("text", txt.finish())
+        },
+    }
+    if tool_defs.len() > 0 {
+        let tools = std.buf.new<std.json.Value>()
+        for i in 0..tool_defs.len() {
+            let td = tool_defs[i]
+            let item = std.json.object()
+            item.push("type", std.json.Value.Str("function"))
+            item.push("name", std.json.Value.Str(td.name.clone()))
+            if td.description != "" {
+                item.push("description", std.json.Value.Str(td.description.clone()))
+            }
+            item.push("parameters", parse_json_object(td.parameters_json))
+            tools.push(item.finish())
+        }
+        root.push("tools", std.json.Value.List(move tools))
+    }
+
+    std.json.encode<std.json.Value>(root.finish())
+}
+
+/// openai_responses_parse_response decodes an OpenAI /v1/responses JSON response body into ModelReply.
+pub fn openai_responses_parse_response(body: str) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+    let resp: ResponsesResp = try {
+        std.json.decode<ResponsesResp>(body)?
+    } catch {
+        err => fail tardigrade.agent.ModelError {
+            provider: "openai",
+            status: 200,
+            request_id: Option.None,
+            error_type: Option.None,
+            message: "invalid openai responses json: $err",
+            kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+        },
+    }
+    let resp_id: str = resp.id ?? "resp"
+    let text: str = ""
+    let tool_calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
+    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+
+    for i in 0..resp.output.len() {
+        let item = resp.output[i]
+        if item.r#type == "message" {
+            if item.content is .Some(parts) {
+                for j in 0..parts.len() {
+                    let p = parts[j]
+                    if p.r#type == "output_text" || p.r#type == "text" {
+                        if p.text is .Some(t) {
+                            text.push(t)
+                        }
+                    }
+                }
+            }
+        } else if item.r#type == "function_call" {
+            let id: str = match item.call_id {
+                .Some(s) => if s != "" { s.clone() } else { "${resp_id}_tool_${i}" },
+                .None => match item.id {
+                    .Some(s) => if s != "" { s.clone() } else { "${resp_id}_tool_${i}" },
+                    .None => "${resp_id}_tool_${i}",
+                },
+            }
+            let name: str = match item.name {
+                .Some(s) => s.clone(),
+                .None => "unknown_tool",
+            }
+            let arg: str = match item.arguments {
+                .Some(s) => if s != "" { s.clone() } else { "{}" },
+                .None => "{}",
+            }
+            tool_calls.push(tardigrade.agent.ToolCall {
+                id: move id,
+                name: move name,
+                arg: move arg,
+            })
+        } else if item.r#type == "reasoning" {
+            if item.summary is .Some(parts) {
+                let r_text: str = ""
+                for j in 0..parts.len() {
+                    if parts[j].text is .Some(t) {
+                        if r_text != "" && t != "" {
+                            r_text.push("\n")
+                        }
+                        r_text.push(t)
+                    }
+                }
+                if r_text != "" {
+                    reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
+                        text: move r_text,
+                        signature: Option.None,
+                    })
+                }
+            }
+        }
+    }
+
+    let usage: Option<tardigrade.agent.ModelUsage> = match resp.usage {
+        .Some(u) => Option.Some(tardigrade.agent.ModelUsage {
+            input_tokens: u.input_tokens ?? 0,
+            output_tokens: u.output_tokens ?? 0,
+        }),
+        .None => Option.None,
+    }
+    tardigrade.agent.ModelReply {
+        text: move text,
+        tool_calls: move tool_calls,
+        reasoning: move reasoning,
+        usage,
+    }
+}
+
+@derive(std.Json)
+priv struct ResponsesStreamErr {
+    @std.Json(default: true) message: Option<str>,
+    @std.Json(default: true) code: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ResponsesStreamEvent {
+    @std.Json(default: true) r#type: str,
+    @std.Json(default: true) output_index: u64,
+    @std.Json(default: true) delta: Option<str>,
+    @std.Json(default: true) item: Option<ResponsesOutputItem>,
+    @std.Json(default: true) response: Option<ResponsesResp>,
+    @std.Json(default: true) error: Option<ResponsesStreamErr>,
+}
+
+priv struct ResponsesActiveTool {
+    index: u64,
+    id: str,
+    name: str,
+    args: str,
+}
+
+/// OpenAiResponsesStreamAcc accumulates OpenAI /v1/responses SSE events into a final ModelReply.
+pub struct OpenAiResponsesStreamAcc {
+    priv text: str = "",
+    priv reasoning: str = "",
+    priv tools: Vec<ResponsesActiveTool> = Vec.new<ResponsesActiveTool>(),
+    priv usage: Option<tardigrade.agent.ModelUsage> = Option.None,
+    priv finish_reason: Option<str> = Option.None,
+    priv done_emitted: bool = false,
+}
+
+/// OpenAiResponsesStreamAcc.new creates an empty accumulator for one OpenAI /v1/responses SSE stream.
+pub fn OpenAiResponsesStreamAcc.new() -> OpenAiResponsesStreamAcc {
+    OpenAiResponsesStreamAcc {}
+}
+
+priv fn responses_find_tool(tools: Vec<ResponsesActiveTool>, index: u64) -> Option<u64> {
+    for i in 0..tools.len() {
+        if tools[i].index == index {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// openai_responses_stream_step applies one SSE event to acc and emits deltas to StreamSink.
+/// Returns true when response.completed is received.
+pub fn openai_responses_stream_step(
+    mut acc: OpenAiResponsesStreamAcc,
+    event_name: str,
+    data: str,
+) -> bool
+    needs { tardigrade.agent.StreamSink }
+    fails { tardigrade.agent.ModelError }
+{
+    if data == "" || data == "[DONE]" {
+        return data == "[DONE]"
+    }
+    let ev: ResponsesStreamEvent = try {
+        std.json.decode<ResponsesStreamEvent>(data)?
+    } catch {
+        err => fail tardigrade.agent.ModelError {
+            provider: "openai",
+            status: 200,
+            request_id: Option.None,
+            error_type: Option.None,
+            message: "invalid openai responses stream event: $err",
+            kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+        },
+    }
+    let kind: str = if ev.r#type != "" { ev.r#type.clone() } else { event_name.clone() }
+
+    if kind == "error" || kind == "response.failed" {
+        let msg: str = match ev.error {
+            .Some(e) => match e.message {
+                .Some(s) => s.clone(),
+                .None => "openai responses stream error",
+            },
+            .None => "openai responses stream error",
+        }
+        let code: Option<str> = match ev.error {
+            .Some(e) => match e.code {
+                .Some(s) => Option.Some(s.clone()),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        fail tardigrade.agent.ModelError {
+            provider: "openai",
+            status: 200,
+            request_id: Option.None,
+            error_type: move code,
+            message: move msg,
+            kind: tardigrade.agent.ModelErrorKind.Server,
+        }
+    }
+
+    if kind == "response.output_text.delta" {
+        if ev.delta is .Some(piece) {
+            if piece != "" {
+                acc.text.push(piece)
+                tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Text {
+                    text: piece.clone(),
+                })
+            }
+        }
+        return false
+    }
+
+    if kind == "response.reasoning_summary_text.delta" {
+        if ev.delta is .Some(piece) {
+            if piece != "" {
+                acc.reasoning.push(piece)
+                tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Reasoning {
+                    text: piece.clone(),
+                })
+            }
+        }
+        return false
+    }
+
+    if kind == "response.output_item.added" {
+        if ev.item is .Some(item) {
+            if item.r#type == "function_call" {
+                let id: str = match item.call_id {
+                    .Some(s) => if s != "" { s.clone() } else { "resp_tool_${ev.output_index}" },
+                    .None => match item.id {
+                        .Some(s) => if s != "" { s.clone() } else { "resp_tool_${ev.output_index}" },
+                        .None => "resp_tool_${ev.output_index}",
+                    },
+                }
+                let name: str = match item.name {
+                    .Some(s) => s.clone(),
+                    .None => "unknown_tool",
+                }
+                tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.ToolCallStart {
+                    index: ev.output_index,
+                    id: id.clone(),
+                    name: name.clone(),
+                })
+                acc.tools.push(ResponsesActiveTool {
+                    index: ev.output_index,
+                    id: move id,
+                    name: move name,
+                    args: "",
+                })
+            }
+        }
+        return false
+    }
+
+    if kind == "response.function_call_arguments.delta" {
+        if ev.delta is .Some(frag) {
+            if frag != "" {
+                if responses_find_tool(acc.tools, ev.output_index) is .Some(slot) {
+                    acc.tools[slot].args.push(frag)
+                    tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.ToolCallArgs {
+                        index: ev.output_index,
+                        delta: frag.clone(),
+                    })
+                }
+            }
+        }
+        return false
+    }
+
+    if kind == "response.completed" {
+        if ev.response is .Some(r) {
+            if r.status is .Some(st) {
+                if st != "" {
+                    acc.finish_reason = Option.Some(st.clone())
+                }
+            }
+            if r.usage is .Some(u) {
+                acc.usage = Option.Some(tardigrade.agent.ModelUsage {
+                    input_tokens: u.input_tokens ?? 0,
+                    output_tokens: u.output_tokens ?? 0,
+                })
+            }
+        }
+        if !acc.done_emitted {
+            acc.done_emitted = true
+            tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Done {
+                finish_reason: acc.finish_reason.clone(),
+            })
+        }
+        return true
+    }
+
+    false
+}
+
+/// openai_responses_stream_finish finalizes acc into one ModelReply and ensures Done was emitted once.
+pub fn openai_responses_stream_finish(mut acc: OpenAiResponsesStreamAcc) -> tardigrade.agent.ModelReply
+    needs { tardigrade.agent.StreamSink }
+{
+    if !acc.done_emitted {
+        acc.done_emitted = true
+        tardigrade.agent.StreamSink.emit(tardigrade.agent.StreamDelta.Done {
+            finish_reason: acc.finish_reason.clone(),
+        })
+    }
+    let tool_calls: Vec<tardigrade.agent.ToolCall> = Vec.new<tardigrade.agent.ToolCall>()
+    for i in 0..acc.tools.len() {
+        let t = acc.tools[i]
+        let arg: str = if t.args == "" { "{}" } else { t.args.clone() }
+        tool_calls.push(tardigrade.agent.ToolCall {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            arg: move arg,
+        })
+    }
+    let reasoning: Vec<tardigrade.agent.ReasoningBlock> = Vec.new<tardigrade.agent.ReasoningBlock>()
+    if acc.reasoning != "" {
+        reasoning.push(tardigrade.agent.ReasoningBlock.Thinking {
+            text: acc.reasoning.clone(),
+            signature: Option.None,
+        })
+    }
+    tardigrade.agent.ModelReply {
+        text: acc.text.clone(),
+        tool_calls: move tool_calls,
+        reasoning: move reasoning,
+        usage: acc.usage,
+    }
+}

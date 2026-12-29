@@ -34,7 +34,7 @@ export interface BloodExports {
 
 export type FetchBodyPart =
 	| { text: string }
-	| { buf: string; item_prefix?: string };
+	| { buf: string; item_prefix?: string; item_sep?: string };
 
 export type HostIo =
 	| { op: "sql"; sql: string; params?: unknown[]; fts?: boolean }
@@ -47,6 +47,7 @@ export type HostIo =
 			url: string;
 			headers?: Record<string, string>;
 			bearer_env?: string;
+			header_env?: Record<string, string>;
 			body?: string | FetchBodyPart[] | null;
 	  }
 	| { op: "alarm"; at_ms: number | null }
@@ -239,8 +240,10 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 						} else {
 							const chunks = bufs.get(part.buf)?.chunks ?? [];
 							const prefix = part.item_prefix ? enc.encode(part.item_prefix) : null;
+							const sep = part.item_sep ? enc.encode(part.item_sep) : null;
 							for (let i = 0; i < chunks.length; i++) {
 								if (prefix) controller.enqueue(prefix);
+								if (sep && i > 0) controller.enqueue(sep);
 								controller.enqueue(chunks[i]!);
 							}
 						}
@@ -266,6 +269,21 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 				});
 			}
 			headers.authorization = `Bearer ${token}`;
+		}
+		if (io.header_env) {
+			const isLocal = io.url.startsWith("http://127.0.0.1") || io.url.startsWith("http://localhost");
+			for (const [headerName, envKey] of Object.entries(io.header_env)) {
+				const raw = this.env[envKey];
+				const val = typeof raw === "string" && raw.length > 0 ? raw : isLocal ? "local" : "";
+				if (!val) {
+					return JSON.stringify({
+						kind: "http",
+						status: 401,
+						body: `${envKey} secret is not configured on this Worker`,
+					});
+				}
+				headers[headerName] = val;
+			}
 		}
 		const body = this.buildFetchBody(io.body);
 		const method = io.method ?? (body !== undefined ? "POST" : "GET");

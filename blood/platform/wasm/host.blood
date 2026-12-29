@@ -89,13 +89,14 @@ pub fn fetch(url: str, body: str, bearer_env: str = "") -> str {
     }
 }
 
-/// fetch_io encodes a general `fetch` HostIo syscall (method, headers, optional bearer_env and body).
+/// fetch_io encodes a general `fetch` HostIo syscall (method, headers, optional bearer_env, header_env_json, and body).
 pub fn fetch_io(
     method: str,
     url: str,
     headers_json: str = "{}",
     bearer_env: str = "",
     body: Option<str> = Option.None,
+    header_env_json: str = "",
 ) -> str {
     let m_j = std.json.encode(if method == "" { "GET" } else { method.clone() })
     let u_j = std.json.encode(url)
@@ -104,6 +105,9 @@ pub fn fetch_io(
     if bearer_env != "" {
         let a_j = std.json.encode(bearer_env)
         out.push(",\"bearer_env\":$a_j")
+    }
+    if header_env_json != "" {
+        out.push(",\"header_env\":$header_env_json")
     }
     if body is .Some(b) {
         let b_j = std.json.encode(b)
