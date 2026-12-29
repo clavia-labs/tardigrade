@@ -1,0 +1,53 @@
+namespace tardigrade
+
+/// DEFAULT_MAX_INLINE_SLEEP_MS caps how long a retry waits inline before deferring to a durable alarm.
+pub const DEFAULT_MAX_INLINE_SLEEP_MS: u64 = 10_000
+
+/// DEFAULT_MAX_RETRY_AFTER_MS caps how long an effect may honor an upstream retry-after hint.
+pub const DEFAULT_MAX_RETRY_AFTER_MS: u64 = 30_000
+
+/// default_retry_backoff_ms returns the default per-attempt backoff schedule in milliseconds.
+pub fn default_retry_backoff_ms() -> Vec<u64> {
+    [2_000, 8_000]
+}
+
+/// RetryPolicy governs durable effect retry budgets, inline sleep caps, and retry-after bounds.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct RetryPolicy {
+    pub backoff_ms: Vec<u64> = default_retry_backoff_ms(),
+    pub max_inline_sleep_ms: u64 = DEFAULT_MAX_INLINE_SLEEP_MS,
+    pub max_retry_after_ms: u64 = DEFAULT_MAX_RETRY_AFTER_MS,
+}
+
+/// RetryDecision specifies how the runtime should act on a retryable effect failure.
+@derive(Copy, Eq, Show)
+pub enum RetryDecision {
+    SleepInline { delay_ms: u64 },
+    DeferAlarm { delay_ms: u64 },
+    Exhausted,
+}
+
+/// retry_decision evaluates policy against prior failed attempts and an optional effect retry-after hint.
+pub fn retry_decision(
+    policy: RetryPolicy,
+    attempts: u64,
+    retry_after_ms: Option<u64> = Option.None,
+) -> RetryDecision {
+    if attempts >= policy.backoff_ms.len() {
+        return RetryDecision.Exhausted
+    }
+    let delay_ms: u64 = match retry_after_ms {
+        .Some(ms) => {
+            if ms > policy.max_retry_after_ms {
+                return RetryDecision.Exhausted
+            }
+            ms
+        },
+        .None => policy.backoff_ms[attempts],
+    }
+    if delay_ms <= policy.max_inline_sleep_ms {
+        RetryDecision.SleepInline { delay_ms }
+    } else {
+        RetryDecision.DeferAlarm { delay_ms }
+    }
+}

@@ -243,6 +243,7 @@ priv struct DriveReq {
     @std.Json(default: true) pub context_window_tokens: Option<u64>,
     @std.Json(default: true) pub compact_at_percent: Option<u64>,
     @std.Json(default: true) pub compact_to_percent: Option<u64>,
+    @std.Json(default: true) pub retry: Option<tardigrade.RetryPolicy>,
     @std.Json(default: true) pub tool_output_token_limit: u64,
     @std.Json(default: true) pub user_message_token_limit: u64,
 }
@@ -302,6 +303,10 @@ priv enum Phase {
     WaitModelHttp,
     WaitModelStreamRead,
     WaitModelStreamWrite,
+    WaitRetryLoad,
+    WaitRetrySave,
+    WaitRetryAlarm,
+    WaitRetrySleep,
     WaitToolSql,
     WaitCustomToolIo,
     WaitSandbox,
@@ -388,6 +393,11 @@ priv struct Session {
     pub hydrate_more: bool,
     pub err_status: u16,
     pub err_body: str,
+    pub retry_policy: tardigrade.RetryPolicy,
+    pub retry_attempts: u64,
+    pub retry_delay_ms: u64,
+    pub retry_defer: bool,
+    pub retry_after_ms: Option<u64>,
     pub history_json: str,
 }
 
@@ -457,6 +467,11 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
         hydrate_more: false,
         err_status: 500,
         err_body: "",
+        retry_policy: tardigrade.RetryPolicy {},
+        retry_attempts: 0,
+        retry_delay_ms: 0,
+        retry_defer: false,
+        retry_after_ms: Option.None,
         history_json: "[]",
     }
 }
@@ -1118,7 +1133,15 @@ priv fn finalize_stream_reply(mut sess: Session) -> str {
     settle_model_reply(mut sess, move reply)
 }
 
-priv fn fail_http(mut sess: Session, status: u16, body: str) -> str {
+priv fn active_effect_pos(sess: Session) -> tardigrade.EffectPos {
+    tardigrade.EffectPos {
+        seq: sess.active_eff_seq,
+        atom: sess.active_eff_atom.clone(),
+        port: sess.active_eff_port.clone(),
+    }
+}
+
+priv fn fail_http(mut sess: Session, status: u16, body: str, retry_after_ms: Option<u64> = Option.None) -> str {
     let err = if sess.provider == "anthropic" {
         tardigrade.model.anthropic_parse_error_body(status, body)
     } else {
@@ -1138,16 +1161,13 @@ priv fn fail_http(mut sess: Session, status: u16, body: str) -> str {
     let msg_j = std.json.encode(err.message)
     sess.err_status = http_status
     sess.err_body = "{\"error\":$msg_j,\"kind\":\"$kind_str\",\"upstreamStatus\":$status,\"retryable\":$retryable,\"rounds\":${sess.rounds}}"
-    if !retryable {
-        sess.phase = Phase.WaitErrorAlarm
-        return op_alarm(Option.None)
+    if retryable && sess.active_eff_tag != "" {
+        sess.retry_after_ms = retry_after_ms
+        sess.phase = Phase.WaitRetryLoad
+        return tardigrade.wasm.load_attempt(active_effect_pos(sess))
     }
-    if sess.stream_opened {
-        sess.phase = Phase.WaitStreamClose
-        return tardigrade.wasm.stream_write("event: error\ndata: ${sess.err_body}\n\n")
-    }
-    sess.phase = Phase.Done
-    op_respond(sess.err_status, sess.err_body.clone())
+    sess.phase = Phase.WaitErrorAlarm
+    op_alarm(Option.None)
 }
 
 priv fn format_executed_tools(tools: [ExecutedTool]) -> str {
@@ -1216,13 +1236,14 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
         if req.context_window_tokens is .Some(w) { sess.context_window_tokens = w }
         if req.compact_at_percent is .Some(p) { sess.compact_at_percent = p }
         if req.compact_to_percent is .Some(p) { sess.compact_to_percent = p }
+        if req.retry is .Some(rp) { sess.retry_policy = rp.clone() }
         if req.tool_output_token_limit > 0 { sess.tool_token_limit = req.tool_output_token_limit }
         if req.user_message_token_limit > 0 { sess.user_token_limit = req.user_message_token_limit }
         if req.limit > 0 { sess.history_limit = req.limit }
 
         if req.kind == "delete" {
             sess.phase = Phase.WaitDeleteSql
-            return op_sql("DELETE FROM events; DELETE FROM checkpoints;", "[]")
+            return op_sql("DELETE FROM events; DELETE FROM checkpoints; DELETE FROM effect_attempts;", "[]")
         }
         if req.kind == "cancel" {
             sess.phase = Phase.WaitCancelAbort
@@ -1340,7 +1361,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
         },
         .WaitCompactHttp => {
             if hr.status < 200 || hr.status >= 300 {
-                return fail_http(mut sess, hr.status, hr.body)
+                return fail_http(mut sess, hr.status, hr.body, hr.retry_after_ms)
             }
             let summary: str = match parse_model_reply(sess.provider, sess.model, hr.body) {
                 .Some(r) => if r.text != "" { r.text } else { sess.summary.clone() },
@@ -1454,7 +1475,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                 return tardigrade.wasm.fetch_read()
             }
             if hr.status < 200 || hr.status >= 300 {
-                return fail_http(mut sess, hr.status, hr.body)
+                return fail_http(mut sess, hr.status, hr.body, hr.retry_after_ms)
             }
             let reply = parse_model_reply(sess.provider, sess.model, hr.body) ?? tardigrade.agent.ModelReply {
                 text: "",
@@ -1522,6 +1543,69 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             }
             sess.phase = Phase.WaitModelStreamRead
             tardigrade.wasm.fetch_read()
+        },
+        .WaitRetryLoad => {
+            let rows_opt: Option<Vec<tardigrade.wasm.SqlAttemptRow>> = try {
+                Option.Some(std.json.decode<Vec<tardigrade.wasm.SqlAttemptRow>>(hr.rows_json)?)
+            } catch { _ => Option.None }
+            let attempts: u64 = match rows_opt {
+                .Some(rows) => if rows.len() > 0 { rows[0].attempts } else { 0 },
+                .None => 0,
+            }
+            match tardigrade.retry_decision(sess.retry_policy, attempts, sess.retry_after_ms) {
+                .Exhausted => {
+                    sess.phase = Phase.WaitErrorAlarm
+                    op_alarm(Option.None)
+                },
+                .SleepInline { delay_ms } => {
+                    sess.retry_attempts = attempts + 1
+                    sess.retry_delay_ms = delay_ms
+                    sess.retry_defer = false
+                    sess.phase = Phase.WaitRetrySave
+                    tardigrade.wasm.record_attempt(
+                        active_effect_pos(sess),
+                        sess.retry_attempts,
+                        sess.now_ms + delay_ms,
+                        sess.err_body.clone(),
+                    )
+                },
+                .DeferAlarm { delay_ms } => {
+                    sess.retry_attempts = attempts + 1
+                    sess.retry_delay_ms = delay_ms
+                    sess.retry_defer = true
+                    sess.phase = Phase.WaitRetrySave
+                    tardigrade.wasm.record_attempt(
+                        active_effect_pos(sess),
+                        sess.retry_attempts,
+                        sess.now_ms + delay_ms,
+                        sess.err_body.clone(),
+                    )
+                },
+            }
+        },
+        .WaitRetrySave => {
+            sess.phase = Phase.WaitRetryAlarm
+            op_alarm(Option.Some(sess.now_ms + sess.retry_delay_ms))
+        },
+        .WaitRetryAlarm => {
+            if sess.retry_defer {
+                let retry_at: u64 = sess.now_ms + sess.retry_delay_ms
+                let body: str = "{\"status\":\"retry_scheduled\",\"attempts\":${sess.retry_attempts},\"retryAfterMs\":${sess.retry_delay_ms},\"retryAtMs\":$retry_at}"
+                if sess.stream_opened {
+                    sess.phase = Phase.WaitStreamClose
+                    return tardigrade.wasm.stream_write("event: retry_scheduled\ndata: $body\n\n")
+                }
+                sess.phase = Phase.Done
+                return op_respond(202, body)
+            }
+            sess.phase = Phase.WaitRetrySleep
+            tardigrade.wasm.sleep(sess.retry_delay_ms)
+        },
+        .WaitRetrySleep => {
+            if sess.rounds > 0 {
+                sess.rounds = sess.rounds - 1
+            }
+            advance_loop(mut sess)
         },
         .WaitToolSql => {
             if hr.kind == "sql_err" {

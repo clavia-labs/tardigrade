@@ -9,10 +9,19 @@ pub struct HostReply {
     @std.Json(default: true) pub rows_json: str,
     @std.Json(default: true) pub status: u16,
     @std.Json(default: true) pub body: str,
+    @std.Json(default: true) pub retry_after_ms: Option<u64>,
     @std.Json(default: true) pub done: bool,
     @std.Json(default: true) pub error: str,
     @std.Json(default: true) pub tag: str,
     @std.Json(default: true) pub count: u64,
+}
+
+/// SqlAttemptRow decodes one row from the Durable Object `effect_attempts` table.
+@derive(std.Json)
+pub struct SqlAttemptRow {
+    @std.Json(default: true) pub attempts: u64,
+    @std.Json(default: true) pub next_at_ms: u64,
+    @std.Json(default: true) pub last_error: str,
 }
 
 /// SqlEventRow decodes one row from the Durable Object `events` table.
@@ -170,6 +179,42 @@ pub fn abort() -> str {
     "{\"op\":\"abort\"}"
 }
 
+/// sleep encodes a `sleep` HostIo syscall to pause inline for `ms` milliseconds.
+pub fn sleep(ms: u64) -> str {
+    "{\"op\":\"sleep\",\"ms\":$ms}"
+}
+
+/// load_attempt encodes a `sql` syscall to load durable retry attempts for one EffectPos.
+pub fn load_attempt(pos: tardigrade.EffectPos) -> str {
+    let p_atom = std.json.encode(pos.atom)
+    let p_port = std.json.encode(pos.port)
+    sql(
+        "SELECT attempts, COALESCE(next_at_ms, 0) AS next_at_ms, last_error FROM effect_attempts WHERE seq = ? AND atom = ? AND port = ?",
+        "[${pos.seq},$p_atom,$p_port]",
+    )
+}
+
+/// record_attempt encodes a `sql` syscall to upsert durable retry attempt state for one EffectPos.
+pub fn record_attempt(pos: tardigrade.EffectPos, attempts: u64, next_at_ms: u64, last_error: str) -> str {
+    let p_atom = std.json.encode(pos.atom)
+    let p_port = std.json.encode(pos.port)
+    let p_err = std.json.encode(last_error)
+    sql(
+        "INSERT OR REPLACE INTO effect_attempts (seq, atom, port, attempts, next_at_ms, last_error) VALUES (?, ?, ?, ?, ?, ?)",
+        "[${pos.seq},$p_atom,$p_port,$attempts,$next_at_ms,$p_err]",
+    )
+}
+
+/// clear_attempt encodes a `sql` syscall to delete durable retry attempt state for one EffectPos.
+pub fn clear_attempt(pos: tardigrade.EffectPos) -> str {
+    let p_atom = std.json.encode(pos.atom)
+    let p_port = std.json.encode(pos.port)
+    sql(
+        "DELETE FROM effect_attempts WHERE seq = ? AND atom = ? AND port = ?",
+        "[${pos.seq},$p_atom,$p_port]",
+    )
+}
+
 /// alarm encodes an `alarm` HostIo syscall.
 pub fn alarm(at_ms: Option<u64>) -> str {
     match at_ms {
@@ -246,8 +291,8 @@ pub fn persist_events(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
             .Some(pos) => {
                 let p_atom = std.json.encode(pos.atom)
                 let p_sport = std.json.encode(pos.port)
-                query.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)")
-                params.push("$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport")
+                query.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?); DELETE FROM effect_attempts WHERE seq = ? AND atom = ? AND port = ?")
+                params.push("$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport,${pos.seq},$p_atom,$p_sport")
             },
             .None => {
                 query.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL)")
