@@ -1,17 +1,21 @@
-const prompt = document.getElementById("agent-prompt");
-const copy = document.getElementById("copy");
-let feedback;
-copy.onclick = async () => {
-  try {
-    await navigator.clipboard.writeText(prompt.innerText.trim());
-    copy.textContent = "copied";
-  } catch {
-    window.getSelection().selectAllChildren(prompt);
-    copy.textContent = "selected";
-  }
-  clearTimeout(feedback);
-  feedback = setTimeout(() => (copy.textContent = "copy"), 1600);
-};
+for (const box of document.querySelectorAll(".prompt")) {
+  const code = box.querySelector("code");
+  const copy = box.querySelector("button");
+  const skill = code.querySelector("a").href;
+  let feedback;
+  copy.onclick = async () => {
+    const text = code.textContent.trim();
+    const task = text.includes(skill) ? text : text + "\n" + skill;
+    try {
+      await navigator.clipboard.writeText(task);
+      copy.textContent = "copied";
+    } catch {
+      window.prompt("Copy prompt", task);
+    }
+    clearTimeout(feedback);
+    feedback = setTimeout(() => (copy.textContent = "copy"), 1600);
+  };
+}
 
 async function showStars() {
   try {
@@ -29,21 +33,3 @@ async function showStars() {
   }
 }
 showStars();
-
-const actorPrompt = document.getElementById("actor-prompt");
-const idea = document.getElementById("actor-idea");
-const copyIdea = document.getElementById("copy-idea");
-let resetIdea;
-copyIdea.onclick = async () => {
-  const actor = idea.value.trim();
-  const skill = actorPrompt.querySelector("a").href;
-  const task = actorPrompt.textContent + "\n" + skill + (actor ? "\n\nMy idea: " + actor : "");
-  try {
-    await navigator.clipboard.writeText(task);
-    copyIdea.textContent = "Copied";
-  } catch {
-    window.prompt("Copy your actor prompt", task);
-  }
-  clearTimeout(resetIdea);
-  resetIdea = setTimeout(() => (copyIdea.textContent = "Copy prompt"), 1600);
-};
