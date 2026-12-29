@@ -59,7 +59,7 @@ pub fn tdg_drive(sess_in: [u8], input_json: [u8], mut out: [u8], mut needed: u64
             tardigrade.wasm.load_checkpoint()
         },
         .WaitCp => {
-            let hr = try { std.json.decode<tardigrade.wasm.HostReply>(in_str)? } catch { _ => tardigrade.wasm.HostReply { kind: "sql", rows_json: "[]", status: 0, body: "", done: false, error: "", tag: "", count: 0 } }
+            let hr = try { std.json.decode<tardigrade.wasm.HostReply>(in_str)? } catch { _ => tardigrade.wasm.HostReply { kind: "sql", rows_json: "[]", status: 0, body: "", retry_after_ms: Option.None, done: false, error: "", tag: "", count: 0 } }
             let g = tardigrade.Graph.new()
             let count_state = g.reduce("count", 0, Count {})
             let cp_bytes = tardigrade.wasm.decode_checkpoint_rows(hr.rows_json)

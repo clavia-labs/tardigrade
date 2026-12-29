@@ -64,8 +64,18 @@ export type HostIo =
 			loader_env?: string;
 	  }
 	| { op: "abort" }
+	| { op: "sleep"; ms: number }
 	| { op: "alarm"; at_ms: number | null }
 	| { op: "respond"; status: number; headers?: Record<string, string>; body: string };
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+	if (!header) return undefined;
+	const secs = Number(header.trim());
+	if (Number.isFinite(secs) && secs >= 0) return Math.ceil(secs * 1000);
+	const ts = Date.parse(header);
+	if (Number.isFinite(ts)) return Math.max(0, ts - Date.now());
+	return undefined;
+}
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -138,6 +148,15 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 			CREATE TABLE IF NOT EXISTS checkpoints (
 				id INTEGER PRIMARY KEY CHECK (id = 1),
 				payload TEXT NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS effect_attempts (
+				seq INTEGER NOT NULL,
+				atom TEXT NOT NULL,
+				port TEXT NOT NULL,
+				attempts INTEGER NOT NULL,
+				next_at_ms INTEGER,
+				last_error TEXT NOT NULL,
+				PRIMARY KEY (seq, atom, port)
 			);
 		`);
 	}
@@ -330,7 +349,15 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 					reader: resp.body.getReader(),
 				};
 			}
-			return { reply: JSON.stringify({ kind: "http", status: resp.status, body: await resp.text() }) };
+			const retryAfterMs = resp.ok ? undefined : parseRetryAfterMs(resp.headers.get("retry-after"));
+			return {
+				reply: JSON.stringify({
+					kind: "http",
+					status: resp.status,
+					body: await resp.text(),
+					...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}),
+				}),
+			};
 		} catch (err) {
 			if (signal.aborted) {
 				return { reply: JSON.stringify({ kind: "aborted" }) };
@@ -472,6 +499,22 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 				const msg = err instanceof Error ? err.message : String(err);
 				return JSON.stringify({ kind: "sandbox", body: JSON.stringify({ kind: "Failed", error: msg }) });
 			}
+		}
+		if (io.op === "sleep") {
+			if (io.ms > 0) {
+				await new Promise<void>((resolve) => {
+					const onAbort = () => {
+						clearTimeout(timer);
+						resolve();
+					};
+					const timer = setTimeout(() => {
+						state.controller.signal.removeEventListener("abort", onAbort);
+						resolve();
+					}, io.ms);
+					state.controller.signal.addEventListener("abort", onAbort, { once: true });
+				});
+			}
+			return JSON.stringify({ kind: state.controller.signal.aborted ? "aborted" : "ok" });
 		}
 		if (io.op === "alarm") {
 			if (io.at_ms !== null) {
