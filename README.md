@@ -11,13 +11,13 @@
 > [!WARNING]
 > Tardigrade is under active development. APIs may change.
 
+For a native and WebAssembly implementation in [Blood](https://github.com/anomalyco/blood), go to [blood/README.md](blood/README.md).
+
 # Tardigrade
 
 Tardigrade is a TypeScript framework for building durable, event-driven actors. It is built on [Effect TS](https://effect.website/) and takes a functional approach to managing agent state and effects, drawing inspiration from [Elm](https://elm-lang.org/), and [Jotai](https://jotai.org/).
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/event-log-equation-dark.svg"><img src="assets/event-log-equation.svg" alt="{ view, effects } = f(event log)" width="240" height="34"></picture></p>
-
-For a native and WebAssembly implementation in [Blood](https://github.com/anomalyco/blood), go to [blood/README.md](blood/README.md).
 
 ## Quickstart
 
