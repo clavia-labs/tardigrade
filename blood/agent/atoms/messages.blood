@@ -191,7 +191,7 @@ pub fn decode_message_events(
                     pending_ids = Vec.new<str>()
                     out.push(Message.UserParts { parts: move parts })
                 },
-                .ModelReturned { text, tool_calls, reasoning, .. } => {
+                .ModelReturned { text, tool_calls, reasoning, continuation, .. } => {
                     pending_ids = Vec.new<str>()
                     for j in 0..tool_calls.len() {
                         pending_ids.push(tool_calls[j].id.clone())
@@ -200,6 +200,7 @@ pub fn decode_message_events(
                         text: move text,
                         tool_calls: move tool_calls,
                         reasoning: move reasoning,
+                        continuation: move continuation,
                     })
                 },
                 .ToolReturned { call_id, output } => {

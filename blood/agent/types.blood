@@ -149,11 +149,13 @@ pub enum ContentPart {
     },
 }
 
-/// ReasoningBlock preserves model reasoning/thinking content and verification signatures across turns.
+/// Continuation preserves opaque provider-owned replay state across turns for a matching provider, protocol, and model.
 @derive(Eq, Show, std.Json, bind.Pack)
-pub enum ReasoningBlock {
-    Thinking { text: str, signature: Option<str> = Option.None },
-    Redacted { data: str },
+pub struct Continuation {
+    pub provider: str,
+    pub protocol: str,
+    pub model: str,
+    pub payload: str,
 }
 
 /// ResponseFormat selects plain text or JSON structured output constraints.
@@ -173,7 +175,8 @@ pub enum Message {
     Assistant {
         text: str,
         tool_calls: Vec<ToolCall>,
-        reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
+        reasoning: Option<str> = Option.None,
+        continuation: Option<Continuation> = Option.None,
     },
     Tool { call_id: str, output: str },
 }
@@ -186,7 +189,8 @@ pub enum Event {
     ModelReturned {
         text: str,
         tool_calls: Vec<ToolCall>,
-        reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
+        reasoning: Option<str> = Option.None,
+        continuation: Option<Continuation> = Option.None,
         usage: Option<ModelUsage> = Option.None,
     },
     ToolReturned { call_id: str, output: str },
@@ -239,7 +243,8 @@ impl tardigrade.Event for CompactionEvent {
 pub struct ModelReply {
     pub text: str,
     pub tool_calls: Vec<ToolCall>,
-    pub reasoning: Vec<ReasoningBlock> = Vec.new<ReasoningBlock>(),
+    pub reasoning: Option<str> = Option.None,
+    pub continuation: Option<Continuation> = Option.None,
     pub usage: Option<ModelUsage> = Option.None,
 }
 

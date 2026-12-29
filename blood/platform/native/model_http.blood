@@ -386,7 +386,7 @@ pub fn anthropic_complete(
     } catch {
         err => fail map_transport_error("anthropic", err),
     }
-    tardigrade.model.anthropic_parse_response(body)?
+    tardigrade.model.anthropic_parse_response(body, cfg.model)?
 }
 
 /// AnthropicModel provides tardigrade.agent.Model backed by the Anthropic Messages HTTP API.
@@ -507,7 +507,7 @@ pub fn anthropic_complete_stream(
             break
         }
     }
-    tardigrade.model.anthropic_stream_finish(mut acc)
+    tardigrade.model.anthropic_stream_finish(mut acc, cfg.model)
 }
 
 /// AnthropicStreamModel provides tardigrade.agent.Model using SSE streaming into StreamSink.
@@ -594,7 +594,7 @@ pub fn openai_responses_complete(
     } catch {
         err => fail map_transport_error("openai", err),
     }
-    tardigrade.model.openai_responses_parse_response(body)?
+    tardigrade.model.openai_responses_parse_response(body, cfg.model)?
 }
 
 /// OpenAiResponsesModel provides tardigrade.agent.Model backed by OpenAI /v1/responses.
@@ -724,7 +724,7 @@ pub fn openai_responses_complete_stream(
             break
         }
     }
-    tardigrade.model.openai_responses_stream_finish(mut acc)
+    tardigrade.model.openai_responses_stream_finish(mut acc, cfg.model)
 }
 
 /// OpenAiResponsesStreamModel provides tardigrade.agent.Model using SSE streaming on /v1/responses.

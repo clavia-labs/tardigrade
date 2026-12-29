@@ -192,6 +192,7 @@ priv struct DriveReq {
     @std.Json(default: true) pub base_url: str,
     @std.Json(default: true) pub max_tokens: Option<u64>,
     @std.Json(default: true) pub reasoning_effort: str,
+    @std.Json(default: true) pub thinking_budget_tokens: Option<u64>,
     @std.Json(default: true) pub stream: bool,
     @std.Json(default: true) pub now_ms: u64,
     @std.Json(default: true) pub now_iso: str,
@@ -257,6 +258,7 @@ priv struct Session {
     pub base_url: str,
     pub max_tokens: Option<u64>,
     pub reasoning_effort: str,
+    pub thinking_budget_tokens: Option<u64>,
     pub stream: bool,
     pub stream_opened: bool,
     pub stream_round_done: bool,
@@ -317,6 +319,7 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
         base_url: tardigrade.model.DEFAULT_OPENAI_BASE_URL,
         max_tokens: Option.None,
         reasoning_effort: "",
+        thinking_budget_tokens: Option.None,
         stream: false,
         stream_opened: false,
         stream_round_done: false,
@@ -425,7 +428,7 @@ priv fn op_fetch_prompt_buf(
         }
         if sess.reasoning_effort != "" {
             let ef_j = std.json.encode(sess.reasoning_effort)
-            prefix.push(",\"reasoning\":{\"effort\":$ef_j}")
+            prefix.push(",\"reasoning\":{\"effort\":$ef_j},\"include\":[\"reasoning.encrypted_content\"]")
         }
         prefix.push(",\"input\":[")
         let tools_json: str = build_responses_tools_json(sess.custom_tools.view_of())
@@ -800,7 +803,7 @@ priv fn rows_to_projected_messages(
                         pending_ids = Vec.new<str>()
                         out.push(tardigrade.agent.Message.UserParts { parts: move parts })
                     },
-                    .ModelReturned { text, tool_calls, reasoning, .. } => {
+                    .ModelReturned { text, tool_calls, reasoning, continuation, .. } => {
                         pending_ids = Vec.new<str>()
                         for j in 0..tool_calls.len() {
                             pending_ids.push(tool_calls[j].id.clone())
@@ -809,6 +812,7 @@ priv fn rows_to_projected_messages(
                             text: move text,
                             tool_calls: move tool_calls,
                             reasoning: move reasoning,
+                            continuation: move continuation,
                         })
                     },
                     .ToolReturned { call_id, output } => {
@@ -902,12 +906,12 @@ priv fn dispatch_summarize_http(
     op_fetch(tardigrade.model.join_url(sess.base_url, "/chat/completions"), out)
 }
 
-priv fn parse_model_reply(provider: str, body: str) -> Option<tardigrade.agent.ModelReply> {
+priv fn parse_model_reply(provider: str, model: str, body: str) -> Option<tardigrade.agent.ModelReply> {
     try {
         if provider == "anthropic" {
-            Option.Some(tardigrade.model.anthropic_parse_response(body)?)
+            Option.Some(tardigrade.model.anthropic_parse_response(body, model)?)
         } else if provider == "openai_responses" {
-            Option.Some(tardigrade.model.openai_responses_parse_response(body)?)
+            Option.Some(tardigrade.model.openai_responses_parse_response(body, model)?)
         } else {
             Option.Some(tardigrade.model.openai_parse_response(body)?)
         }
@@ -940,6 +944,7 @@ priv fn settle_model_reply(mut sess: Session, move reply: tardigrade.agent.Model
         text: move reply.text,
         tool_calls: move reply.tool_calls,
         reasoning: move reply.reasoning,
+        continuation: move reply.continuation,
         usage: reply.usage,
     })
     sync_graph_meta(g, handles, mut sess)
@@ -950,9 +955,9 @@ priv fn settle_model_reply(mut sess: Session, move reply: tardigrade.agent.Model
 priv fn finalize_stream_reply(mut sess: Session) -> str {
     let reply: tardigrade.agent.ModelReply = provide { tardigrade.agent.StreamSink.Noop } {
         if sess.provider == "anthropic" {
-            tardigrade.model.anthropic_stream_finish(mut sess.anth_acc)
+            tardigrade.model.anthropic_stream_finish(mut sess.anth_acc, sess.model)
         } else if sess.provider == "openai_responses" {
-            tardigrade.model.openai_responses_stream_finish(mut sess.resp_acc)
+            tardigrade.model.openai_responses_stream_finish(mut sess.resp_acc, sess.model)
         } else {
             tardigrade.model.openai_stream_finish(mut sess.oai_acc)
         }
@@ -1050,6 +1055,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
         if req.base_url != "" { sess.base_url = strip_trailing_slash(req.base_url) }
         if req.max_tokens is .Some(n) { sess.max_tokens = Option.Some(n) }
         if req.reasoning_effort != "" { sess.reasoning_effort = req.reasoning_effort.clone() }
+        if req.thinking_budget_tokens is .Some(b) { sess.thinking_budget_tokens = Option.Some(b) }
         sess.now_ms = req.now_ms
         sess.now_iso = req.now_iso.clone()
         if req.context_window_tokens is .Some(w) { sess.context_window_tokens = w }
@@ -1169,7 +1175,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let summary: str = match parse_model_reply(sess.provider, hr.body) {
+            let summary: str = match parse_model_reply(sess.provider, sess.model, hr.body) {
                 .Some(r) => if r.text != "" { r.text } else { sess.summary.clone() },
                 .None => sess.summary.clone(),
             }
@@ -1192,7 +1198,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             build_persist_sql(rec, sess.cp.view_of())
         },
         .WaitModelBufInfo => {
-            let expected_tag: str = "${sess.provider}:${sess.compacted_up_to}:${sess.tool_token_limit}:${sess.user_token_limit}"
+            let expected_tag: str = "${sess.provider}:${sess.model}:${sess.compacted_up_to}:${sess.tool_token_limit}:${sess.user_token_limit}"
             if hr.tag != expected_tag {
                 sess.phase = Phase.WaitModelBufReset
                 return op_buf_reset("prompt", expected_tag)
@@ -1222,7 +1228,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             let chunks: Vec<str> = Vec.new<str>()
             for i in 0..msgs.len() {
                 if sess.provider == "openai_responses" {
-                    chunks.push(tardigrade.model.openai_responses_encode_message(msgs[i].clone()))
+                    chunks.push(tardigrade.model.openai_responses_encode_message(msgs[i].clone(), sess.model))
                 } else {
                     chunks.push(tardigrade.model.openai_encode_message(msgs[i].clone()))
                 }
@@ -1257,6 +1263,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
                 model: sess.model.clone(),
                 base_url: sess.base_url.clone(),
                 max_tokens: sess.max_tokens ?? tardigrade.model.DEFAULT_MAX_TOKENS,
+                thinking_budget_tokens: sess.thinking_budget_tokens,
             }
             let tools = all_tool_defs(sess.custom_tools.view_of())
             let body: str = provide { NoObjectStorage } {
@@ -1282,7 +1289,7 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
             }
-            let reply = parse_model_reply(sess.provider, hr.body) ?? tardigrade.agent.ModelReply {
+            let reply = parse_model_reply(sess.provider, sess.model, hr.body) ?? tardigrade.agent.ModelReply {
                 text: "",
                 tool_calls: Vec.new<tardigrade.agent.ToolCall>(),
             }
