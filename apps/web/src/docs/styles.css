@@ -1421,3 +1421,8 @@
 .library-context-diagram .context-body { fill: var(--ink); font-size: 14px; }
 .library-context-diagram .context-history { fill: none; stroke: var(--hair); stroke-width: 1; stroke-dasharray: 4 4; }
 :root[data-theme="dark"] .library-context-diagram { --context-blue: #8ea5e8; --context-fill: rgb(142 165 232 / 6%); }
+
+.docs-site .framework-switch { float: right; display: flex; gap: 2px; margin-top: 14px; padding: 3px; border: 1px solid var(--hair); border-radius: 10px; font-size: 14px; }
+.docs-site .framework-switch a { padding: 6px 10px; border-radius: 7px; color: var(--ink-2); text-decoration: none; }
+.docs-site .framework-switch a:hover { color: var(--ink); }
+.docs-site .framework-switch [aria-current] { background: var(--ink); color: var(--bg); }
