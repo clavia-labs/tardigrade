@@ -1,0 +1,707 @@
+{
+  "historyTokens": 1000000,
+  "tokenizer": "o200k_base",
+  "format": "JSON [role, text, calls] tuples, excluding system and tool definitions",
+  "historyTurns": 200,
+  "measuredTurns": 10,
+  "toolsPerTurn": 8,
+  "model": "scripted",
+  "compactions": 0,
+  "tsMaxContextMessages": 1200,
+  "tsWatchdogMaxAttempts": 1200,
+  "units": {
+    "cold": "ms",
+    "warm": "ms",
+    "rss": "MiB",
+    "bytes": "bytes"
+  },
+  "aggregation": "Median of six runs. Cold includes wake and first turn. Warm is the median of nine turns per run.",
+  "summary": {
+    "blood": {
+      "cold": 21.85700000000088,
+      "warm": 2.0405834999992294,
+      "rss": 81.0703125,
+      "bytes": 8077312.0
+    },
+    "pi": {
+      "cold": 62.0518540000005,
+      "warm": 25.07495849999941,
+      "rss": 157.65625,
+      "bytes": 5050368.0
+    },
+    "tardie": {
+      "cold": 450.8118120000008,
+      "warm": 120.45460399999956,
+      "rss": 231.59375,
+      "bytes": 12881920.0
+    }
+  },
+  "runs": [
+    {
+      "name": "blood",
+      "version": "wasm",
+      "open": 18.2235,
+      "times": [
+        12.812583000000018,
+        2.9630830000000117,
+        2.8344160000000045,
+        2.6001249999999914,
+        2.6256659999999954,
+        2.2873749999999973,
+        2.7660419999999704,
+        2.563791999999978,
+        2.474625000000003,
+        2.052500000000009
+      ],
+      "cold": 31.03608300000002,
+      "warm": 2.6001249999999914,
+      "rss": 81.109375,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 8077312,
+      "cpBytes": 10584,
+      "events": 980,
+      "msgs": 980,
+      "wasmPages": 22
+    },
+    {
+      "name": "pi",
+      "version": "1.12.0",
+      "open": 4.239332999999988,
+      "times": [
+        57.75,
+        26.18141700000001,
+        25.778208000000006,
+        25.733415999999977,
+        24.369916999999987,
+        25.488749999999982,
+        24.72054199999991,
+        25.301916000000006,
+        27.567624999999907,
+        24.945999999999913
+      ],
+      "cold": 61.98933299999999,
+      "warm": 25.488749999999982,
+      "rss": 157.515625,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 5050368,
+      "tables": {
+        "durable_schema": 1,
+        "durable_metadata": 1,
+        "record_ids": 1967,
+        "conversations": 1,
+        "entries": 981,
+        "submissions": 210,
+        "documents": 5,
+        "document_revisions": 5,
+        "tasks": 770
+      }
+    },
+    {
+      "name": "tardie",
+      "version": "0.61.0",
+      "open": 236.34083299999998,
+      "times": [
+        213.32999999999993,
+        132.934209,
+        115.90795800000001,
+        126.19208400000002,
+        119.03662500000019,
+        118.21720899999991,
+        119.62212499999987,
+        115.65187499999956,
+        115.3241250000001,
+        117.13562499999989
+      ],
+      "cold": 449.6708329999999,
+      "warm": 118.21720899999991,
+      "rss": 230.359375,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 12881920,
+      "tables": {
+        "experimental_events": 3993,
+        "experimental_event_chunks": 0,
+        "experimental_messages": 210,
+        "experimental_invocation_requests": 770,
+        "experimental_invocation_events": 2030,
+        "experimental_invocation_index": 1,
+        "experimental_journal_keys": 3993,
+        "experimental_journal_family_index": 1,
+        "checkpoint_migrations": 3,
+        "checkpoint": 1,
+        "checkpoint_chunks": 1,
+        "atom_checkpoints": 7,
+        "atom_checkpoint_chunks": 7,
+        "effect_inputs": 0,
+        "effect_input_chunks": 0
+      },
+      "checkpoint": 3509
+    },
+    {
+      "name": "pi",
+      "version": "1.12.0",
+      "open": 4.244791999999961,
+      "times": [
+        61.746250000000146,
+        27.23483299999998,
+        26.23700000000008,
+        25.145582999999988,
+        24.46554200000037,
+        24.506124999999884,
+        24.43508299999985,
+        24.753582999999708,
+        25.304749999999785,
+        23.237125000000106
+      ],
+      "cold": 65.9910420000001,
+      "warm": 24.753582999999708,
+      "rss": 157.953125,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 5050368,
+      "tables": {
+        "durable_schema": 1,
+        "durable_metadata": 1,
+        "record_ids": 1967,
+        "conversations": 1,
+        "entries": 981,
+        "submissions": 210,
+        "documents": 5,
+        "document_revisions": 5,
+        "tasks": 770
+      }
+    },
+    {
+      "name": "tardie",
+      "version": "0.61.0",
+      "open": 236.30712499999981,
+      "times": [
+        214.08329100000037,
+        134.4802920000002,
+        118.68375000000015,
+        127.09737499999983,
+        119.42829200000006,
+        118.4960000000001,
+        120.24420900000041,
+        116.11070800000016,
+        117.56508399999984,
+        118.61908399999993
+      ],
+      "cold": 450.3904160000002,
+      "warm": 118.68375000000015,
+      "rss": 230.71875,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 12881920,
+      "tables": {
+        "experimental_events": 3993,
+        "experimental_event_chunks": 0,
+        "experimental_messages": 210,
+        "experimental_invocation_requests": 770,
+        "experimental_invocation_events": 2030,
+        "experimental_invocation_index": 1,
+        "experimental_journal_keys": 3993,
+        "experimental_journal_family_index": 1,
+        "checkpoint_migrations": 3,
+        "checkpoint": 1,
+        "checkpoint_chunks": 1,
+        "atom_checkpoints": 7,
+        "atom_checkpoint_chunks": 7,
+        "effect_inputs": 0,
+        "effect_input_chunks": 0
+      },
+      "checkpoint": 3509
+    },
+    {
+      "name": "blood",
+      "version": "wasm",
+      "open": 11.193999999999505,
+      "times": [
+        10.878582999999708,
+        2.544792000000598,
+        2.159125000000131,
+        2.1225830000003043,
+        2.1919590000006792,
+        1.8777920000002268,
+        1.8751670000001468,
+        2.2729159999998956,
+        2.0497080000004644,
+        1.9140830000005735
+      ],
+      "cold": 22.072582999999213,
+      "warm": 2.1225830000003043,
+      "rss": 80.890625,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 8077312,
+      "cpBytes": 10584,
+      "events": 980,
+      "msgs": 980,
+      "wasmPages": 22
+    },
+    {
+      "name": "tardie",
+      "version": "0.61.0",
+      "open": 239.69004199999927,
+      "times": [
+        223.64945799999987,
+        124.97341700000015,
+        118.12137499999972,
+        126.843167,
+        121.20845800000006,
+        120.7016249999997,
+        120.43912499999988,
+        130.07808300000033,
+        129.32233300000007,
+        122.8105000000005
+      ],
+      "cold": 463.33949999999913,
+      "warm": 122.8105000000005,
+      "rss": 239.515625,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 12881920,
+      "tables": {
+        "experimental_events": 3993,
+        "experimental_event_chunks": 0,
+        "experimental_messages": 210,
+        "experimental_invocation_requests": 770,
+        "experimental_invocation_events": 2030,
+        "experimental_invocation_index": 1,
+        "experimental_journal_keys": 3993,
+        "experimental_journal_family_index": 1,
+        "checkpoint_migrations": 3,
+        "checkpoint": 1,
+        "checkpoint_chunks": 1,
+        "atom_checkpoints": 7,
+        "atom_checkpoint_chunks": 7,
+        "effect_inputs": 0,
+        "effect_input_chunks": 0
+      },
+      "checkpoint": 3509
+    },
+    {
+      "name": "blood",
+      "version": "wasm",
+      "open": 10.963125000000218,
+      "times": [
+        10.658625000000029,
+        2.4138339999999516,
+        2.244582999999693,
+        1.9662500000004002,
+        2.05016599999999,
+        1.8972079999994094,
+        2.2622910000000047,
+        1.972291000000041,
+        1.99541599999975,
+        1.8771660000002157
+      ],
+      "cold": 21.621750000000247,
+      "warm": 1.99541599999975,
+      "rss": 81.09375,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 8077312,
+      "cpBytes": 10584,
+      "events": 980,
+      "msgs": 980,
+      "wasmPages": 22
+    },
+    {
+      "name": "pi",
+      "version": "1.12.0",
+      "open": 4.34387500000048,
+      "times": [
+        57.77050000000054,
+        27.37920800000029,
+        26.428249999999935,
+        25.319292000000132,
+        24.544291999999587,
+        24.94695799999954,
+        24.156040999999277,
+        25.15666699999929,
+        25.197958999999173,
+        23.118000000000393
+      ],
+      "cold": 62.11437500000102,
+      "warm": 25.15666699999929,
+      "rss": 157.59375,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 5050368,
+      "tables": {
+        "durable_schema": 1,
+        "durable_metadata": 1,
+        "record_ids": 1967,
+        "conversations": 1,
+        "entries": 981,
+        "submissions": 210,
+        "documents": 5,
+        "document_revisions": 5,
+        "tasks": 770
+      }
+    },
+    {
+      "name": "blood",
+      "version": "wasm",
+      "open": 11.21887500000048,
+      "times": [
+        10.717208000000028,
+        2.4710000000004584,
+        2.059291999999914,
+        1.9457499999998618,
+        2.4395830000003116,
+        2.254707999999482,
+        2.1328749999993306,
+        2.0148330000001806,
+        2.025792000000365,
+        1.9433749999998327
+      ],
+      "cold": 21.936083000000508,
+      "warm": 2.059291999999914,
+      "rss": 81.328125,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 8077312,
+      "cpBytes": 10584,
+      "events": 980,
+      "msgs": 980,
+      "wasmPages": 22
+    },
+    {
+      "name": "tardie",
+      "version": "0.61.0",
+      "open": 245.93166699999983,
+      "times": [
+        223.20687499999985,
+        125.8538750000007,
+        118.56941700000061,
+        128.12225000000035,
+        120.72495799999888,
+        121.4162499999984,
+        120.13587499999994,
+        117.61675000000105,
+        118.35674999999901,
+        120.95708399999967
+      ],
+      "cold": 469.1385419999997,
+      "warm": 120.72495799999888,
+      "rss": 239.78125,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 12881920,
+      "tables": {
+        "experimental_events": 3993,
+        "experimental_event_chunks": 0,
+        "experimental_messages": 210,
+        "experimental_invocation_requests": 770,
+        "experimental_invocation_events": 2030,
+        "experimental_invocation_index": 1,
+        "experimental_journal_keys": 3993,
+        "experimental_journal_family_index": 1,
+        "checkpoint_migrations": 3,
+        "checkpoint": 1,
+        "checkpoint_chunks": 1,
+        "atom_checkpoints": 7,
+        "atom_checkpoint_chunks": 7,
+        "effect_inputs": 0,
+        "effect_input_chunks": 0
+      },
+      "checkpoint": 3509
+    },
+    {
+      "name": "pi",
+      "version": "1.12.0",
+      "open": 5.9082500000004075,
+      "times": [
+        58.28150000000096,
+        26.740750000000844,
+        25.13116599999921,
+        25.745208000000275,
+        23.897124999999505,
+        24.993249999999534,
+        24.322957999998835,
+        25.435042000000976,
+        24.230541000000812,
+        23.70245799999975
+      ],
+      "cold": 64.18975000000137,
+      "warm": 24.993249999999534,
+      "rss": 157.90625,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 5050368,
+      "tables": {
+        "durable_schema": 1,
+        "durable_metadata": 1,
+        "record_ids": 1967,
+        "conversations": 1,
+        "entries": 981,
+        "submissions": 210,
+        "documents": 5,
+        "document_revisions": 5,
+        "tasks": 770
+      }
+    },
+    {
+      "name": "pi",
+      "version": "1.12.0",
+      "open": 4.490874999999505,
+      "times": [
+        57.37391600000046,
+        27.08258300000125,
+        26.113124999999854,
+        25.500625000000582,
+        23.866375000001426,
+        25.317667000001165,
+        24.372583000000304,
+        25.334499999999025,
+        24.527916999999434,
+        23.433208999998897
+      ],
+      "cold": 61.86479099999997,
+      "warm": 25.317667000001165,
+      "rss": 157.609375,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 5050368,
+      "tables": {
+        "durable_schema": 1,
+        "durable_metadata": 1,
+        "record_ids": 1967,
+        "conversations": 1,
+        "entries": 981,
+        "submissions": 210,
+        "documents": 5,
+        "document_revisions": 5,
+        "tasks": 770
+      }
+    },
+    {
+      "name": "blood",
+      "version": "wasm",
+      "open": 11.123625000000175,
+      "times": [
+        10.654292000001078,
+        2.4309170000015,
+        2.0905000000002474,
+        1.9610000000011496,
+        1.9452080000010028,
+        1.9405420000002778,
+        2.331833000000188,
+        2.0083749999994325,
+        1.9761659999985568,
+        1.87445900000057
+      ],
+      "cold": 21.777917000001253,
+      "warm": 1.9761659999985568,
+      "rss": 81.046875,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 8077312,
+      "cpBytes": 10584,
+      "events": 980,
+      "msgs": 980,
+      "wasmPages": 22
+    },
+    {
+      "name": "tardie",
+      "version": "0.61.0",
+      "open": 235.76887500000157,
+      "times": [
+        215.4643329999999,
+        134.33033299999988,
+        118.04795899999954,
+        128.32137499999953,
+        120.54625000000124,
+        120.18425000000025,
+        120.05720800000017,
+        122.36754199999996,
+        117.85874999999942,
+        119.49554100000023
+      ],
+      "cold": 451.23320800000147,
+      "warm": 120.18425000000025,
+      "rss": 230.328125,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 12881920,
+      "tables": {
+        "experimental_events": 3993,
+        "experimental_event_chunks": 0,
+        "experimental_messages": 210,
+        "experimental_invocation_requests": 770,
+        "experimental_invocation_events": 2030,
+        "experimental_invocation_index": 1,
+        "experimental_journal_keys": 3993,
+        "experimental_journal_family_index": 1,
+        "checkpoint_migrations": 3,
+        "checkpoint": 1,
+        "checkpoint_chunks": 1,
+        "atom_checkpoints": 7,
+        "atom_checkpoint_chunks": 7,
+        "effect_inputs": 0,
+        "effect_input_chunks": 0
+      },
+      "checkpoint": 3509
+    },
+    {
+      "name": "tardie",
+      "version": "0.61.0",
+      "open": 234.953125,
+      "times": [
+        214.6422500000008,
+        133.70266599999923,
+        117.55158400000073,
+        131.63266600000134,
+        127.91512499999953,
+        123.23966699999983,
+        126.95354200000111,
+        118.3739170000008,
+        119.22783300000083,
+        120.00429099999928
+      ],
+      "cold": 449.5953750000008,
+      "warm": 123.23966699999983,
+      "rss": 232.46875,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 12881920,
+      "tables": {
+        "experimental_events": 3993,
+        "experimental_event_chunks": 0,
+        "experimental_messages": 210,
+        "experimental_invocation_requests": 770,
+        "experimental_invocation_events": 2030,
+        "experimental_invocation_index": 1,
+        "experimental_journal_keys": 3993,
+        "experimental_journal_family_index": 1,
+        "checkpoint_migrations": 3,
+        "checkpoint": 1,
+        "checkpoint_chunks": 1,
+        "atom_checkpoints": 7,
+        "atom_checkpoint_chunks": 7,
+        "effect_inputs": 0,
+        "effect_input_chunks": 0
+      },
+      "checkpoint": 3509
+    },
+    {
+      "name": "pi",
+      "version": "1.12.0",
+      "open": 4.287249999999403,
+      "times": [
+        57.50787499999933,
+        26.086957999999868,
+        26.158332999999402,
+        25.33887500000128,
+        24.366541999999754,
+        24.58637500000077,
+        24.533165999999255,
+        24.743749999999636,
+        25.378042000000278,
+        22.89075000000048
+      ],
+      "cold": 61.795124999998734,
+      "warm": 24.743749999999636,
+      "rss": 157.703125,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 5050368,
+      "tables": {
+        "durable_schema": 1,
+        "durable_metadata": 1,
+        "record_ids": 1967,
+        "conversations": 1,
+        "entries": 981,
+        "submissions": 210,
+        "documents": 5,
+        "document_revisions": 5,
+        "tasks": 770
+      }
+    },
+    {
+      "name": "blood",
+      "version": "wasm",
+      "open": 11.177541000000929,
+      "times": [
+        10.50274999999965,
+        2.3729999999995925,
+        2.500207999999475,
+        2.117374999999811,
+        2.028874999999971,
+        1.9540830000005371,
+        1.9160000000010768,
+        1.8624170000002778,
+        2.021874999998545,
+        1.8352909999994154
+      ],
+      "cold": 21.68029100000058,
+      "warm": 2.021874999998545,
+      "rss": 80.84375,
+      "audit": {
+        "calls": 90,
+        "history": "8b7191398cedc986",
+        "last": "301d21a8c379a54d"
+      },
+      "bytes": 8077312,
+      "cpBytes": 10584,
+      "events": 980,
+      "msgs": 980,
+      "wasmPages": 22
+    }
+  ]
+}
