@@ -300,10 +300,12 @@ details p {
   margin: 0 0 24px;
 }
 .setup span,
+#own-demo a,
 .prompt a,
 .section-intro a span {
   color: var(--red);
 }
+#own-demo a:hover,
 .prompt a:hover,
 .section-intro a:hover span {
   text-decoration: underline;
