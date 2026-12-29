@@ -12,14 +12,10 @@ export {
 	type WorkflowCall,
 } from "./sandbox.ts";
 
-export const DEFAULT_MODEL_TIMEOUT_MS = 120_000;
-export const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
-export const DEFAULT_COMPACT_AT_PERCENT = 80;
-export const DEFAULT_COMPACT_TO_PERCENT = 50;
-export const DEFAULT_CHARS_PER_TOKEN = 4;
-export const DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT = 10_000;
-export const DEFAULT_USER_MESSAGE_TOKEN_LIMIT = 262_144;
-export const DEFAULT_READ_LIMIT = 8_192;
+export const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
+export const DEFAULT_MAX_IO_STEPS = 256;
+export const DEFAULT_ACTOR_BINDING = "ACTORS";
+export const DEFAULT_ACTOR_PREFIX = "/v1/actors";
 
 export interface BloodExports {
 	memory: WebAssembly.Memory;
@@ -36,108 +32,39 @@ export interface BloodExports {
 	): number;
 }
 
-export interface TardigradeEnv {
-	OPENAI_API_KEY?: string;
-	OPENAI_BASE_URL?: string;
-	OPENAI_MODEL?: string;
-	OPENAI_CONTEXT_WINDOW?: string;
-}
+export type FetchBodyPart =
+	| { text: string }
+	| { buf: string; item_prefix?: string };
 
-type HostIo =
-	| { op: "sql"; sql: string; params: unknown[]; fts?: boolean }
-	| { op: "fetch"; url: string; body: string }
+export type HostIo =
+	| { op: "sql"; sql: string; params?: unknown[]; fts?: boolean }
+	| { op: "buf_info"; key: string }
+	| { op: "buf_reset"; key: string; tag: string }
+	| { op: "buf_append"; key: string; chunks: string[] }
 	| {
-			op: "fetch_chat";
+			op: "fetch";
+			method?: string;
 			url: string;
-			model: string;
-			system: string;
-			summary: string;
-			compacted_up_to: number;
-			tool_output_token_limit?: number;
-			user_message_token_limit?: number;
-			tools: unknown[];
+			headers?: Record<string, string>;
+			bearer_env?: string;
+			body?: string | FetchBodyPart[] | null;
 	  }
-	| { op: "tool"; id: string; name: string; arg: string }
 	| { op: "alarm"; at_ms: number | null }
-	| { op: "respond"; status: number; body: string };
+	| { op: "respond"; status: number; headers?: Record<string, string>; body: string };
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-const COMMA_BYTES = enc.encode(",");
+const SECRET_KEY_RE = /(?:_KEY|_SECRET|_TOKEN|_PASSWORD)$/;
 
-function utf8Floor(bytes: Uint8Array, pos: number): number {
-	let p = Math.min(pos, bytes.length);
-	while (p > 0 && p < bytes.length && (bytes[p]! & 0xc0) === 0x80) p--;
-	return p;
-}
-
-function utf8Ceil(bytes: Uint8Array, pos: number): number {
-	let p = Math.min(pos, bytes.length);
-	while (p < bytes.length && (bytes[p]! & 0xc0) === 0x80) p++;
-	return p;
-}
-
-function clipHeadTail(text: string, tokenLimit: number, seq: number): string {
-	if (tokenLimit <= 0) return text;
-	const maxBytes = tokenLimit * DEFAULT_CHARS_PER_TOKEN;
-	const bytes = enc.encode(text);
-	if (bytes.length <= maxBytes) return text;
-	const half = Math.floor(maxBytes / 2);
-	const headEnd = utf8Floor(bytes, half);
-	const tailStart = utf8Ceil(bytes, bytes.length - (maxBytes - half));
-	const omittedBytes = Math.max(0, tailStart - headEnd);
-	const omittedTokens = Math.ceil(omittedBytes / DEFAULT_CHARS_PER_TOKEN);
-	const head = dec.decode(bytes.subarray(0, headEnd));
-	const tail = dec.decode(bytes.subarray(tailStart));
-	return `${head}\n\n[... ${omittedTokens} tokens omitted ...]\n\n${tail}\n\n[truncated: omitted ${omittedTokens} tokens (bytes ${headEnd}..${tailStart} of ${bytes.length}) at events.seq=${seq} (limit ${tokenLimit} tokens). Read middle: threads_read(seq=${seq}, offset=${headEnd}, limit=${DEFAULT_READ_LIMIT}) or search: threads_search(query="...", from_seq=${seq}, through_seq=${seq})]`;
-}
-
-function encodeEventAsOpenAiBytes(
-	seq: number,
-	name: string,
-	payload: string,
-	toolTokenLimit: number,
-	userTokenLimit: number,
-): Uint8Array | null {
-	try {
-		const obj = JSON.parse(payload) as Record<string, Record<string, unknown>>;
-		if (name === "MessageReceived" && obj.MessageReceived) {
-			const raw = String(obj.MessageReceived.text ?? "");
-			return enc.encode(JSON.stringify({ role: "user", content: clipHeadTail(raw, userTokenLimit, seq) }));
+function publicEnvOf(env: unknown): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (typeof env !== "object" || env === null) return out;
+	for (const [k, v] of Object.entries(env as Record<string, unknown>)) {
+		if (typeof v === "string" && !SECRET_KEY_RE.test(k)) {
+			out[k] = v;
 		}
-		if (name === "ModelReturned" && obj.ModelReturned) {
-			const rawCalls = Array.isArray(obj.ModelReturned.tool_calls) ? obj.ModelReturned.tool_calls : [];
-			const text = String(obj.ModelReturned.text ?? "");
-			const msg: Record<string, unknown> = {
-				role: "assistant",
-				content: text === "" && rawCalls.length > 0 ? null : text,
-			};
-			if (rawCalls.length > 0) {
-				msg.tool_calls = rawCalls.map((tc) => {
-					const t = tc as Record<string, unknown>;
-					return {
-						id: String(t.id ?? ""),
-						type: "function",
-						function: { name: String(t.name ?? ""), arguments: String(t.arg ?? "{}") },
-					};
-				});
-			}
-			return enc.encode(JSON.stringify(msg));
-		}
-		if (name === "ToolReturned" && obj.ToolReturned) {
-			const raw = String(obj.ToolReturned.output ?? "");
-			return enc.encode(
-				JSON.stringify({
-					role: "tool",
-					tool_call_id: String(obj.ToolReturned.call_id ?? ""),
-					content: clipHeadTail(raw, toolTokenLimit, seq),
-				}),
-			);
-		}
-	} catch {
-		return null;
 	}
-	return null;
+	return out;
 }
 
 function decodeDriveWire(buf: Uint8Array): { session: Uint8Array; io: HostIo } {
@@ -154,18 +81,16 @@ function decodeDriveWire(buf: Uint8Array): { session: Uint8Array; io: HostIo } {
 }
 
 /**
- * TardigradeDO is the thin Cloudflare Durable Object transport shell over Blood Wasm (`tdg_drive`).
- * Blood Wasm owns the actor graph, OpenAI codec, compaction, and threads SQL;
- * this class only executes `sql`, `fetch`, `fetch_chat`, `alarm`, and `respond` HostIo commands.
+ * TardigradeDO is a dumb Cloudflare Durable Object IO host over any Blood Wasm module
+ * exporting `tdg_drive`. It executes only `sql`, `buf_*`, `fetch`, `alarm`, and `respond` HostIo commands.
  */
-export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> extends DurableObject<E> {
+export abstract class TardigradeDO<E extends Record<string, unknown> = Record<string, unknown>> extends DurableObject<E> {
 	static wasm: WebAssembly.Module;
 	protected ex: BloodExports;
-	protected modelTimeoutMs = DEFAULT_MODEL_TIMEOUT_MS;
+	protected fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS;
+	protected maxIoSteps = DEFAULT_MAX_IO_STEPS;
 	private ftsReady = false;
-	private encodedMsgs: Uint8Array[] = [];
-	private encodedFrom = -1;
-	private encodedPolicyKey = "";
+	private bufs = new Map<string, { tag: string; chunks: Uint8Array[] }>();
 	private outCap = 131072;
 	private outPtr = 0;
 	private neededPtr = 0;
@@ -284,46 +209,75 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 		return this.ctx.storage.sql.exec(sql, ...params).toArray();
 	}
 
-	private syncEncodedMessages(
-		compactedUpTo: number,
-		toolTokenLimit: number,
-		userTokenLimit: number,
-	): Uint8Array[] {
-		const policyKey = `${toolTokenLimit}:${userTokenLimit}`;
-		if (this.encodedFrom !== compactedUpTo || this.encodedPolicyKey !== policyKey) {
-			this.encodedMsgs = [];
-			this.encodedFrom = compactedUpTo;
-			this.encodedPolicyKey = policyKey;
+	private execBuf(io: Extract<HostIo, { op: "buf_info" | "buf_reset" | "buf_append" }>): string {
+		if (io.op === "buf_info") {
+			const entry = this.bufs.get(io.key);
+			return JSON.stringify({ kind: "buf", tag: entry?.tag ?? "", count: entry?.chunks.length ?? 0 });
 		}
-		const offset = this.encodedFrom + this.encodedMsgs.length;
-		const rows = this.ctx.storage.sql
-			.exec<{ seq: number; name: string; payload: string }>(
-				"SELECT seq, name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT -1 OFFSET ?",
-				offset,
-			)
-			.toArray();
-		for (const r of rows) {
-			const b = encodeEventAsOpenAiBytes(r.seq, r.name, r.payload, toolTokenLimit, userTokenLimit);
-			if (b) this.encodedMsgs.push(b);
+		if (io.op === "buf_reset") {
+			this.bufs.set(io.key, { tag: io.tag, chunks: [] });
+			return JSON.stringify({ kind: "buf", tag: io.tag, count: 0 });
 		}
-		return this.encodedMsgs;
+		let entry = this.bufs.get(io.key);
+		if (!entry) {
+			entry = { tag: "", chunks: [] };
+			this.bufs.set(io.key, entry);
+		}
+		for (const c of io.chunks) entry.chunks.push(enc.encode(c));
+		return JSON.stringify({ kind: "buf", tag: entry.tag, count: entry.chunks.length });
 	}
 
-	private async runFetch(url: string, body: string | ReadableStream<Uint8Array>): Promise<string> {
-		const isLocal = url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost");
-		const apiKey = this.env.OPENAI_API_KEY || (isLocal ? "local" : "");
-		if (!apiKey) {
-			return JSON.stringify({ kind: "http", status: 401, body: "OPENAI_API_KEY secret is not configured on this Worker" });
+	private buildFetchBody(body: string | FetchBodyPart[] | null | undefined): string | ReadableStream<Uint8Array> | undefined {
+		if (Array.isArray(body)) {
+			const bufs = this.bufs;
+			const parts = body;
+			return new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (const part of parts) {
+						if ("text" in part) {
+							if (part.text.length > 0) controller.enqueue(enc.encode(part.text));
+						} else {
+							const chunks = bufs.get(part.buf)?.chunks ?? [];
+							const prefix = part.item_prefix ? enc.encode(part.item_prefix) : null;
+							for (let i = 0; i < chunks.length; i++) {
+								if (prefix) controller.enqueue(prefix);
+								controller.enqueue(chunks[i]!);
+							}
+						}
+					}
+					controller.close();
+				},
+			});
+		}
+		return body ?? undefined;
+	}
+
+	private async runFetch(io: Extract<HostIo, { op: "fetch" }>): Promise<string> {
+		const headers: Record<string, string> = { ...io.headers };
+		if (io.bearer_env) {
+			const isLocal = io.url.startsWith("http://127.0.0.1") || io.url.startsWith("http://localhost");
+			const raw = this.env[io.bearer_env];
+			const token = typeof raw === "string" && raw.length > 0 ? raw : isLocal ? "local" : "";
+			if (!token) {
+				return JSON.stringify({
+					kind: "http",
+					status: 401,
+					body: `${io.bearer_env} secret is not configured on this Worker`,
+				});
+			}
+			headers.authorization = `Bearer ${token}`;
+		}
+		const body = this.buildFetchBody(io.body);
+		const method = io.method ?? (body !== undefined ? "POST" : "GET");
+		if (body !== undefined && !headers["content-type"] && !headers["Content-Type"]) {
+			headers["content-type"] = "application/json";
 		}
 		try {
-			const resp = await fetch(url, {
-				method: "POST",
-				signal: AbortSignal.timeout(this.modelTimeoutMs),
-				headers: {
-					"content-type": "application/json",
-					authorization: `Bearer ${apiKey}`,
-				},
-				body,
+			const resp = await fetch(io.url, {
+				method,
+				signal: AbortSignal.timeout(this.fetchTimeoutMs),
+				headers,
+				...(body !== undefined ? { body } : {}),
 			});
 			return JSON.stringify({ kind: "http", status: resp.status, body: await resp.text() });
 		} catch (err) {
@@ -337,22 +291,15 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 	}
 
 	protected async drive(initialReq: Record<string, unknown>): Promise<Response> {
-		if (initialReq.kind === "delete") {
-			this.encodedMsgs = [];
-			this.encodedFrom = -1;
-		}
-		const envWindow = Number(this.env.OPENAI_CONTEXT_WINDOW);
 		let session: Uint8Array = new Uint8Array(0);
 		let input = JSON.stringify({
 			now_ms: Date.now(),
 			now_iso: new Date().toISOString(),
-			model: this.env.OPENAI_MODEL || "gpt-4o-mini",
-			base_url: this.env.OPENAI_BASE_URL || "https://api.openai.com/v1",
-			...(Number.isSafeInteger(envWindow) && envWindow > 0 ? { context_window_tokens: envWindow } : {}),
+			env: publicEnvOf(this.env),
 			...initialReq,
 		});
 
-		for (let step = 0; step < 256; step++) {
+		for (let step = 0; step < this.maxIoSteps; step++) {
 			const next = this.wasmDrive(session, input);
 			session = next.session;
 			const io = next.io;
@@ -363,6 +310,7 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 					headers: {
 						"content-type": "application/json",
 						"x-wasm-memory-bytes": String(this.ex.memory.buffer.byteLength),
+						...io.headers,
 					},
 				});
 			}
@@ -376,41 +324,10 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 						error: err instanceof Error ? err.message : String(err),
 					});
 				}
+			} else if (io.op === "buf_info" || io.op === "buf_reset" || io.op === "buf_append") {
+				input = this.execBuf(io);
 			} else if (io.op === "fetch") {
-				input = await this.runFetch(io.url, io.body);
-			} else if (io.op === "fetch_chat") {
-				const msgs = this.syncEncodedMessages(
-					io.compacted_up_to,
-					io.tool_output_token_limit ?? DEFAULT_TOOL_OUTPUT_TOKEN_LIMIT,
-					io.user_message_token_limit ?? DEFAULT_USER_MESSAGE_TOKEN_LIMIT,
-				);
-				const head = enc.encode(
-					`{"model":${JSON.stringify(io.model)},"messages":[${JSON.stringify({ role: "system", content: io.system })}`,
-				);
-				const sumBytes = io.summary
-					? enc.encode(JSON.stringify({ role: "system", content: `Conversation summary: ${io.summary}` }))
-					: null;
-				const tail = enc.encode(`],"tools":${JSON.stringify(io.tools)}}`);
-				const count = msgs.length;
-				const body = new ReadableStream<Uint8Array>({
-					start(controller) {
-						controller.enqueue(head);
-						if (sumBytes) {
-							controller.enqueue(COMMA_BYTES);
-							controller.enqueue(sumBytes);
-						}
-						for (let i = 0; i < count; i++) {
-							controller.enqueue(COMMA_BYTES);
-							controller.enqueue(msgs[i]!);
-						}
-						controller.enqueue(tail);
-						controller.close();
-					},
-				});
-				input = await this.runFetch(io.url, body);
-			} else if (io.op === "tool") {
-				const output = await this.handleTool(io.name, io.arg);
-				input = JSON.stringify({ kind: "tool", body: output });
+				input = await this.runFetch(io);
 			} else if (io.op === "alarm") {
 				if (io.at_ms !== null) {
 					await this.ctx.storage.setAlarm(io.at_ms);
@@ -421,10 +338,6 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 			}
 		}
 		return Response.json({ error: "host io limit exceeded", kind: "internal" }, { status: 500 });
-	}
-
-	protected async handleTool(name: string, _arg: string): Promise<string> {
-		return `unknown tool: ${name}`;
 	}
 
 	async call<T = unknown>(kind: string, payload: Record<string, unknown> = {}): Promise<T> {
@@ -447,22 +360,31 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 	override async fetch(request: Request): Promise<Response> {
 		try {
 			const url = new URL(request.url);
-			if (request.method === "GET" && url.pathname.endsWith("/history")) {
-				const limit = Number(url.searchParams.get("limit")) || 0;
-				return await this.drive({ kind: "history", limit });
+			const action = url.pathname.replace(/^\/+|\/+$/g, "");
+			if (request.method === "GET") {
+				const query: Record<string, string> = {};
+				const extra: Record<string, unknown> = {};
+				for (const [k, v] of url.searchParams.entries()) {
+					query[k] = v;
+					const n = Number(v);
+					extra[k] = v !== "" && Number.isFinite(n) ? n : v;
+				}
+				return await this.drive({ kind: action || "get", query, ...extra });
 			}
 			if (request.method === "DELETE") {
-				return await this.drive({ kind: "delete" });
+				return await this.drive({ kind: action || "delete" });
 			}
 			if (request.method === "POST") {
-				let body: Record<string, unknown>;
-				try {
-					body = (await request.json()) as Record<string, unknown>;
-				} catch {
-					return Response.json({ error: "invalid JSON body", kind: "invalid_request" }, { status: 400 });
+				const text = await request.text();
+				let body: Record<string, unknown> = {};
+				if (text.trim().length > 0) {
+					try {
+						body = JSON.parse(text) as Record<string, unknown>;
+					} catch {
+						return Response.json({ error: "invalid JSON body", kind: "invalid_request" }, { status: 400 });
+					}
 				}
-				const action = url.pathname.split("/").filter(Boolean).pop() ?? "message";
-				return await this.drive({ kind: action, ...body });
+				return await this.drive({ kind: action || "post", ...body });
 			}
 			return Response.json({ error: "not found" }, { status: 404 });
 		} catch (err) {
@@ -472,26 +394,21 @@ export abstract class TardigradeDO<E extends TardigradeEnv = TardigradeEnv> exte
 	}
 }
 
-export const DEFAULT_ACTOR_BINDING = "ACTORS";
-export const DEFAULT_ACTOR_PREFIX = "/v1/actors";
-
 export interface HostOptions {
 	binding?: string;
 	prefix?: string;
 }
 
 /**
- * host wraps a compiled Blood actor WebAssembly module as a Cloudflare Worker
+ * host wraps any compiled Blood actor WebAssembly module as a Cloudflare Worker
  * exporting a SQLite-backed Durable Object class (`ActorObject`) and a `fetch` handler.
- * Use `export default worker` for standalone HTTP hosting, or export only `ActorObject`
- * and invoke it via native Cloudflare DO RPC (`stub.call(kind, payload)`).
  */
 export function host(wasmModule: WebAssembly.Module, options: HostOptions = {}) {
 	const binding = options.binding ?? DEFAULT_ACTOR_BINDING;
 	const cleanPrefix = (options.prefix ?? DEFAULT_ACTOR_PREFIX).replace(/\/+$/, "");
-	const re = new RegExp(`^${cleanPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/([^/]+)(/.*)?$`);
+	const re = new RegExp(`^${cleanPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/([^/]+)(?:/(.*))?$`);
 
-	class ActorObject<E extends TardigradeEnv = TardigradeEnv> extends TardigradeDO<E> {
+	class ActorObject<E extends Record<string, unknown> = Record<string, unknown>> extends TardigradeDO<E> {
 		static override wasm = wasmModule;
 	}
 
@@ -507,7 +424,10 @@ export function host(wasmModule: WebAssembly.Module, options: HostOptions = {}) 
 				if (match) {
 					const ns = env[binding] as DurableObjectNamespace | undefined;
 					if (!ns) return Response.json({ error: `missing binding: ${binding}` }, { status: 500 });
-					return await ns.getByName(match[1]!).fetch(request);
+					const forwardedUrl = new URL(request.url);
+					forwardedUrl.pathname = `/${match[2] ?? ""}`;
+					const forwarded = new Request(forwardedUrl.toString(), request);
+					return await ns.getByName(match[1]!).fetch(forwarded);
 				}
 				return Response.json({ error: "not found" }, { status: 404 });
 			} catch (err) {

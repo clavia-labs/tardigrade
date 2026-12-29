@@ -1,0 +1,152 @@
+namespace counter_wasm
+
+// Minimal caps:[] Blood Wasm counter actor proving host(wasm) is actor-agnostic.
+
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum CounterEvent {
+    Incremented,
+    Decremented,
+}
+
+impl tardigrade.Event for CounterEvent {
+    fn name(ev: CounterEvent) -> str {
+        match ev {
+            .Incremented => "Incremented",
+            .Decremented => "Decremented",
+        }
+    }
+}
+
+pub struct Count {}
+
+impl tardigrade.Reduce<i64, CounterEvent> for Count {
+    fn reduce(count: i64, ev: CounterEvent) -> i64 {
+        match ev {
+            .Incremented => count + 1,
+            .Decremented => count - 1,
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Req {
+    pub kind: str,
+}
+
+@derive(std.Json)
+priv struct HostReply {
+    pub kind: str,
+    @std.Json(default: true) pub rows_json: str,
+}
+
+@derive(std.Json)
+priv struct CpRow {
+    @std.Json(default: true) pub payload: str,
+}
+
+@derive(Copy, Eq, bind.Pack)
+priv enum Phase {
+    Init,
+    WaitCp,
+    WaitPersist,
+}
+
+@derive(bind.Pack)
+priv struct Sess {
+    pub phase: Phase,
+    pub kind: str,
+    pub count: i64,
+}
+
+priv fn push_u32_le(mut out: buf<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn push_bytes_lp(mut out: buf<u8>, b: [u8]) {
+    push_u32_le(mut out, b.len().to_u32())
+    for i in 0..b.len() { out.push(b[i]) }
+}
+
+priv fn restore_counter(b64: str) -> (tardigrade.Graph, tardigrade.State<i64, CounterEvent>) {
+    let g = tardigrade.Graph.new()
+    let count = g.reduce("count", 0, Count {})
+    if b64 != "" {
+        let raw: buf<u8> = std.buf.new<u8>()
+        let ok: bool = try {
+            let _ = std.enc.base64_decode(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard, mut raw)?
+            true
+        } catch { _ => false }
+        if ok {
+            let cp_opt: Option<tardigrade.Checkpoint> = try {
+                let r = bind.reader(raw.view_of())?
+                Option.Some(bind.Pack.unpack(raw.view_of(), mut r)?)
+            } catch { bind.TooLarge { .. } | std.Malformed { .. } => Option.None }
+            if cp_opt is .Some(cp) { let _ = g.restore(cp) }
+        }
+    }
+    (move g, count)
+}
+
+@export("tdg_drive")
+pub fn tdg_drive(sess_in: [u8], input_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let sess: Sess = if sess_in.len() > 0 {
+        try {
+            let r = bind.reader(sess_in)?
+            bind.Pack.unpack(sess_in, mut r)?
+        } catch { bind.TooLarge { .. } | std.Malformed { .. } => Sess { phase: Phase.Init, kind: "", count: 0 } }
+    } else {
+        Sess { phase: Phase.Init, kind: "", count: 0 }
+    }
+    let in_str: str = std.text.from_utf8(input_json.to_vec()) ?? "{}"
+    let op: str = match sess.phase {
+        .Init => {
+            let req = try { std.json.decode<Req>(in_str)? } catch { _ => Req { kind: "get" } }
+            sess.kind = req.kind.clone()
+            sess.phase = Phase.WaitCp
+            "{\"op\":\"sql\",\"sql\":\"SELECT payload FROM checkpoints WHERE id = 1\",\"params\":[]}"
+        },
+        .WaitCp => {
+            let hr = try { std.json.decode<HostReply>(in_str)? } catch { _ => HostReply { kind: "sql", rows_json: "[]" } }
+            let rows = try { std.json.decode<Vec<CpRow>>(hr.rows_json)? } catch { _ => Vec.new<CpRow>() }
+            let b64: str = if rows.len() > 0 { rows[0].payload.clone() } else { "" }
+            let (g, count_state) = restore_counter(b64)
+            if sess.kind == "increment" || sess.kind == "decrement" {
+                let ev = if sess.kind == "increment" { CounterEvent.Incremented } else { CounterEvent.Decremented }
+                let rec = g.send(count_state, ev)
+                sess.count = try { g.read(count_state)? } catch { _ => 0 }
+                let cp_bytes: buf<u8> = std.buf.new<u8>()
+                bind.Pack.pack(g.checkpoint(), mut cp_bytes)
+                let cp_b64 = std.enc.base64_str(cp_bytes.view_of(), std.enc.Base64.Standard)
+                let p_port = std.json.encode(rec.port)
+                let p_name = std.json.encode(rec.name)
+                let p_pay = std.json.encode(rec.payload)
+                let p_cp = std.json.encode(cp_b64)
+                sess.phase = Phase.WaitPersist
+                "{\"op\":\"sql\",\"sql\":\"INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL); INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)\",\"params\":[$p_port,$p_name,$p_pay,$p_cp]}"
+            } else {
+                let n: i64 = try { g.read(count_state)? } catch { _ => 0 }
+                let body_j = std.json.encode("{\"count\":$n}")
+                "{\"op\":\"respond\",\"status\":200,\"body\":$body_j}"
+            }
+        },
+        .WaitPersist => {
+            let body_j = std.json.encode("{\"count\":${sess.count}}")
+            "{\"op\":\"respond\",\"status\":200,\"body\":$body_j}"
+        },
+    }
+    let next_sess: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(sess, mut next_sess)
+    let wire: buf<u8> = std.buf.new<u8>()
+    push_bytes_lp(mut wire, next_sess.view_of())
+    let op_bytes = std.bytes.of_str(op)
+    push_bytes_lp(mut wire, op_bytes.view_of())
+    needed = wire.len()
+    if out.len() < wire.len() { return -1 }
+    for i in 0..wire.len() { out[i] = wire[i] }
+    0
+}
+
+pub fn root() {}
