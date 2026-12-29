@@ -898,5 +898,6 @@ header {
   .framework-switch a { padding-inline: 7px; }
   .prompt { flex-direction: column; align-items: stretch; }
   .prompt button { flex: none; }
-  h1 mark { white-space: nowrap; }
+  h1 mark { display: inline-block; line-height: 1.35; white-space: nowrap; }
+  .prompt code { font-size: 13px; }
 }
