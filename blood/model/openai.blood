@@ -570,6 +570,7 @@ priv struct OpenAiStreamChunk {
     @std.Json(default: true) choices: Vec<OpenAiStreamChoice>,
 }
 
+@derive(bind.Pack)
 priv struct OpenAiActiveTool {
     index: u64,
     id: str,
@@ -578,6 +579,7 @@ priv struct OpenAiActiveTool {
 }
 
 /// OpenAiStreamAcc accumulates partial SSE deltas into a final ModelReply.
+@derive(bind.Pack)
 pub struct OpenAiStreamAcc {
     priv resp_id: str = "resp",
     priv text: str = "",

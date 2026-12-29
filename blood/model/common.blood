@@ -384,3 +384,106 @@ pub fn starts_with_prefix(s: str, prefix: str) -> bool {
     }
     true
 }
+
+/// SseEvent is one decoded Server-Sent Events frame.
+pub struct SseEvent {
+    pub event: str,
+    pub data: str,
+}
+
+/// SseParser incrementally decodes UTF-8 SSE chunks into SseEvent frames without ambient IO.
+@derive(bind.Pack)
+pub struct SseParser {
+    priv buf: str = "",
+    priv cur_event: str = "",
+    priv cur_data: str = "",
+    priv has_data: bool = false,
+}
+
+/// SseParser.new creates an empty SSE frame parser.
+pub fn SseParser.new() -> SseParser {
+    SseParser {}
+}
+
+priv fn sse_process_line(mut p: SseParser, raw_line: str, mut out: Vec<SseEvent>) {
+    let line: str = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == 13u8 {
+        raw_line[0..(raw_line.len() - 1)].clone()
+    } else {
+        raw_line.clone()
+    }
+    if line == "" {
+        if p.has_data {
+            out.push(SseEvent {
+                event: p.cur_event.clone(),
+                data: p.cur_data.clone(),
+            })
+            p.cur_event = ""
+            p.cur_data = ""
+            p.has_data = false
+        }
+        return
+    }
+    if line.byte(0) == 58u8 {
+        // Comment line starting with ':'.
+        return
+    }
+    let colon_opt: Option<u64> = try { Option.Some(line.find(":")?) } catch { _ => Option.None }
+    let (field, val): (str, str) = match colon_opt {
+        .Some(idx) => {
+            let v_start: u64 = if idx + 1 < line.len() && line.byte(idx + 1) == 32u8 {
+                idx + 2
+            } else {
+                idx + 1
+            }
+            (line[0..idx].clone(), line[v_start..line.len()].clone())
+        },
+        .None => (line.clone(), ""),
+    }
+    if field == "event" {
+        p.cur_event = move val
+    } else if field == "data" {
+        if p.has_data {
+            p.cur_data.push("\n")
+        }
+        p.cur_data.push(val)
+        p.has_data = true
+    }
+}
+
+/// sse_push feeds one UTF-8 chunk into parser and returns all completed SSE events.
+pub fn sse_push(mut p: SseParser, chunk: str) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = Vec.new<SseEvent>()
+    p.buf.push(chunk)
+    let start: u64 = 0
+    for i in 0..p.buf.len() {
+        if p.buf.byte(i) == 10u8 {
+            let line: str = p.buf[start..i].clone()
+            sse_process_line(mut p, line, mut out)
+            start = i + 1
+        }
+    }
+    if start > 0 {
+        p.buf = p.buf[start..p.buf.len()].clone()
+    }
+    out
+}
+
+/// sse_finish flushes any trailing buffered line or event at end-of-stream.
+pub fn sse_finish(mut p: SseParser) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = Vec.new<SseEvent>()
+    if p.buf != "" {
+        let rem: str = p.buf.clone()
+        p.buf = ""
+        sse_process_line(mut p, rem, mut out)
+    }
+    if p.has_data {
+        out.push(SseEvent {
+            event: p.cur_event.clone(),
+            data: p.cur_data.clone(),
+        })
+        p.cur_event = ""
+        p.cur_data = ""
+        p.has_data = false
+    }
+    out
+}

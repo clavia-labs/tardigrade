@@ -521,6 +521,7 @@ priv struct AnthropicStreamEvent {
     @std.Json(default: true) error: Option<AnthropicErrDetail>,
 }
 
+@derive(bind.Pack)
 priv struct AnthropicActiveTool {
     index: u64,
     id: str,
@@ -528,6 +529,7 @@ priv struct AnthropicActiveTool {
     args: str,
 }
 
+@derive(bind.Pack)
 priv struct AnthropicActiveThinking {
     index: u64,
     text: str,
@@ -535,6 +537,7 @@ priv struct AnthropicActiveThinking {
 }
 
 /// AnthropicStreamAcc accumulates Anthropic SSE events into a final ModelReply.
+@derive(bind.Pack)
 pub struct AnthropicStreamAcc {
     priv text: str = "",
     priv tools: Vec<AnthropicActiveTool> = Vec.new<AnthropicActiveTool>(),
