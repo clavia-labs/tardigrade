@@ -299,8 +299,18 @@ details p {
   color: var(--grey);
   margin: 0 0 24px;
 }
-.setup span {
+.setup span,
+.prompt a,
+.section-intro a {
   color: var(--red);
+}
+.prompt a:hover,
+.section-intro a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.section-intro a {
+  display: inline-block;
 }
 .prompt {
   font-size: min(1em, 15px);
