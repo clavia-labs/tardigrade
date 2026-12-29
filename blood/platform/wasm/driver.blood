@@ -1,9 +1,9 @@
 namespace tardigrade.wasm
 
 // Wasm-native HostIo state machine for Tardigrade Durable Objects.
-// Blood Wasm owns the reactive agent Graph, OpenAI codec,
+// Blood Wasm owns the reactive agent Graph, OpenAI codec, projection clipping,
 // threads query SQL, compaction, and tool routing.
-// The JS host is a thin transport shell executing: sql, fetch, fetch_chat, alarm, respond.
+// The JS host is a dumb 5-opcode IO machine executing only: sql, buf, fetch, alarm, respond.
 
 pub const DEFAULT_SYSTEM_PROMPT: str = "You are a concise durable agent running on Tardigrade (Blood Wasm + Cloudflare Durable Objects). Use tools when helpful."
 
@@ -12,10 +12,19 @@ pub const DEFAULT_TOOLS_JSON: str = "[{\"type\":\"function\",\"function\":{\"nam
 pub const DEFAULT_MAX_ROUNDS: u64 = 16
 pub const DEFAULT_HISTORY_LIMIT: u64 = 100
 pub const DEFAULT_WATCHDOG_LEASE_MS: u64 = 60_000
+pub const DEFAULT_HYDRATE_PAGE_SIZE: u64 = 50
+
+@derive(std.Json)
+priv struct DriveEnv {
+    @std.Json(default: true) pub OPENAI_MODEL: str,
+    @std.Json(default: true) pub OPENAI_BASE_URL: str,
+    @std.Json(default: true) pub OPENAI_CONTEXT_WINDOW: str,
+}
 
 @derive(std.Json)
 priv struct DriveReq {
     pub kind: str, // "message" | "history" | "delete" | "alarm"
+    @std.Json(default: true) pub env: Option<DriveEnv>,
     @std.Json(default: true) pub text: str,
     @std.Json(default: true) pub model: str,
     @std.Json(default: true) pub base_url: str,
@@ -31,11 +40,13 @@ priv struct DriveReq {
 
 @derive(std.Json)
 priv struct HostReply {
-    pub kind: str, // "sql" | "sql_err" | "http" | "tool" | "ok"
+    pub kind: str, // "sql" | "sql_err" | "buf" | "http" | "ok"
     @std.Json(default: true) pub rows_json: str,
     @std.Json(default: true) pub status: u16,
     @std.Json(default: true) pub body: str,
     @std.Json(default: true) pub error: str,
+    @std.Json(default: true) pub tag: str,
+    @std.Json(default: true) pub count: u64,
 }
 
 @derive(std.Json)
@@ -74,15 +85,19 @@ priv enum Phase {
     WaitPersist,
     WaitCompactRows,
     WaitCompactHttp,
+    WaitModelBufInfo,
+    WaitModelBufReset,
+    WaitModelRows,
+    WaitModelBufAppend,
     WaitModelHttp,
     WaitToolSql,
-    WaitToolHost,
     WaitToolPersist,
     WaitFinalAlarm,
     WaitFinalCount,
     WaitHistoryRows,
     WaitHistoryCount,
     WaitDeleteSql,
+    WaitDeleteBuf,
     WaitDeleteAlarm,
     WaitErrorAlarm,
     Done,
@@ -130,6 +145,7 @@ priv struct Session {
     pub compact_target: u64,
     pub compact_bytes_delta: u64,
     pub compact_turns_delta: u64,
+    pub hydrate_more: bool,
     pub err_status: u16,
     pub err_body: str,
     pub history_json: str,
@@ -177,6 +193,7 @@ priv fn empty_session() -> Session {
         compact_target: 0,
         compact_bytes_delta: 0,
         compact_turns_delta: 0,
+        hydrate_more: false,
         err_status: 500,
         err_body: "",
         history_json: "[]",
@@ -193,34 +210,57 @@ priv fn op_sql_fts(sql: str, params_json: str) -> str {
     "{\"op\":\"sql\",\"fts\":true,\"sql\":$sql_j,\"params\":$params_json}"
 }
 
-priv fn op_fetch(url: str, body: str) -> str {
-    let url_j = std.json.encode(url)
-    let body_j = std.json.encode(body)
-    "{\"op\":\"fetch\",\"url\":$url_j,\"body\":$body_j}"
+priv fn op_buf_info(key: str) -> str {
+    let kj = std.json.encode(key)
+    "{\"op\":\"buf_info\",\"key\":$kj}"
 }
 
-priv fn op_fetch_chat(
+priv fn op_buf_reset(key: str, tag: str) -> str {
+    let kj = std.json.encode(key)
+    let tj = std.json.encode(tag)
+    "{\"op\":\"buf_reset\",\"key\":$kj,\"tag\":$tj}"
+}
+
+priv fn op_buf_append(key: str, chunks: [str]) -> str {
+    let kj = std.json.encode(key)
+    let out: str = "{\"op\":\"buf_append\",\"key\":$kj,\"chunks\":["
+    for i in 0..chunks.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(chunks[i]))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn op_fetch(url: str, body: str, bearer_env: str = "OPENAI_API_KEY") -> str {
+    let url_j = std.json.encode(url)
+    let body_j = std.json.encode(body)
+    let auth_j = std.json.encode(bearer_env)
+    "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":$auth_j,\"body\":$body_j}"
+}
+
+priv fn op_fetch_prompt_buf(
     url: str,
     model: str,
     system: str,
     summary: str,
-    compacted_up_to: u64,
-    tool_token_limit: u64,
-    user_token_limit: u64,
+    buf_key: str,
     tools_json: str,
 ) -> str {
+    let prefix: str = "{\"model\":"
+    prefix.push(std.json.encode(model))
+    prefix.push(",\"messages\":[")
+    prefix.push(encode_openai_message(tardigrade.agent.Message.System { text: system.clone() }))
+    if summary != "" {
+        prefix.push(",")
+        prefix.push(encode_openai_message(tardigrade.agent.Message.System { text: "Conversation summary: $summary" }))
+    }
+    let suffix: str = "],\"tools\":$tools_json}"
     let url_j = std.json.encode(url)
-    let model_j = std.json.encode(model)
-    let sys_j = std.json.encode(system)
-    let sum_j = std.json.encode(summary)
-    "{\"op\":\"fetch_chat\",\"url\":$url_j,\"model\":$model_j,\"system\":$sys_j,\"summary\":$sum_j,\"compacted_up_to\":$compacted_up_to,\"tool_output_token_limit\":$tool_token_limit,\"user_message_token_limit\":$user_token_limit,\"tools\":$tools_json}"
-}
-
-priv fn op_tool(id: str, name: str, arg: str) -> str {
-    let id_j = std.json.encode(id)
-    let name_j = std.json.encode(name)
-    let arg_j = std.json.encode(arg)
-    "{\"op\":\"tool\",\"id\":$id_j,\"name\":$name_j,\"arg\":$arg_j}"
+    let pre_j = std.json.encode(prefix)
+    let suf_j = std.json.encode(suffix)
+    let bk_j = std.json.encode(buf_key)
+    "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":\"OPENAI_API_KEY\",\"body\":[{\"text\":$pre_j},{\"buf\":$bk_j,\"item_prefix\":\",\"},{\"text\":$suf_j}]}"
 }
 
 priv fn op_alarm(at_ms: Option<u64>) -> str {
@@ -352,17 +392,8 @@ priv fn advance_loop(mut sess: Session) -> str {
     }
 
     if sess.active_eff_tag == "model" {
-        sess.phase = Phase.WaitModelHttp
-        return op_fetch_chat(
-            "${sess.base_url}/chat/completions",
-            sess.model,
-            DEFAULT_SYSTEM_PROMPT,
-            sess.summary,
-            sess.compacted_up_to,
-            sess.tool_token_limit,
-            sess.user_token_limit,
-            DEFAULT_TOOLS_JSON,
-        )
+        sess.phase = Phase.WaitModelBufInfo
+        return op_buf_info("prompt")
     }
 
     if sess.active_eff_tag == "tool" && sess.tool_eff_ports.len() > 0 {
@@ -526,8 +557,70 @@ priv fn dispatch_current_tool(mut sess: Session) -> str {
         sess.current_tool_output = "threads_query"
         return op_sql(r.sql, "[]")
     }
-    sess.phase = Phase.WaitToolHost
-    op_tool(tc.id, tc.name, raw_arg)
+    finish_tool_output(mut sess, "unknown tool: ${tc.name}")
+}
+
+priv fn rows_to_projected_messages(
+    rows_json: str,
+    tool_token_limit: u64,
+    user_token_limit: u64,
+) -> Vec<tardigrade.agent.Message> {
+    let parsed: Option<Vec<SqlEventRow>> = try {
+        Option.Some(std.json.decode<Vec<SqlEventRow>>(rows_json)?)
+    } catch { _ => Option.None }
+    let out: Vec<tardigrade.agent.Message> = Vec.new<tardigrade.agent.Message>()
+    let pending_ids: Vec<str> = Vec.new<str>()
+    let cpt: u64 = tardigrade.agent.DEFAULT_CHARS_PER_TOKEN
+    let strat = tardigrade.agent.ClipStrategy.HeadTail
+    if parsed is .Some(rows) {
+        for i in 0..rows.len() {
+            let seq: u64 = rows[i].seq
+            let ev_opt: Option<tardigrade.agent.Event> = try {
+                Option.Some(std.json.decode<tardigrade.agent.Event>(rows[i].payload)?)
+            } catch { _ => Option.None }
+            if ev_opt is .Some(ev) {
+                match ev {
+                    .MessageReceived { text } => {
+                        pending_ids = Vec.new<str>()
+                        let clipped = tardigrade.agent.clip_projected_text(text, user_token_limit, cpt, strat, Option.Some(seq))
+                        out.push(tardigrade.agent.Message.User { text: move clipped })
+                    },
+                    .UserPartsReceived { parts } => {
+                        pending_ids = Vec.new<str>()
+                        out.push(tardigrade.agent.Message.UserParts { parts: move parts })
+                    },
+                    .ModelReturned { text, tool_calls, reasoning, .. } => {
+                        pending_ids = Vec.new<str>()
+                        for j in 0..tool_calls.len() {
+                            pending_ids.push(tool_calls[j].id.clone())
+                        }
+                        out.push(tardigrade.agent.Message.Assistant {
+                            text: move text,
+                            tool_calls: move tool_calls,
+                            reasoning: move reasoning,
+                        })
+                    },
+                    .ToolReturned { call_id, output } => {
+                        let clipped = tardigrade.agent.clip_projected_text(output, tool_token_limit, cpt, strat, Option.Some(seq))
+                        out.push(tardigrade.agent.Message.Tool {
+                            call_id: move call_id,
+                            output: move clipped,
+                        })
+                    },
+                    .TurnCancelled => {
+                        for j in 0..pending_ids.len() {
+                            out.push(tardigrade.agent.Message.Tool {
+                                call_id: pending_ids[j].clone(),
+                                output: tardigrade.agent.DEFAULT_CANCELLED_TOOL_OUTPUT,
+                            })
+                        }
+                        pending_ids = Vec.new<str>()
+                    },
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn rows_to_event_records(rows_json: str) -> Vec<tardigrade.EventRecord> {
@@ -583,6 +676,14 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
         let .Some(req) = req_opt else {
             sess.phase = Phase.Done
             return op_respond(400, "{\"error\":\"invalid request\",\"kind\":\"invalid_request\"}")
+        }
+        if req.env is .Some(e) {
+            if e.OPENAI_MODEL != "" { sess.model = e.OPENAI_MODEL.clone() }
+            if e.OPENAI_BASE_URL != "" { sess.base_url = strip_trailing_slash(e.OPENAI_BASE_URL) }
+            if e.OPENAI_CONTEXT_WINDOW != "" {
+                let w: u64 = std.num.parse_u64(e.OPENAI_CONTEXT_WINDOW) ?? 0
+                if w > 0 { sess.context_window_tokens = w }
+            }
         }
         if req.model != "" { sess.model = req.model.clone() }
         if req.base_url != "" { sess.base_url = strip_trailing_slash(req.base_url) }
@@ -730,6 +831,66 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             sess.phase = Phase.WaitPersist
             build_persist_sql(rec, sess.cp.view_of())
         },
+        .WaitModelBufInfo => {
+            let expected_tag: str = "${sess.compacted_up_to}:${sess.tool_token_limit}:${sess.user_token_limit}"
+            if hr.tag != expected_tag {
+                sess.phase = Phase.WaitModelBufReset
+                return op_buf_reset("prompt", expected_tag)
+            }
+            let offset: u64 = sess.compacted_up_to + hr.count
+            sess.phase = Phase.WaitModelRows
+            op_sql(
+                "SELECT seq, port, name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT ? OFFSET ?",
+                "[$DEFAULT_HYDRATE_PAGE_SIZE,$offset]",
+            )
+        },
+        .WaitModelBufReset => {
+            sess.phase = Phase.WaitModelRows
+            op_sql(
+                "SELECT seq, port, name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT ? OFFSET ?",
+                "[$DEFAULT_HYDRATE_PAGE_SIZE,${sess.compacted_up_to}]",
+            )
+        },
+        .WaitModelRows => {
+            let msgs = rows_to_projected_messages(hr.rows_json, sess.tool_token_limit, sess.user_token_limit)
+            sess.hydrate_more = msgs.len() >= DEFAULT_HYDRATE_PAGE_SIZE
+            if msgs.len() == 0 {
+                sess.phase = Phase.WaitModelHttp
+                return op_fetch_prompt_buf(
+                    "${sess.base_url}/chat/completions",
+                    sess.model,
+                    DEFAULT_SYSTEM_PROMPT,
+                    sess.summary,
+                    "prompt",
+                    DEFAULT_TOOLS_JSON,
+                )
+            }
+            let chunks: Vec<str> = Vec.new<str>()
+            for i in 0..msgs.len() {
+                chunks.push(encode_openai_message(msgs[i].clone()))
+            }
+            sess.phase = Phase.WaitModelBufAppend
+            op_buf_append("prompt", chunks.view_of())
+        },
+        .WaitModelBufAppend => {
+            if sess.hydrate_more {
+                let next_offset: u64 = sess.compacted_up_to + hr.count
+                sess.phase = Phase.WaitModelRows
+                return op_sql(
+                    "SELECT seq, port, name, payload FROM events WHERE port = 'messages' ORDER BY seq ASC LIMIT ? OFFSET ?",
+                    "[$DEFAULT_HYDRATE_PAGE_SIZE,$next_offset]",
+                )
+            }
+            sess.phase = Phase.WaitModelHttp
+            op_fetch_prompt_buf(
+                "${sess.base_url}/chat/completions",
+                sess.model,
+                DEFAULT_SYSTEM_PROMPT,
+                sess.summary,
+                "prompt",
+                DEFAULT_TOOLS_JSON,
+            )
+        },
         .WaitModelHttp => {
             if hr.status < 200 || hr.status >= 300 {
                 return fail_http(mut sess, hr.status, hr.body)
@@ -802,7 +963,6 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             }
             finish_tool_output(mut sess, sess.current_tool_output.clone())
         },
-        .WaitToolHost => finish_tool_output(mut sess, hr.body),
         .WaitToolPersist => {
             if sess.tool_idx + 1 < sess.tool_eff_ports.len() {
                 sess.tool_idx = sess.tool_idx + 1
@@ -856,6 +1016,10 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str {
             op_respond(200, "{\"events\":$ev_count,\"messages\":${sess.history_json}}")
         },
         .WaitDeleteSql => {
+            sess.phase = Phase.WaitDeleteBuf
+            op_buf_reset("prompt", "")
+        },
+        .WaitDeleteBuf => {
             sess.phase = Phase.WaitDeleteAlarm
             op_alarm(Option.None)
         },
