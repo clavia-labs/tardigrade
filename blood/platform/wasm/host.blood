@@ -5,7 +5,7 @@ namespace tardigrade.wasm
 /// HostReply is the JSON payload returned by the dumb IO host after executing one HostIo syscall.
 @derive(std.Json)
 pub struct HostReply {
-    pub kind: str, // "sql" | "sql_err" | "buf" | "http" | "http_open" | "http_chunk" | "ok"
+    pub kind: str, // "sql" | "sql_err" | "buf" | "http" | "http_open" | "http_chunk" | "sandbox" | "aborted" | "ok"
     @std.Json(default: true) pub rows_json: str,
     @std.Json(default: true) pub status: u16,
     @std.Json(default: true) pub body: str,
@@ -163,6 +163,11 @@ pub fn sandbox(
     libs.push("]")
     let lj = std.json.encode(loader_env)
     "{\"op\":\"sandbox\",\"script\":$sj,\"input\":$ij,\"results\":$rj,\"libraries\":$libs,\"loader_env\":$lj}"
+}
+
+/// abort encodes an `abort` HostIo syscall to cancel other in-flight requests on this Durable Object.
+pub fn abort() -> str {
+    "{\"op\":\"abort\"}"
 }
 
 /// alarm encodes an `alarm` HostIo syscall.
