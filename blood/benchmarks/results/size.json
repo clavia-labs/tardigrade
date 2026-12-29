@@ -1,0 +1,25 @@
+{
+  "worker": {
+    "blood": {
+      "blood.mjs": [24656, 3879],
+      "tardigrade_agent.wasm": [176541, 51966]
+    },
+    "pi": {
+      "pi.mjs": [878191, 200423]
+    },
+    "tardie": {
+      "tardie.mjs": [2715308, 568899],
+      "sqlite3.wasm": [879084, 406582],
+      "callback-iiiii.wasm": [35, 51],
+      "callback-iiii.wasm": [34, 51],
+      "callback-iii.wasm": [33, 50],
+      "callback-iiiiii.wasm": [36, 51],
+      "callback-ii.wasm": [32, 49],
+      "callback-iiiij.wasm": [35, 52],
+      "callback-iij.wasm": [33, 50],
+      "callback-iiiiiii.wasm": [37, 51]
+    }
+  },
+  "units": ["bytes", "gzipBytes"],
+  "nativeAgentMacArm64": 5566905
+}
