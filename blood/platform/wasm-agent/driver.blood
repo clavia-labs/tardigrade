@@ -36,7 +36,7 @@ priv fn push_openai_tool_json(mut out: str, first: bool, name: str, description:
 priv fn build_openai_tools_json(custom: [tardigrade.agent.ToolDef]) -> str {
     let out: str = "["
     let first: bool = true
-    let tc = tardigrade.libraries.threads_contract()
+    let tc = tardigrade.libraries.threads()
     for i in 0..tc.methods.len() {
         let m = tc.methods[i]
         push_openai_tool_json(mut out, first, "threads_${m.name}", m.description, m.parameters_json)
@@ -223,27 +223,27 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
 }
 
 priv fn op_sql(sql: str, params_json: str) -> str {
-    tardigrade.wasm.op_sql(sql, params_json)
+    tardigrade.wasm.sql(sql, params_json)
 }
 
 priv fn op_sql_fts(sql: str, params_json: str) -> str {
-    tardigrade.wasm.op_sql_fts(sql, params_json)
+    tardigrade.wasm.sql_fts(sql, params_json)
 }
 
 priv fn op_buf_info(key: str) -> str {
-    tardigrade.wasm.op_buf_info(key)
+    tardigrade.wasm.buf_info(key)
 }
 
 priv fn op_buf_reset(key: str, tag: str) -> str {
-    tardigrade.wasm.op_buf_reset(key, tag)
+    tardigrade.wasm.buf_reset(key, tag)
 }
 
 priv fn op_buf_append(key: str, chunks: [str]) -> str {
-    tardigrade.wasm.op_buf_append(key, chunks)
+    tardigrade.wasm.buf_append(key, chunks)
 }
 
 priv fn op_fetch(url: str, body: str, bearer_env: str = "OPENAI_API_KEY") -> str {
-    tardigrade.wasm.op_fetch(url, body, bearer_env)
+    tardigrade.wasm.fetch(url, body, bearer_env)
 }
 
 priv fn op_fetch_io(
@@ -253,7 +253,7 @@ priv fn op_fetch_io(
     bearer_env: str,
     body: Option<str>,
 ) -> str {
-    tardigrade.wasm.op_fetch_io(method, url, headers_json, bearer_env, body)
+    tardigrade.wasm.fetch_io(method, url, headers_json, bearer_env, body)
 }
 
 priv fn op_fetch_prompt_buf(
@@ -281,11 +281,11 @@ priv fn op_fetch_prompt_buf(
 }
 
 priv fn op_alarm(at_ms: Option<u64>) -> str {
-    tardigrade.wasm.op_alarm(at_ms)
+    tardigrade.wasm.alarm(at_ms)
 }
 
 priv fn op_respond(status: u16, body: str) -> str {
-    tardigrade.wasm.op_respond(status, body)
+    tardigrade.wasm.respond(status, body)
 }
 
 priv fn strip_trailing_slash(s: str) -> str {
@@ -312,11 +312,11 @@ priv fn restore_session_graph(sess: Session) -> (tardigrade.Graph, tardigrade.ag
 }
 
 priv fn persist_events_sql(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
-    tardigrade.wasm.persist_events_sql(recs, cp)
+    tardigrade.wasm.persist_events(recs, cp)
 }
 
 priv fn build_persist_sql(rec: tardigrade.EventRecord, cp: [u8]) -> str {
-    tardigrade.wasm.persist_event_sql(rec, cp)
+    tardigrade.wasm.persist_event(rec, cp)
 }
 
 priv fn sync_graph_meta(g: tardigrade.Graph, handles: tardigrade.agent.Atoms, mut sess: Session) {
@@ -1070,7 +1070,7 @@ pub fn drive_agent_io(
     let sess: Session = tardigrade.wasm.unpack_session(sess_in, empty_session(program))
     let input_str: str = std.text.from_utf8(input_json.to_vec()) ?? "{}"
     let op_json: str = drive_step(mut sess, input_str)
-    tardigrade.wasm.pack_drive_wire(sess, op_json, mut out, mut needed)
+    tardigrade.wasm.pack_wire(sess, op_json, mut out, mut needed)
 }
 
 /// drive_agent advances the Wasm HostIo agent state machine using any pure `Tools` layer.
