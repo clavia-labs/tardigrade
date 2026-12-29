@@ -135,7 +135,7 @@ provide { tardigrade.services.MemoryEventLog } {
 
 ## 2. Using the built-in agent (`tardigrade.agent`)
 
-Define typed capabilities as actor-agnostic libraries in `tardigrade.libraries`, then adapt the `Catalog` into agent tools with `tardigrade.agent.tools(catalog)` or into a single sandboxed `execute` tool with `tardigrade.agent.code_mode(catalog)`.
+Define typed capabilities as actor-agnostic libraries in `tardigrade.libraries` (`Schema.object()` supports `req_str`, `opt_str`, `req_int`, `opt_int`, `req_num`, `opt_bool`, `req_raw`, `opt_raw`, and `finish()`), or include built-in contracts like `tardigrade.libraries.workspace()` and `tardigrade.libraries.threads()`. Then adapt the `Catalog` into agent tools with `tardigrade.agent.tools(catalog)` or into a single sandboxed `execute` tool with `tardigrade.agent.code_mode(catalog)`.
 
 ```rust
 @derive(std.Json)
@@ -206,7 +206,66 @@ bun run dev     # compiles actor/main.blood -> src/agent.wasm and starts local D
 bun run deploy  # compiles and deploys live to Cloudflare Workers
 ```
 
-Inside `actor/main.blood`, implement `tardigrade.wasm.IoHandler` so custom library methods can run pure compute (`IoStep.Done`) or yield host syscalls (`IoStep.Fetch`, `IoStep.Sql`), then export `@export("tdg_drive")` calling `tardigrade.wasm.agent.drive_agent_io(program, sess_in, input_json, mut out, mut needed)`.
+Inside `actor/package.blood`, depend on `tardigrade`, `tardigrade.agent`, `tardigrade.libraries`, `tardigrade.wasm`, and `tardigrade.wasm.agent` (all `caps: []`), and declare `ffi: Ffi { symbols: ["tdg_*"] }`.
+
+Inside `actor/main.blood` (starting with `namespace <pkg_name>`), implement `tardigrade.wasm.IoHandler` as a Blood `layer` (dispatched by `"<contract>.<method>"` name) and provide it around `tardigrade.wasm.agent.drive_agent_io`:
+
+```rust
+// IoStep variants:
+//   IoStep.Done  { output: str }
+//   IoStep.Sql   { sql: str, params_json: str = "[]", fts: bool = false }
+//   IoStep.Fetch { method: str = "GET", url: str, headers_json: str = "{}", bearer_env: str = "", body: Option<str> = Option.None }
+//
+// IoReply variants (passed to resume):
+//   IoReply.Sql      { rows_json: str }
+//   IoReply.SqlError { error: str }
+//   IoReply.Http     { status: u16, body: str }
+
+priv layer CustomIoHandler: tardigrade.wasm.IoHandler {
+    fn start(method: str, arg: str) -> tardigrade.wasm.IoStep {
+        if method == "calc.mul" {
+            let out: str = try {
+                tardigrade.libraries.handle<CalcReq, CalcResp>("calc", "mul", arg, |r: CalcReq| CalcResp { result: r.a * r.b })?
+            } catch {
+                err => "{\"error\":${std.json.encode("$err")}}"
+            }
+            return tardigrade.wasm.IoStep.Done { output: move out }
+        }
+        tardigrade.wasm.IoStep.Done { output: "{\"error\":\"unknown tool $method\"}" }
+    }
+
+    fn resume(method: str, _arg: str, reply: tardigrade.wasm.IoReply) -> str {
+        match reply {
+            .Sql { rows_json } => rows_json.clone(),
+            .SqlError { error } => "{\"error\":${std.json.encode(error)}}",
+            .Http { status, body } => "{\"status\":$status,\"body\":${std.json.encode(body)}}",
+        }
+    }
+}
+
+@export("tdg_drive")
+pub fn drive(sess_in: [u8], input_json: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let catalog = build_catalog()
+    let program = tardigrade.agent.Program {
+        system: "You are a helpful assistant.",
+        tools: tardigrade.agent.tools(catalog),
+    }
+    provide { CustomIoHandler } {
+        tardigrade.wasm.agent.drive_agent_io(program, sess_in, input_json, mut out, mut needed)
+    }
+}
+
+@export("tdg_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x5444_4731 {
+        let empty: [u8; 1] = [0u8]
+        let out: [u8; 1] = [0u8]
+        let needed: u64 = 0
+        let _ = drive(empty, empty, mut out, mut needed)
+    }
+    0x5444_4731
+}
+```
 
 Wrap the compiled Wasm module in a 5-line Worker (`src/index.ts`):
 
@@ -272,9 +331,10 @@ Use `tardigrade.workflow.cancel(mut actor)` to cancel an active workflow cleanly
 
 ### Step 1: Create a pure `caps: []` package
 
-Keep your actor package in its own directory (never inside the same directory as `node_modules/`, because Blood's package loader rejects symlinks). Register it in `blood/workspace.blood`.
+Keep your actor package in its own directory (never inside the same directory as `node_modules/`, because Blood's package loader rejects symlinks). Create `package.blood` and `main.blood` (starting with `namespace my_actor`), and register the directory in `blood/workspace.blood`.
 
 ```rust
+// package.blood
 Package {
     name: "my_actor"
     entry: "my_actor.root"
@@ -282,6 +342,10 @@ Package {
         Dep { name: "atoms", source: .Path { path: "../../atoms" }, caps: [] }
         Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
         Dep { name: "tardigrade.wasm", source: .Path { path: "../../platform/wasm" }, caps: [] }
+        // For Wasm agents, also add:
+        // Dep { name: "tardigrade.agent", source: .Path { path: "../../agent" }, caps: [] }
+        // Dep { name: "tardigrade.libraries", source: .Path { path: "../../libraries" }, caps: [] }
+        // Dep { name: "tardigrade.wasm.agent", source: .Path { path: "../../platform/wasm-agent" }, caps: [] }
     ]
     caps: []
     ffi: Ffi { symbols: ["tdg_*"] }
