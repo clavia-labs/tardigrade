@@ -314,6 +314,10 @@ priv enum Phase {
     WaitDeleteSql,
     WaitDeleteBuf,
     WaitDeleteAlarm,
+    WaitCancelAbort,
+    WaitCancelLoad,
+    WaitCancelPersist,
+    WaitCancelAlarm,
     WaitErrorAlarm,
     Done,
 }
@@ -1220,6 +1224,10 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
             sess.phase = Phase.WaitDeleteSql
             return op_sql("DELETE FROM events; DELETE FROM checkpoints;", "[]")
         }
+        if req.kind == "cancel" {
+            sess.phase = Phase.WaitCancelAbort
+            return tardigrade.wasm.abort()
+        }
         if req.kind == "history" {
             sess.phase = Phase.WaitHistoryRows
             return op_sql(
@@ -1260,6 +1268,14 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
     let .Some(hr) = reply_opt else {
         sess.phase = Phase.Done
         return op_respond(500, "{\"error\":\"invalid host reply\",\"kind\":\"internal\"}")
+    }
+    if hr.kind == "aborted" {
+        if sess.stream_opened {
+            sess.phase = Phase.WaitStreamClose
+            return tardigrade.wasm.stream_write("event: cancelled\ndata: {\"cancelled\":true}\n\n")
+        }
+        sess.phase = Phase.Done
+        return op_respond(499, "{\"error\":\"turn cancelled\",\"kind\":\"cancelled\"}")
     }
 
     match sess.phase {
@@ -1676,6 +1692,29 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.
         .WaitDeleteAlarm => {
             sess.phase = Phase.Done
             op_respond(200, "{\"ok\":true,\"cleared\":true}")
+        },
+        .WaitCancelAbort => {
+            sess.phase = Phase.WaitCancelLoad
+            op_sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
+        },
+        .WaitCancelLoad => {
+            let loaded_cp = tardigrade.wasm.decode_checkpoint_rows(hr.rows_json)
+            if loaded_cp.len() > 0 {
+                sess.cp = move loaded_cp
+            }
+            let (g, handles) = restore_session_graph(sess)
+            let rec = g.send(handles.messages, tardigrade.agent.Event.TurnCancelled)
+            sync_graph_meta(g, handles, mut sess)
+            sess.phase = Phase.WaitCancelPersist
+            build_persist_sql(rec, sess.cp.view_of())
+        },
+        .WaitCancelPersist => {
+            sess.phase = Phase.WaitCancelAlarm
+            op_alarm(Option.None)
+        },
+        .WaitCancelAlarm => {
+            sess.phase = Phase.Done
+            op_respond(200, "{\"ok\":true,\"cancelled\":true}")
         },
         .WaitErrorAlarm => {
             if sess.stream_opened {

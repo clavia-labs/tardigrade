@@ -63,6 +63,7 @@ export type HostIo =
 			libraries: string[];
 			loader_env?: string;
 	  }
+	| { op: "abort" }
 	| { op: "alarm"; at_ms: number | null }
 	| { op: "respond"; status: number; headers?: Record<string, string>; body: string };
 
@@ -106,6 +107,7 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 	protected maxIoSteps = DEFAULT_MAX_IO_STEPS;
 	protected maxStreamChunks = DEFAULT_MAX_STREAM_CHUNKS;
 	private ftsReady = false;
+	private inflight = new Set<AbortController>();
 	private bufs = new Map<string, { tag: string; chunks: Uint8Array[] }>();
 	private outCap = 131072;
 	private outPtr = 0;
@@ -272,6 +274,7 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 
 	private async runFetch(
 		io: Extract<HostIo, { op: "fetch" }>,
+		signal: AbortSignal,
 	): Promise<{ reply: string; reader?: ReadableStreamDefaultReader<Uint8Array> }> {
 		const headers: Record<string, string> = { ...io.headers };
 		if (io.bearer_env) {
@@ -314,10 +317,13 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 		try {
 			const resp = await fetch(io.url, {
 				method,
-				signal: AbortSignal.timeout(this.fetchTimeoutMs),
+				signal: AbortSignal.any([AbortSignal.timeout(this.fetchTimeoutMs), signal]),
 				headers,
 				...(body !== undefined ? { body } : {}),
 			});
+			if (signal.aborted) {
+				return { reply: JSON.stringify({ kind: "aborted" }) };
+			}
 			if (io.stream && resp.ok && resp.body) {
 				return {
 					reply: JSON.stringify({ kind: "http_open", status: resp.status }),
@@ -326,6 +332,9 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 			}
 			return { reply: JSON.stringify({ kind: "http", status: resp.status, body: await resp.text() }) };
 		} catch (err) {
+			if (signal.aborted) {
+				return { reply: JSON.stringify({ kind: "aborted" }) };
+			}
 			const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
 			return {
 				reply: JSON.stringify({
@@ -340,11 +349,27 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 	private async driveStep(
 		io: HostIo,
 		state: {
+			controller: AbortController;
 			reader: ReadableStreamDefaultReader<Uint8Array> | null;
 			streamDec: TextDecoder | null;
 			writer: WritableStreamDefaultWriter<Uint8Array> | null;
 		},
 	): Promise<string> {
+		if (io.op === "abort") {
+			for (const ac of this.inflight) {
+				if (ac !== state.controller) ac.abort();
+			}
+			return JSON.stringify({ kind: "ok" });
+		}
+		if (io.op === "stream_write") {
+			if (state.writer && io.chunk.length > 0) {
+				await state.writer.write(enc.encode(io.chunk));
+			}
+			return JSON.stringify({ kind: "ok" });
+		}
+		if (state.controller.signal.aborted) {
+			return JSON.stringify({ kind: "aborted" });
+		}
 		if (io.op === "sql") {
 			try {
 				const rows = this.execSql(io.sql, io.params ?? [], io.fts);
@@ -369,19 +394,34 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 				state.reader = null;
 				state.streamDec = null;
 			}
-			const res = await this.runFetch(io);
+			const res = await this.runFetch(io, state.controller.signal);
 			if (res.reader) {
 				state.reader = res.reader;
 				state.streamDec = new TextDecoder();
+				state.controller.signal.addEventListener(
+					"abort",
+					() => {
+						res.reader?.cancel().catch(() => {});
+					},
+					{ once: true },
+				);
 			}
 			return res.reply;
 		}
 		if (io.op === "fetch_read") {
+			if (state.controller.signal.aborted) {
+				return JSON.stringify({ kind: "aborted" });
+			}
 			if (!state.reader || !state.streamDec) {
 				return JSON.stringify({ kind: "http_chunk", body: "", done: true });
 			}
 			try {
 				const { value, done } = await state.reader.read();
+				if (state.controller.signal.aborted) {
+					state.reader = null;
+					state.streamDec = null;
+					return JSON.stringify({ kind: "aborted" });
+				}
 				if (done) {
 					const tail = state.streamDec.decode();
 					state.reader = null;
@@ -393,6 +433,9 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 			} catch (err) {
 				state.reader = null;
 				state.streamDec = null;
+				if (state.controller.signal.aborted) {
+					return JSON.stringify({ kind: "aborted" });
+				}
 				return JSON.stringify({
 					kind: "http_chunk",
 					body: "",
@@ -400,12 +443,6 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 					error: err instanceof Error ? err.message : String(err),
 				});
 			}
-		}
-		if (io.op === "stream_write") {
-			if (state.writer && io.chunk.length > 0) {
-				await state.writer.write(enc.encode(io.chunk));
-			}
-			return JSON.stringify({ kind: "ok" });
 		}
 		if (io.op === "sandbox") {
 			const runner = (this.constructor as typeof TardigradeDO).sandboxRunner;
@@ -455,84 +492,96 @@ export abstract class TardigradeDO<E extends Record<string, unknown> = Record<st
 			env: publicEnvOf(this.env),
 			...initialReq,
 		});
+		const controller = new AbortController();
+		this.inflight.add(controller);
+		let handedOff = false;
 		const state: {
+			controller: AbortController;
 			reader: ReadableStreamDefaultReader<Uint8Array> | null;
 			streamDec: TextDecoder | null;
 			writer: WritableStreamDefaultWriter<Uint8Array> | null;
-		} = { reader: null, streamDec: null, writer: null };
+		} = { controller, reader: null, streamDec: null, writer: null };
 
-		for (let step = 0; step < this.maxIoSteps; step++) {
-			const next = this.wasmDrive(session, input);
-			session = next.session;
-			const io = next.io;
+		try {
+			for (let step = 0; step < this.maxIoSteps; step++) {
+				const next = this.wasmDrive(session, input);
+				session = next.session;
+				const io = next.io;
 
-			if (io.op === "respond") {
-				return new Response(io.body, {
-					status: io.status,
-					headers: {
-						"content-type": "application/json",
-						"x-wasm-memory-bytes": String(this.ex.memory.buffer.byteLength),
-						...io.headers,
-					},
-				});
-			}
-			if (io.op === "stream_open") {
-				const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-				state.writer = writable.getWriter();
-				const response = new Response(readable, {
-					status: io.status,
-					headers: {
-						"x-wasm-memory-bytes": String(this.ex.memory.buffer.byteLength),
-						...io.headers,
-					},
-				});
-				const pump = async () => {
-					let curSession = session;
-					let curInput = JSON.stringify({ kind: "ok" });
-					let ioSteps = step + 1;
-					let streamChunks = 0;
-					try {
-						while (ioSteps < this.maxIoSteps && streamChunks < this.maxStreamChunks) {
-							const n = this.wasmDrive(curSession, curInput);
-							curSession = n.session;
-							const op = n.io;
-							if (op.op === "stream_close") break;
-							if (op.op === "respond") {
-								if (state.writer && op.body.length > 0) {
-									await state.writer.write(enc.encode(op.body));
+				if (io.op === "respond") {
+					return new Response(io.body, {
+						status: io.status,
+						headers: {
+							"content-type": "application/json",
+							"x-wasm-memory-bytes": String(this.ex.memory.buffer.byteLength),
+							...io.headers,
+						},
+					});
+				}
+				if (io.op === "stream_open") {
+					const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+					state.writer = writable.getWriter();
+					const response = new Response(readable, {
+						status: io.status,
+						headers: {
+							"x-wasm-memory-bytes": String(this.ex.memory.buffer.byteLength),
+							...io.headers,
+						},
+					});
+					handedOff = true;
+					const pump = async () => {
+						let curSession = session;
+						let curInput = JSON.stringify({ kind: "ok" });
+						let ioSteps = step + 1;
+						let streamChunks = 0;
+						try {
+							while (ioSteps < this.maxIoSteps && streamChunks < this.maxStreamChunks) {
+								const n = this.wasmDrive(curSession, curInput);
+								curSession = n.session;
+								const op = n.io;
+								if (op.op === "stream_close") break;
+								if (op.op === "respond") {
+									if (state.writer && op.body.length > 0) {
+										await state.writer.write(enc.encode(op.body));
+									}
+									break;
 								}
-								break;
+								if (op.op === "fetch_read" || op.op === "stream_write") {
+									streamChunks += 1;
+								} else {
+									ioSteps += 1;
+								}
+								curInput = await this.driveStep(op, state);
 							}
-							if (op.op === "fetch_read" || op.op === "stream_write") {
-								streamChunks += 1;
-							} else {
-								ioSteps += 1;
+						} finally {
+							this.inflight.delete(controller);
+							if (state.reader) {
+								try {
+									await state.reader.cancel();
+								} catch {
+									// ignore cancel errors
+								}
 							}
-							curInput = await this.driveStep(op, state);
+							if (state.writer) {
+								try {
+									await state.writer.close();
+								} catch {
+									// ignore close errors
+								}
+							}
 						}
-					} finally {
-						if (state.reader) {
-							try {
-								await state.reader.cancel();
-							} catch {
-								// ignore cancel errors
-							}
-						}
-						if (state.writer) {
-							try {
-								await state.writer.close();
-							} catch {
-								// ignore close errors
-							}
-						}
-					}
-				};
-				this.ctx.waitUntil(pump());
-				return response;
+					};
+					this.ctx.waitUntil(pump());
+					return response;
+				}
+				input = await this.driveStep(io, state);
 			}
-			input = await this.driveStep(io, state);
+			return Response.json({ error: "host io limit exceeded", kind: "internal" }, { status: 500 });
+		} finally {
+			if (!handedOff) {
+				this.inflight.delete(controller);
+			}
 		}
-		return Response.json({ error: "host io limit exceeded", kind: "internal" }, { status: 500 });
 	}
 
 	async call<T = unknown>(kind: string, payload: Record<string, unknown> = {}): Promise<T> {
