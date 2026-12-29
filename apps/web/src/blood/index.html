@@ -69,8 +69,7 @@
     <script type="module" src="/blood/setup.js"></script>
     <div id="benchmarks">
       <p class="section-intro">
-        We benchmarked a durable agent built with Tardigrade in Blood.
-        <a href="https://github.com/clavia-labs/tardigrade/tree/main/blood/benchmarks">Methodology and results ↗</a>
+        <a href="https://github.com/clavia-labs/tardigrade/tree/main/blood/benchmarks">We <span>benchmarked</span> a durable agent built with Tardigrade in Blood.</a>
       </p>
       <template id="bench-tabs">
         <div
@@ -86,30 +85,6 @@
         <aside>
           <h2 id="bench-title">Stupidly fast.</h2>
           <p class="takeaway" id="takeaway" aria-live="polite"></p>
-          <details>
-            <summary>run details</summary>
-            <p>
-              1 million tokens of history across 200 turns. We counted the
-              normalized messages with o200k_base, excluding the system prompt
-              and tool definitions. No compaction ran.
-            </p>
-            <p>
-              Each workerd Durable Object ran 10 measured turns with a scripted
-              model and 8 tool calls per turn. Cold includes opening the actor
-              and its first turn. Warm is the median of the next 9 turns.
-            </p>
-            <p>
-              Isolate memory measures V8 heap plus Wasm linear memory via
-              workerd's inspector after every turn. The memory summaries use
-              turn 210.
-            </p>
-            <p>
-              Medians across 6 runs. We used pi-durable 1.12.0 and tardie
-              0.61.0. For TS, we set both the message limit and the watchdog
-              attempt limit to 1,200.
-              <a href="/blood/million.json">Raw results</a>
-            </p>
-          </details>
         </aside>
         <div class="results">
           <div class="comparison columns">

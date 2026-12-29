@@ -301,16 +301,16 @@ details p {
 }
 .setup span,
 .prompt a,
-.section-intro a {
+.section-intro a span {
   color: var(--red);
 }
 .prompt a:hover,
-.section-intro a:hover {
+.section-intro a:hover span {
   text-decoration: underline;
   text-underline-offset: 0.2em;
 }
 .section-intro a {
-  display: inline-block;
+  color: inherit;
 }
 .prompt {
   font-size: min(1em, 15px);
