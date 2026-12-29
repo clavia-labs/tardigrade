@@ -1,4 +1,4 @@
-namespace tardigrade.wasm
+namespace tardigrade.wasm.agent
 
 // Pure caps:[] OpenAI Chat Completions JSON codec and error classifier for Wasm.
 

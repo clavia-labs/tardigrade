@@ -1,0 +1,264 @@
+namespace tardigrade.wasm
+
+// Actor-agnostic HostIo SDK for caps:[] Blood Wasm actors running on TardigradeDO.
+
+/// HostReply is the JSON payload returned by the dumb IO host after executing one HostIo syscall.
+@derive(std.Json)
+pub struct HostReply {
+    pub kind: str, // "sql" | "sql_err" | "buf" | "http" | "ok"
+    @std.Json(default: true) pub rows_json: str,
+    @std.Json(default: true) pub status: u16,
+    @std.Json(default: true) pub body: str,
+    @std.Json(default: true) pub error: str,
+    @std.Json(default: true) pub tag: str,
+    @std.Json(default: true) pub count: u64,
+}
+
+/// SqlEventRow decodes one row from the Durable Object `events` table.
+@derive(std.Json)
+pub struct SqlEventRow {
+    @std.Json(default: true) pub seq: u64,
+    @std.Json(default: true) pub port: str,
+    @std.Json(default: true) pub name: str,
+    @std.Json(default: true) pub payload: str,
+}
+
+/// SqlCheckpointRow decodes one row from the Durable Object `checkpoints` table.
+@derive(std.Json)
+pub struct SqlCheckpointRow {
+    @std.Json(default: true) pub payload: str,
+}
+
+/// SqlCountRow decodes a `SELECT COUNT(*) AS c` result row.
+@derive(std.Json)
+pub struct SqlCountRow {
+    @std.Json(default: true) pub c: u64,
+}
+
+/// op_sql encodes a `sql` HostIo syscall.
+pub fn op_sql(sql: str, params_json: str = "[]") -> str {
+    let sql_j = std.json.encode(sql)
+    "{\"op\":\"sql\",\"sql\":$sql_j,\"params\":$params_json}"
+}
+
+/// op_sql_fts encodes a `sql` HostIo syscall that ensures the lazy FTS5 index exists first.
+pub fn op_sql_fts(sql: str, params_json: str = "[]") -> str {
+    let sql_j = std.json.encode(sql)
+    "{\"op\":\"sql\",\"fts\":true,\"sql\":$sql_j,\"params\":$params_json}"
+}
+
+/// op_load_checkpoint encodes the `sql` syscall to fetch the latest durable checkpoint.
+pub fn op_load_checkpoint() -> str {
+    op_sql("SELECT payload FROM checkpoints WHERE id = 1", "[]")
+}
+
+/// op_buf_info encodes a `buf_info` HostIo syscall.
+pub fn op_buf_info(key: str) -> str {
+    let kj = std.json.encode(key)
+    "{\"op\":\"buf_info\",\"key\":$kj}"
+}
+
+/// op_buf_reset encodes a `buf_reset` HostIo syscall.
+pub fn op_buf_reset(key: str, tag: str) -> str {
+    let kj = std.json.encode(key)
+    let tj = std.json.encode(tag)
+    "{\"op\":\"buf_reset\",\"key\":$kj,\"tag\":$tj}"
+}
+
+/// op_buf_append encodes a `buf_append` HostIo syscall.
+pub fn op_buf_append(key: str, chunks: [str]) -> str {
+    let kj = std.json.encode(key)
+    let out: str = "{\"op\":\"buf_append\",\"key\":$kj,\"chunks\":["
+    for i in 0..chunks.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(chunks[i]))
+    }
+    out.push("]}")
+    out
+}
+
+/// op_fetch encodes a POST `fetch` HostIo syscall with bearer auth from `bearer_env`.
+pub fn op_fetch(url: str, body: str, bearer_env: str = "") -> str {
+    let url_j = std.json.encode(url)
+    let body_j = std.json.encode(body)
+    if bearer_env != "" {
+        let auth_j = std.json.encode(bearer_env)
+        "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":$auth_j,\"body\":$body_j}"
+    } else {
+        "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"body\":$body_j}"
+    }
+}
+
+/// op_fetch_io encodes a general `fetch` HostIo syscall (method, headers, optional bearer_env and body).
+pub fn op_fetch_io(
+    method: str,
+    url: str,
+    headers_json: str = "{}",
+    bearer_env: str = "",
+    body: Option<str> = Option.None,
+) -> str {
+    let m_j = std.json.encode(if method == "" { "GET" } else { method.clone() })
+    let u_j = std.json.encode(url)
+    let h_j: str = if headers_json == "" { "{}" } else { headers_json.clone() }
+    let out: str = "{\"op\":\"fetch\",\"method\":$m_j,\"url\":$u_j,\"headers\":$h_j"
+    if bearer_env != "" {
+        let a_j = std.json.encode(bearer_env)
+        out.push(",\"bearer_env\":$a_j")
+    }
+    if body is .Some(b) {
+        let b_j = std.json.encode(b)
+        out.push(",\"body\":$b_j")
+    }
+    out.push("}")
+    out
+}
+
+/// op_alarm encodes an `alarm` HostIo syscall.
+pub fn op_alarm(at_ms: Option<u64>) -> str {
+    match at_ms {
+        .Some(ms) => "{\"op\":\"alarm\",\"at_ms\":$ms}",
+        .None => "{\"op\":\"alarm\",\"at_ms\":null}",
+    }
+}
+
+/// op_respond encodes a terminal `respond` HostIo syscall.
+pub fn op_respond(status: u16, body: str) -> str {
+    let body_j = std.json.encode(body)
+    "{\"op\":\"respond\",\"status\":$status,\"body\":$body_j}"
+}
+
+/// decode_checkpoint_bytes decodes packed Checkpoint bytes into a `tardigrade.Checkpoint`.
+pub fn decode_checkpoint_bytes(cp_in: [u8]) -> Option<tardigrade.Checkpoint> {
+    if cp_in.len() == 0 {
+        return Option.None
+    }
+    try {
+        let r: bind.Reader = bind.reader(cp_in)?
+        Option.Some(bind.Pack.unpack(cp_in, mut r)?)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+}
+
+/// decode_checkpoint_rows decodes base64 checkpoint bytes from `SELECT payload FROM checkpoints WHERE id = 1`.
+pub fn decode_checkpoint_rows(rows_json: str) -> buf<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    let rows_opt: Option<Vec<SqlCheckpointRow>> = try {
+        Option.Some(std.json.decode<Vec<SqlCheckpointRow>>(rows_json)?)
+    } catch { _ => Option.None }
+    if rows_opt is .Some(rows) {
+        if rows.len() > 0 && rows[0].payload != "" {
+            let b: buf<u8> = std.buf.new<u8>()
+            let ok: bool = try {
+                let _ = std.enc.base64_decode(
+                    std.bytes.of_str(rows[0].payload).view_of(),
+                    std.enc.Base64.Standard,
+                    mut b,
+                )?
+                true
+            } catch { _ => false }
+            if ok {
+                out = move b
+            }
+        }
+    }
+    out
+}
+
+/// pack_checkpoint packs a Graph's current Checkpoint into a byte buffer.
+pub fn pack_checkpoint(g: tardigrade.Graph) -> buf<u8> {
+    let cp_bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(g.checkpoint(), mut cp_bytes)
+    cp_bytes
+}
+
+/// persist_events_sql encodes an atomic multi-statement SQLite transaction inserting `recs` and checkpoint `cp`.
+pub fn persist_events_sql(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
+    let sql: str = ""
+    let params: str = "["
+    let first_param: bool = true
+    for i in 0..recs.len() {
+        let rec = recs[i]
+        if i > 0 { sql.push("; ") }
+        if !first_param { params.push(",") }
+        first_param = false
+        let p_port = std.json.encode(rec.port)
+        let p_name = std.json.encode(rec.name)
+        let p_pay = std.json.encode(rec.payload)
+        match rec.settles {
+            .Some(pos) => {
+                let p_atom = std.json.encode(pos.atom)
+                let p_sport = std.json.encode(pos.port)
+                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)")
+                params.push("$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport")
+            },
+            .None => {
+                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL)")
+                params.push("$p_port,$p_name,$p_pay")
+            },
+        }
+    }
+    if recs.len() > 0 { sql.push("; ") }
+    sql.push("INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)")
+    if !first_param { params.push(",") }
+    let cp_b64: str = std.enc.base64_str(cp, std.enc.Base64.Standard)
+    let p_cp = std.json.encode(cp_b64)
+    params.push("$p_cp]")
+    op_sql(sql, params)
+}
+
+/// persist_event_sql encodes an atomic SQLite transaction inserting one EventRecord and checkpoint `cp`.
+pub fn persist_event_sql(rec: tardigrade.EventRecord, cp: [u8]) -> str {
+    let recs: Vec<tardigrade.EventRecord> = [rec.clone()]
+    persist_events_sql(recs.view_of(), cp)
+}
+
+/// unpack_session decodes a `bind.Pack` session byte slice or returns `fallback` when empty/invalid.
+pub fn unpack_session<S: bind.Pack>(sess_in: [u8], move fallback: S) -> S {
+    if sess_in.len() == 0 {
+        return move fallback
+    }
+    let s_opt: Option<S> = try {
+        let r: bind.Reader = bind.reader(sess_in)?
+        Option.Some(bind.Pack.unpack(sess_in, mut r)?)
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
+    }
+    match move s_opt {
+        .Some(s) => move s,
+        .None => move fallback,
+    }
+}
+
+priv fn push_u32_le(mut out: buf<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn push_bytes_lp(mut out: buf<u8>, bytes: [u8]) {
+    push_u32_le(mut out, bytes.len().to_u32())
+    for i in 0..bytes.len() { out.push(bytes[i]) }
+}
+
+/// pack_drive_wire packs `[next_session_bytes: lp][op_json: lp]` into `out`, returning 0 or -1 with `needed`.
+pub fn pack_drive_wire<S: bind.Pack>(
+    sess: S,
+    op_json: str,
+    mut out: [u8],
+    mut needed: u64,
+) -> i32 {
+    let next_sess_bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(sess, mut next_sess_bytes)
+
+    let wire: buf<u8> = std.buf.new<u8>()
+    push_bytes_lp(mut wire, next_sess_bytes.view_of())
+    let op_bytes: Vec<u8> = std.bytes.of_str(op_json)
+    push_bytes_lp(mut wire, op_bytes.view_of())
+
+    needed = wire.len()
+    if out.len() < wire.len() { return -1 }
+    for i in 0..wire.len() { out[i] = wire[i] }
+    0
+}

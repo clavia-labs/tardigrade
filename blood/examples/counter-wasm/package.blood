@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "atoms", source: .Path { path: "../../atoms" }, caps: [] }
         Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
+        Dep { name: "tardigrade.wasm", source: .Path { path: "../../platform/wasm" }, caps: [] }
     ]
     caps: []
     ffi: Ffi { symbols: ["tdg_*"] }

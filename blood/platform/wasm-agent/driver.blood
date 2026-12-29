@@ -1,4 +1,4 @@
-namespace tardigrade.wasm
+namespace tardigrade.wasm.agent
 
 // Wasm-native HostIo state machine for Tardigrade Durable Objects.
 // Blood Wasm owns the reactive agent Graph, OpenAI codec, projection clipping,
@@ -82,35 +82,6 @@ priv struct DriveReq {
     @std.Json(default: true) pub compact_to_percent: Option<u64>,
     @std.Json(default: true) pub tool_output_token_limit: u64,
     @std.Json(default: true) pub user_message_token_limit: u64,
-}
-
-@derive(std.Json)
-priv struct HostReply {
-    pub kind: str, // "sql" | "sql_err" | "buf" | "http" | "ok"
-    @std.Json(default: true) pub rows_json: str,
-    @std.Json(default: true) pub status: u16,
-    @std.Json(default: true) pub body: str,
-    @std.Json(default: true) pub error: str,
-    @std.Json(default: true) pub tag: str,
-    @std.Json(default: true) pub count: u64,
-}
-
-@derive(std.Json)
-priv struct SqlEventRow {
-    @std.Json(default: true) pub seq: u64,
-    @std.Json(default: true) pub port: str,
-    @std.Json(default: true) pub name: str,
-    @std.Json(default: true) pub payload: str,
-}
-
-@derive(std.Json)
-priv struct SqlCheckpointRow {
-    @std.Json(default: true) pub payload: str,
-}
-
-@derive(std.Json)
-priv struct SqlCountRow {
-    @std.Json(default: true) pub c: u64,
 }
 
 @derive(std.Json)
@@ -252,42 +223,27 @@ priv fn empty_session(program: tardigrade.agent.Program) -> Session {
 }
 
 priv fn op_sql(sql: str, params_json: str) -> str {
-    let sql_j = std.json.encode(sql)
-    "{\"op\":\"sql\",\"sql\":$sql_j,\"params\":$params_json}"
+    tardigrade.wasm.op_sql(sql, params_json)
 }
 
 priv fn op_sql_fts(sql: str, params_json: str) -> str {
-    let sql_j = std.json.encode(sql)
-    "{\"op\":\"sql\",\"fts\":true,\"sql\":$sql_j,\"params\":$params_json}"
+    tardigrade.wasm.op_sql_fts(sql, params_json)
 }
 
 priv fn op_buf_info(key: str) -> str {
-    let kj = std.json.encode(key)
-    "{\"op\":\"buf_info\",\"key\":$kj}"
+    tardigrade.wasm.op_buf_info(key)
 }
 
 priv fn op_buf_reset(key: str, tag: str) -> str {
-    let kj = std.json.encode(key)
-    let tj = std.json.encode(tag)
-    "{\"op\":\"buf_reset\",\"key\":$kj,\"tag\":$tj}"
+    tardigrade.wasm.op_buf_reset(key, tag)
 }
 
 priv fn op_buf_append(key: str, chunks: [str]) -> str {
-    let kj = std.json.encode(key)
-    let out: str = "{\"op\":\"buf_append\",\"key\":$kj,\"chunks\":["
-    for i in 0..chunks.len() {
-        if i > 0 { out.push(",") }
-        out.push(std.json.encode(chunks[i]))
-    }
-    out.push("]}")
-    out
+    tardigrade.wasm.op_buf_append(key, chunks)
 }
 
 priv fn op_fetch(url: str, body: str, bearer_env: str = "OPENAI_API_KEY") -> str {
-    let url_j = std.json.encode(url)
-    let body_j = std.json.encode(body)
-    let auth_j = std.json.encode(bearer_env)
-    "{\"op\":\"fetch\",\"method\":\"POST\",\"url\":$url_j,\"bearer_env\":$auth_j,\"body\":$body_j}"
+    tardigrade.wasm.op_fetch(url, body, bearer_env)
 }
 
 priv fn op_fetch_io(
@@ -297,20 +253,7 @@ priv fn op_fetch_io(
     bearer_env: str,
     body: Option<str>,
 ) -> str {
-    let m_j = std.json.encode(if method == "" { "GET" } else { method.clone() })
-    let u_j = std.json.encode(url)
-    let h_j: str = if headers_json == "" { "{}" } else { headers_json.clone() }
-    let out: str = "{\"op\":\"fetch\",\"method\":$m_j,\"url\":$u_j,\"headers\":$h_j"
-    if bearer_env != "" {
-        let a_j = std.json.encode(bearer_env)
-        out.push(",\"bearer_env\":$a_j")
-    }
-    if body is .Some(b) {
-        let b_j = std.json.encode(b)
-        out.push(",\"body\":$b_j")
-    }
-    out.push("}")
-    out
+    tardigrade.wasm.op_fetch_io(method, url, headers_json, bearer_env, body)
 }
 
 priv fn op_fetch_prompt_buf(
@@ -338,15 +281,11 @@ priv fn op_fetch_prompt_buf(
 }
 
 priv fn op_alarm(at_ms: Option<u64>) -> str {
-    match at_ms {
-        .Some(ms) => "{\"op\":\"alarm\",\"at_ms\":$ms}",
-        .None => "{\"op\":\"alarm\",\"at_ms\":null}",
-    }
+    tardigrade.wasm.op_alarm(at_ms)
 }
 
 priv fn op_respond(status: u16, body: str) -> str {
-    let body_j = std.json.encode(body)
-    "{\"op\":\"respond\",\"status\":$status,\"body\":$body_j}"
+    tardigrade.wasm.op_respond(status, body)
 }
 
 priv fn strip_trailing_slash(s: str) -> str {
@@ -358,46 +297,26 @@ priv fn strip_trailing_slash(s: str) -> str {
 }
 
 priv fn restore_session_graph(sess: Session) -> (tardigrade.Graph, tardigrade.agent.Atoms) {
-    restore_graph(sess.cp.view_of(), sess.system, sess.compact_at_percent, sess.compact_to_percent)
+    let g: tardigrade.Graph = tardigrade.Graph.new()
+    let handles: tardigrade.agent.Atoms = tardigrade.agent.build_agent(mut g, tardigrade.agent.Program {
+        system: sess.system.clone(),
+        compaction: tardigrade.agent.Compaction {
+            compact_at_percent: sess.compact_at_percent,
+            compact_to_percent: sess.compact_to_percent,
+        },
+    })
+    if tardigrade.wasm.decode_checkpoint_bytes(sess.cp.view_of()) is .Some(cp) {
+        let _ = g.restore(cp)
+    }
+    (move g, handles)
 }
 
 priv fn persist_events_sql(recs: [tardigrade.EventRecord], cp: [u8]) -> str {
-    let sql: str = ""
-    let params: str = "["
-    let first_param: bool = true
-    for i in 0..recs.len() {
-        let rec = recs[i]
-        if i > 0 { sql.push("; ") }
-        if !first_param { params.push(",") }
-        first_param = false
-        let p_port = std.json.encode(rec.port)
-        let p_name = std.json.encode(rec.name)
-        let p_pay = std.json.encode(rec.payload)
-        match rec.settles {
-            .Some(pos) => {
-                let p_atom = std.json.encode(pos.atom)
-                let p_sport = std.json.encode(pos.port)
-                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, ?, ?, ?)")
-                params.push("$p_port,$p_name,$p_pay,${pos.seq},$p_atom,$p_sport")
-            },
-            .None => {
-                sql.push("INSERT INTO events (port, name, payload, settle_seq, settle_atom, settle_port) VALUES (?, ?, ?, NULL, NULL, NULL)")
-                params.push("$p_port,$p_name,$p_pay")
-            },
-        }
-    }
-    if recs.len() > 0 { sql.push("; ") }
-    sql.push("INSERT OR REPLACE INTO checkpoints (id, payload) VALUES (1, ?)")
-    if !first_param { params.push(",") }
-    let cp_b64: str = std.enc.base64_str(cp, std.enc.Base64.Standard)
-    let p_cp = std.json.encode(cp_b64)
-    params.push("$p_cp]")
-    op_sql(sql, params)
+    tardigrade.wasm.persist_events_sql(recs, cp)
 }
 
 priv fn build_persist_sql(rec: tardigrade.EventRecord, cp: [u8]) -> str {
-    let recs: Vec<tardigrade.EventRecord> = [rec.clone()]
-    persist_events_sql(recs.view_of(), cp)
+    tardigrade.wasm.persist_event_sql(rec, cp)
 }
 
 priv fn sync_graph_meta(g: tardigrade.Graph, handles: tardigrade.agent.Atoms, mut sess: Session) {
@@ -444,7 +363,7 @@ priv fn sync_graph_meta(g: tardigrade.Graph, handles: tardigrade.agent.Atoms, mu
     }
 }
 
-priv fn advance_loop(mut sess: Session) -> str needs { IoHandler } {
+priv fn advance_loop(mut sess: Session) -> str needs { tardigrade.wasm.IoHandler } {
     if sess.active_eff_tag == "" || sess.rounds >= DEFAULT_MAX_ROUNDS {
         sess.phase = Phase.WaitFinalAlarm
         let alarm_at: Option<u64> = if sess.active_eff_tag != "" {
@@ -535,7 +454,7 @@ priv fn is_readonly_sql(sql: str) -> bool {
     false
 }
 
-priv fn dispatch_current_tool(mut sess: Session) -> str needs { IoHandler } {
+priv fn dispatch_current_tool(mut sess: Session) -> str needs { tardigrade.wasm.IoHandler } {
     let port: str = sess.tool_eff_ports[sess.tool_idx].clone()
     let tc = find_tool_call(sess, port)
     let raw_arg: str = if tc.arg == "" { "{}" } else { tc.arg.clone() }
@@ -632,7 +551,7 @@ priv fn dispatch_current_tool(mut sess: Session) -> str needs { IoHandler } {
         return op_sql(r.sql, "[]")
     }
     let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), tc.name)
-    match IoHandler.start(resolved_name, raw_arg) {
+    match tardigrade.wasm.IoHandler.start(resolved_name, raw_arg) {
         .Done { output } => finish_tool_output(mut sess, output),
         .Sql { sql, params_json, fts } => {
             sess.phase = Phase.WaitCustomToolIo
@@ -650,8 +569,8 @@ priv fn rows_to_projected_messages(
     tool_token_limit: u64,
     user_token_limit: u64,
 ) -> Vec<tardigrade.agent.Message> {
-    let parsed: Option<Vec<SqlEventRow>> = try {
-        Option.Some(std.json.decode<Vec<SqlEventRow>>(rows_json)?)
+    let parsed: Option<Vec<tardigrade.wasm.SqlEventRow>> = try {
+        Option.Some(std.json.decode<Vec<tardigrade.wasm.SqlEventRow>>(rows_json)?)
     } catch { _ => Option.None }
     let out: Vec<tardigrade.agent.Message> = Vec.new<tardigrade.agent.Message>()
     let pending_ids: Vec<str> = Vec.new<str>()
@@ -709,8 +628,8 @@ priv fn rows_to_projected_messages(
 }
 
 priv fn rows_to_event_records(rows_json: str) -> Vec<tardigrade.EventRecord> {
-    let parsed: Option<Vec<SqlEventRow>> = try {
-        Option.Some(std.json.decode<Vec<SqlEventRow>>(rows_json)?)
+    let parsed: Option<Vec<tardigrade.wasm.SqlEventRow>> = try {
+        Option.Some(std.json.decode<Vec<tardigrade.wasm.SqlEventRow>>(rows_json)?)
     } catch { _ => Option.None }
     let out: Vec<tardigrade.EventRecord> = Vec.new<tardigrade.EventRecord>()
     if parsed is .Some(rows) {
@@ -752,7 +671,7 @@ priv fn format_executed_tools(tools: [ExecutedTool]) -> str {
     out
 }
 
-priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler } {
+priv fn drive_step(mut sess: Session, input_str: str) -> str needs { tardigrade.wasm.IoHandler } {
     if sess.phase == Phase.LoadCheckpoint && sess.text == "" && !sess.is_alarm {
         // Initial request entry
         let req_opt: Option<DriveReq> = try {
@@ -810,8 +729,8 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler }
         return op_respond(404, "{\"error\":\"not found\"}")
     }
 
-    let reply_opt: Option<HostReply> = try {
-        Option.Some(std.json.decode<HostReply>(input_str)?)
+    let reply_opt: Option<tardigrade.wasm.HostReply> = try {
+        Option.Some(std.json.decode<tardigrade.wasm.HostReply>(input_str)?)
     } catch { _ => Option.None }
     let .Some(hr) = reply_opt else {
         sess.phase = Phase.Done
@@ -820,24 +739,9 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler }
 
     match sess.phase {
         .LoadCheckpoint => {
-            let cp_rows: Option<Vec<SqlCheckpointRow>> = try {
-                Option.Some(std.json.decode<Vec<SqlCheckpointRow>>(hr.rows_json)?)
-            } catch { _ => Option.None }
-            if cp_rows is .Some(rows) {
-                if rows.len() > 0 && rows[0].payload != "" {
-                    let b: buf<u8> = std.buf.new<u8>()
-                    let ok: bool = try {
-                        let _ = std.enc.base64_decode(
-                            std.bytes.of_str(rows[0].payload).view_of(),
-                            std.enc.Base64.Standard,
-                            mut b,
-                        )?
-                        true
-                    } catch { _ => false }
-                    if ok {
-                        sess.cp = move b
-                    }
-                }
+            let loaded_cp = tardigrade.wasm.decode_checkpoint_rows(hr.rows_json)
+            if loaded_cp.len() > 0 {
+                sess.cp = move loaded_cp
             }
             let (g, handles) = restore_session_graph(sess)
             let live_model = tardigrade.agent.ModelInfo {
@@ -1053,14 +957,14 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler }
             let tc = find_tool_call(sess, port)
             let resolved_name: str = resolve_custom_tool_name(sess.custom_tools.view_of(), tc.name)
             let raw_arg: str = if tc.arg == "" { "{}" } else { tc.arg.clone() }
-            let reply: IoReply = if hr.kind == "sql_err" {
-                IoReply.SqlError { error: hr.error.clone() }
+            let reply: tardigrade.wasm.IoReply = if hr.kind == "sql_err" {
+                tardigrade.wasm.IoReply.SqlError { error: hr.error.clone() }
             } else if hr.kind == "sql" {
-                IoReply.Sql { rows_json: hr.rows_json.clone() }
+                tardigrade.wasm.IoReply.Sql { rows_json: hr.rows_json.clone() }
             } else {
-                IoReply.Http { status: hr.status, body: hr.body.clone() }
+                tardigrade.wasm.IoReply.Http { status: hr.status, body: hr.body.clone() }
             }
-            let output: str = IoHandler.resume(resolved_name, raw_arg, reply)
+            let output: str = tardigrade.wasm.IoHandler.resume(resolved_name, raw_arg, reply)
             finish_tool_output(mut sess, output)
         },
         .WaitToolPersist => {
@@ -1075,8 +979,8 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler }
             op_sql("SELECT COUNT(*) AS c FROM events", "[]")
         },
         .WaitFinalCount => {
-            let count_opt: Option<Vec<SqlCountRow>> = try {
-                Option.Some(std.json.decode<Vec<SqlCountRow>>(hr.rows_json)?)
+            let count_opt: Option<Vec<tardigrade.wasm.SqlCountRow>> = try {
+                Option.Some(std.json.decode<Vec<tardigrade.wasm.SqlCountRow>>(hr.rows_json)?)
             } catch { _ => Option.None }
             let ev_count: u64 = match count_opt {
                 .Some(r) => if r.len() > 0 { r[0].c } else { 0 },
@@ -1105,8 +1009,8 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler }
             op_sql("SELECT COUNT(*) AS c FROM events", "[]")
         },
         .WaitHistoryCount => {
-            let count_opt: Option<Vec<SqlCountRow>> = try {
-                Option.Some(std.json.decode<Vec<SqlCountRow>>(hr.rows_json)?)
+            let count_opt: Option<Vec<tardigrade.wasm.SqlCountRow>> = try {
+                Option.Some(std.json.decode<Vec<tardigrade.wasm.SqlCountRow>>(hr.rows_json)?)
             } catch { _ => Option.None }
             let ev_count: u64 = match count_opt {
                 .Some(r) => if r.len() > 0 { r[0].c } else { 0 },
@@ -1135,11 +1039,11 @@ priv fn drive_step(mut sess: Session, input_str: str) -> str needs { IoHandler }
     }
 }
 
-priv layer ToolsIoHandler: IoHandler
+priv layer ToolsIoHandler: tardigrade.wasm.IoHandler
     needs { tardigrade.agent.Tools }
 {
-    fn start(method: str, arg: str) -> IoStep {
-        IoStep.Done {
+    fn start(method: str, arg: str) -> tardigrade.wasm.IoStep {
+        tardigrade.wasm.IoStep.Done {
             output: tardigrade.agent.Tools.run(tardigrade.agent.ToolCall {
                 id: "",
                 name: method.clone(),
@@ -1148,7 +1052,7 @@ priv layer ToolsIoHandler: IoHandler
         }
     }
 
-    fn resume(method: str, _arg: str, _reply: IoReply) -> str {
+    fn resume(method: str, _arg: str, _reply: tardigrade.wasm.IoReply) -> str {
         "error: unexpected IO resume for pure tool $method"
     }
 }
@@ -1162,33 +1066,11 @@ pub fn drive_agent_io(
     input_json: [u8],
     mut out: [u8],
     mut needed: u64,
-) -> i32 needs { IoHandler } {
-    let sess: Session = if sess_in.len() > 0 {
-        let s_opt: Option<Session> = try {
-            let r: bind.Reader = bind.reader(sess_in)?
-            Option.Some(bind.Pack.unpack(sess_in, mut r)?)
-        } catch {
-            bind.TooLarge { .. } | std.Malformed { .. } => Option.None,
-        }
-        match s_opt {
-            .Some(s) => move s,
-            .None => empty_session(program),
-        }
-    } else {
-        empty_session(program)
-    }
-
+) -> i32 needs { tardigrade.wasm.IoHandler } {
+    let sess: Session = tardigrade.wasm.unpack_session(sess_in, empty_session(program))
     let input_str: str = std.text.from_utf8(input_json.to_vec()) ?? "{}"
     let op_json: str = drive_step(mut sess, input_str)
-
-    let next_sess_bytes: buf<u8> = std.buf.new<u8>()
-    bind.Pack.pack(sess, mut next_sess_bytes)
-
-    let wire: buf<u8> = std.buf.new<u8>()
-    push_bytes_lp(mut wire, next_sess_bytes.view_of())
-    push_str_lp(mut wire, op_json)
-
-    copy_out(wire.view_of(), mut out, mut needed)
+    tardigrade.wasm.pack_drive_wire(sess, op_json, mut out, mut needed)
 }
 
 /// drive_agent advances the Wasm HostIo agent state machine using any pure `Tools` layer.
@@ -1221,4 +1103,15 @@ pub fn tdg_drive(
             mut needed,
         )
     }
+}
+
+@export("tdg_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x5444_4731 {
+        let empty: [u8; 1] = [0u8]
+        let out: [u8; 1] = [0u8]
+        let needed: u64 = 0
+        let _ = tdg_drive(empty, empty, mut out, mut needed)
+    }
+    0x5444_4731
 }
