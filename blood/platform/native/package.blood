@@ -1,9 +1,12 @@
 Package {
     name: "tardigrade.platform.native"
-    caps: [.Clock, .Fs, .Stdio]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
+        Dep { name: "tardigrade.agent", source: .Path { path: "../../agent" }, caps: [] }
         Dep { name: "tardigrade.libraries", source: .Path { path: "../../libraries" }, caps: [] }
+        Dep { name: "tardigrade.model", source: .Path { path: "../../model" }, caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

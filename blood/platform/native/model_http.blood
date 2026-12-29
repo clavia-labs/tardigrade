@@ -1,0 +1,549 @@
+namespace tardigrade.platform.native
+
+/// DEFAULT_MAX_ERROR_BODY_BYTES caps how many bytes are buffered from a non-2xx streaming response.
+pub const DEFAULT_MAX_ERROR_BODY_BYTES: u64 = 65_536
+
+priv fn parse_retry_after(headers: http.ClientHeaders) -> Option<u64> {
+    match headers.get("retry-after") {
+        .Some(raw) => try {
+            Option.Some(std.num.parse_u64(raw)?)
+        } catch {
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn first_header(headers: http.ClientHeaders, primary: str, fallback: str) -> Option<str> {
+    match headers.get(primary) {
+        .Some(v) => Option.Some(v.clone()),
+        .None => match headers.get(fallback) {
+            .Some(v) => Option.Some(v.clone()),
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn map_transport_error(provider: str, err: http.ClientError) -> tardigrade.agent.ModelError {
+    match err {
+        .Request { kind, .. } => {
+            let is_timeout: bool = kind is .Timeout { .. }
+            tardigrade.agent.ModelError {
+                provider: provider.clone(),
+                status: 0,
+                request_id: Option.None,
+                error_type: Option.None,
+                message: "$kind",
+                kind: if is_timeout {
+                    tardigrade.agent.ModelErrorKind.Timeout
+                } else {
+                    tardigrade.agent.ModelErrorKind.Transport
+                },
+            }
+        },
+        .Response { status, headers, kind, .. } => tardigrade.agent.ModelError {
+            provider: provider.clone(),
+            status,
+            request_id: first_header(headers, "x-request-id", "request-id"),
+            error_type: Option.None,
+            message: "$kind",
+            kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+        },
+    }
+}
+
+priv fn read_body_bounded(
+    provider: str,
+    mut handle: http.BodyHandle,
+    max_bytes: u64,
+) -> Vec<u8>
+    needs { http.Client }
+    fails { tardigrade.agent.ModelError }
+{
+    let out: Vec<u8> = Vec.new<u8>()
+    loop {
+        if out.len() >= max_bytes {
+            break
+        }
+        let rem: u64 = max_bytes - out.len()
+        let ask: u64 = if rem < http.CLIENT_READ_CHUNK_BYTES { rem } else { http.CLIENT_READ_CHUNK_BYTES }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, ask)?
+        } catch {
+            err => fail map_transport_error(provider, err),
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        out.push_bytes(data.view_of())
+        if done {
+            break
+        }
+    }
+    out
+}
+
+priv fn open_post_stream(
+    provider: str,
+    url: str,
+    move payload: str,
+    options: http.RequestOptions,
+) -> http.OpenedResponse
+    needs { http.Client }
+    fails { tardigrade.agent.ModelError }
+{
+    let req0 = http.ClientRequest {
+        method: http.Method.Post,
+        url: url.clone(),
+        body: http.ClientBody.Json { data: move payload },
+    }
+    let req: http.ClientRequest = try {
+        req0.with_options(options)?
+    } catch {
+        err => fail tardigrade.agent.ModelError {
+            provider: provider.clone(),
+            status: 0,
+            request_id: Option.None,
+            error_type: Option.None,
+            message: "invalid header: $err",
+            kind: tardigrade.agent.ModelErrorKind.InvalidRequest,
+        },
+    }
+    try {
+        http.Client.open(req)?
+    } catch {
+        err => fail map_transport_error(provider, err),
+    }
+}
+
+priv fn openai_error_from_response(resp: http.ClientResponse) -> tardigrade.agent.ModelError {
+    let status: u16 = resp.status
+    let request_id: Option<str> = resp.header("x-request-id")
+    let retry_after: Option<u64> = parse_retry_after(resp.headers)
+    let body: str = try { resp.text()? } catch { _ => "" }
+    tardigrade.model.openai_parse_error_body(status, body, request_id, retry_after)
+}
+
+priv fn anthropic_error_from_response(resp: http.ClientResponse) -> tardigrade.agent.ModelError {
+    let status: u16 = resp.status
+    let request_id: Option<str> = first_header(resp.headers, "request-id", "x-request-id")
+    let retry_after: Option<u64> = parse_retry_after(resp.headers)
+    let body: str = try { resp.text()? } catch { _ => "" }
+    tardigrade.model.anthropic_parse_error_body(status, body, request_id, retry_after)
+}
+
+/// openai_complete executes one OpenAI-compatible chat completion over http.Client.
+pub fn openai_complete(
+    cfg: tardigrade.model.OpenAiConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+    timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
+) -> tardigrade.agent.ModelReply
+    needs { http.Client, tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    let url: str = tardigrade.model.join_url(cfg.base_url, "/chat/completions")
+    let payload: str = tardigrade.model.openai_build_request(cfg, messages, tools)?
+    let headers: Vec<(str, str)> = [("accept", "application/json")]
+    if cfg.organization is .Some(org) {
+        if org != "" {
+            headers.push(("openai-organization", org.clone()))
+        }
+    }
+    if cfg.project is .Some(proj) {
+        if proj != "" {
+            headers.push(("openai-project", proj.clone()))
+        }
+    }
+    let bearer: Option<str> = match cfg.api_key {
+        .Some(k) => if k != "" { Option.Some(k.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let opts = http.RequestOptions {
+        bearer,
+        headers: move headers,
+        timeout: Option.Some(timeout),
+        max_response_bytes: Option.None,
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.post(url, http.ClientBody.Json { data: move payload }, opts)?
+    } catch {
+        err => fail map_transport_error("openai", err),
+    }
+    if !resp.is_ok() {
+        fail openai_error_from_response(resp)
+    }
+    let body: str = try {
+        resp.text()?
+    } catch {
+        err => fail map_transport_error("openai", err),
+    }
+    tardigrade.model.openai_parse_response(body)?
+}
+
+/// OpenAiModel provides tardigrade.agent.Model backed by an OpenAI-compatible HTTP endpoint.
+pub layer OpenAiModel(
+    cfg: tardigrade.model.OpenAiConfig,
+    timeout: http.ClientTimeout,
+): tardigrade.agent.Model
+    needs { http.Client, tardigrade.services.ObjectStorage }
+{
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        openai_complete(cfg, messages, tools, timeout)?
+    }
+
+    fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        let sum_cfg = tardigrade.model.OpenAiConfig {
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            max_tokens: cfg.max_tokens,
+            temperature: cfg.temperature,
+            reasoning_effort: Option.None,
+            prompt_cache_key: cfg.prompt_cache_key.clone(),
+            prompt_cache_retention: cfg.prompt_cache_retention.clone(),
+            response_format: tardigrade.agent.ResponseFormat.Text,
+            organization: cfg.organization.clone(),
+            project: cfg.project.clone(),
+            summarize_system: cfg.summarize_system.clone(),
+        }
+        let prompt = tardigrade.model.build_summarize_messages(cfg.summarize_system, prior_summary, messages)
+        let reply = openai_complete(sum_cfg, prompt, Vec.new<tardigrade.agent.ToolDef>(), timeout)?
+        reply.text
+    }
+}
+
+/// openai_complete_stream streams an OpenAI-compatible completion, emitting deltas to StreamSink.
+pub fn openai_complete_stream(
+    cfg: tardigrade.model.OpenAiConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+    timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
+) -> tardigrade.agent.ModelReply
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
+    fails { tardigrade.agent.ModelError }
+{
+    let url: str = tardigrade.model.join_url(cfg.base_url, "/chat/completions")
+    let payload: str = tardigrade.model.openai_build_stream_request(cfg, messages, tools)?
+    let headers: Vec<(str, str)> = [("accept", "text/event-stream")]
+    if cfg.organization is .Some(org) {
+        if org != "" {
+            headers.push(("openai-organization", org.clone()))
+        }
+    }
+    if cfg.project is .Some(proj) {
+        if proj != "" {
+            headers.push(("openai-project", proj.clone()))
+        }
+    }
+    let bearer: Option<str> = match cfg.api_key {
+        .Some(k) => if k != "" { Option.Some(k.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let opts = http.RequestOptions {
+        bearer,
+        headers: move headers,
+        timeout: Option.Some(timeout),
+        max_response_bytes: Option.None,
+    }
+    let opened = open_post_stream("openai", url, move payload, opts)?
+    let (status, resp_headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body_handle)
+
+    if status < 200u16 || status >= 300u16 {
+        let err_bytes = read_body_bounded("openai", mut body_handle, DEFAULT_MAX_ERROR_BODY_BYTES)?
+        let err_resp = http.ClientResponse {
+            status,
+            headers: resp_headers,
+            body: move err_bytes,
+            method: http.Method.Post,
+            url,
+        }
+        fail openai_error_from_response(err_resp)
+    }
+
+    let parser = http.SseParser.new()
+    let acc = tardigrade.model.OpenAiStreamAcc.new()
+    let finished: bool = false
+    loop {
+        if finished {
+            break
+        }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body_handle, http.CLIENT_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail map_transport_error("openai", err),
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let at: u64 = 0
+        loop {
+            let ev_opt: Option<http.SseEvent> = try {
+                parser.step(data.view_of(), mut at)?
+            } catch {
+                http.BadReply { at: bad_at } => fail tardigrade.agent.ModelError {
+                    provider: "openai",
+                    status: 200,
+                    request_id: first_header(resp_headers, "x-request-id", "request-id"),
+                    error_type: Option.None,
+                    message: "malformed sse frame at byte $bad_at",
+                    kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+                },
+            }
+            let .Some(ev) = move ev_opt else { break }
+            if tardigrade.model.openai_stream_step(mut acc, ev.data)? {
+                finished = true
+                break
+            }
+        }
+        if done {
+            break
+        }
+    }
+    tardigrade.model.openai_stream_finish(mut acc)
+}
+
+/// OpenAiStreamModel provides tardigrade.agent.Model using SSE streaming into StreamSink.
+pub layer OpenAiStreamModel(
+    cfg: tardigrade.model.OpenAiConfig,
+    timeout: http.ClientTimeout,
+): tardigrade.agent.Model
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
+{
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        openai_complete_stream(cfg, messages, tools, timeout)?
+    }
+
+    fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        let sum_cfg = tardigrade.model.OpenAiConfig {
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            max_tokens: cfg.max_tokens,
+            temperature: cfg.temperature,
+            reasoning_effort: Option.None,
+            prompt_cache_key: cfg.prompt_cache_key.clone(),
+            prompt_cache_retention: cfg.prompt_cache_retention.clone(),
+            response_format: tardigrade.agent.ResponseFormat.Text,
+            organization: cfg.organization.clone(),
+            project: cfg.project.clone(),
+            summarize_system: cfg.summarize_system.clone(),
+        }
+        let prompt = tardigrade.model.build_summarize_messages(cfg.summarize_system, prior_summary, messages)
+        let reply = openai_complete(sum_cfg, prompt, Vec.new<tardigrade.agent.ToolDef>(), timeout)?
+        reply.text
+    }
+}
+
+/// anthropic_complete executes one Anthropic Messages call over http.Client.
+pub fn anthropic_complete(
+    cfg: tardigrade.model.AnthropicConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+    timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
+) -> tardigrade.agent.ModelReply
+    needs { http.Client, tardigrade.services.ObjectStorage }
+    fails { tardigrade.agent.ModelError }
+{
+    let url: str = tardigrade.model.join_url(cfg.base_url, "/v1/messages")
+    let payload: str = tardigrade.model.anthropic_build_request(cfg, messages, tools)?
+    let headers: Vec<(str, str)> = [
+        ("accept", "application/json"),
+        ("anthropic-version", cfg.api_version.clone()),
+    ]
+    if cfg.api_key is .Some(key) {
+        if key != "" {
+            headers.push(("x-api-key", key.clone()))
+        }
+    }
+    let opts = http.RequestOptions {
+        bearer: Option.None,
+        headers: move headers,
+        timeout: Option.Some(timeout),
+        max_response_bytes: Option.None,
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.post(url, http.ClientBody.Json { data: move payload }, opts)?
+    } catch {
+        err => fail map_transport_error("anthropic", err),
+    }
+    if !resp.is_ok() {
+        fail anthropic_error_from_response(resp)
+    }
+    let body: str = try {
+        resp.text()?
+    } catch {
+        err => fail map_transport_error("anthropic", err),
+    }
+    tardigrade.model.anthropic_parse_response(body)?
+}
+
+/// AnthropicModel provides tardigrade.agent.Model backed by the Anthropic Messages HTTP API.
+pub layer AnthropicModel(
+    cfg: tardigrade.model.AnthropicConfig,
+    timeout: http.ClientTimeout,
+): tardigrade.agent.Model
+    needs { http.Client, tardigrade.services.ObjectStorage }
+{
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        anthropic_complete(cfg, messages, tools, timeout)?
+    }
+
+    fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        let sum_cfg = tardigrade.model.AnthropicConfig {
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            api_version: cfg.api_version.clone(),
+            max_tokens: cfg.max_tokens,
+            temperature: cfg.temperature,
+            thinking_budget_tokens: Option.None,
+            prompt_caching: false,
+            cache_ttl: Option.None,
+            response_format: tardigrade.agent.ResponseFormat.Text,
+            summarize_system: cfg.summarize_system.clone(),
+        }
+        let prompt = tardigrade.model.build_summarize_messages(cfg.summarize_system, prior_summary, messages)
+        let reply = anthropic_complete(sum_cfg, prompt, Vec.new<tardigrade.agent.ToolDef>(), timeout)?
+        reply.text
+    }
+}
+
+/// anthropic_complete_stream streams an Anthropic Messages call, emitting deltas to StreamSink.
+pub fn anthropic_complete_stream(
+    cfg: tardigrade.model.AnthropicConfig,
+    messages: Vec<tardigrade.agent.Message>,
+    tools: Vec<tardigrade.agent.ToolDef> = Vec.new<tardigrade.agent.ToolDef>(),
+    timeout: http.ClientTimeout = http.ClientTimeout.streaming(),
+) -> tardigrade.agent.ModelReply
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
+    fails { tardigrade.agent.ModelError }
+{
+    let url: str = tardigrade.model.join_url(cfg.base_url, "/v1/messages")
+    let payload: str = tardigrade.model.anthropic_build_stream_request(cfg, messages, tools)?
+    let headers: Vec<(str, str)> = [
+        ("accept", "text/event-stream"),
+        ("anthropic-version", cfg.api_version.clone()),
+    ]
+    if cfg.api_key is .Some(key) {
+        if key != "" {
+            headers.push(("x-api-key", key.clone()))
+        }
+    }
+    let opts = http.RequestOptions {
+        bearer: Option.None,
+        headers: move headers,
+        timeout: Option.Some(timeout),
+        max_response_bytes: Option.None,
+    }
+    let opened = open_post_stream("anthropic", url, move payload, opts)?
+    let (status, resp_headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body_handle)
+
+    if status < 200u16 || status >= 300u16 {
+        let err_bytes = read_body_bounded("anthropic", mut body_handle, DEFAULT_MAX_ERROR_BODY_BYTES)?
+        let err_resp = http.ClientResponse {
+            status,
+            headers: resp_headers,
+            body: move err_bytes,
+            method: http.Method.Post,
+            url,
+        }
+        fail anthropic_error_from_response(err_resp)
+    }
+
+    let parser = http.SseParser.new()
+    let acc = tardigrade.model.AnthropicStreamAcc.new()
+    let finished: bool = false
+    loop {
+        if finished {
+            break
+        }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body_handle, http.CLIENT_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail map_transport_error("anthropic", err),
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let at: u64 = 0
+        loop {
+            let ev_opt: Option<http.SseEvent> = try {
+                parser.step(data.view_of(), mut at)?
+            } catch {
+                http.BadReply { at: bad_at } => fail tardigrade.agent.ModelError {
+                    provider: "anthropic",
+                    status: 200,
+                    request_id: first_header(resp_headers, "request-id", "x-request-id"),
+                    error_type: Option.None,
+                    message: "malformed sse frame at byte $bad_at",
+                    kind: tardigrade.agent.ModelErrorKind.InvalidResponse,
+                },
+            }
+            let .Some(ev) = move ev_opt else { break }
+            if tardigrade.model.anthropic_stream_step(mut acc, ev.event, ev.data)? {
+                finished = true
+                break
+            }
+        }
+        if done {
+            break
+        }
+    }
+    tardigrade.model.anthropic_stream_finish(mut acc)
+}
+
+/// AnthropicStreamModel provides tardigrade.agent.Model using SSE streaming into StreamSink.
+pub layer AnthropicStreamModel(
+    cfg: tardigrade.model.AnthropicConfig,
+    timeout: http.ClientTimeout,
+): tardigrade.agent.Model
+    needs { http.Client, tardigrade.services.ObjectStorage, tardigrade.agent.StreamSink }
+{
+    fn info() -> tardigrade.agent.ModelInfo {
+        tardigrade.agent.ModelInfo {
+            model: cfg.model.clone(),
+            context_window_tokens: cfg.context_window_tokens,
+        }
+    }
+
+    fn complete(messages: Vec<tardigrade.agent.Message>, tools: Vec<tardigrade.agent.ToolDef>) -> tardigrade.agent.ModelReply fails { tardigrade.agent.ModelError } {
+        anthropic_complete_stream(cfg, messages, tools, timeout)?
+    }
+
+    fn summarize(prior_summary: str, messages: Vec<tardigrade.agent.Message>) -> str fails { tardigrade.agent.ModelError } {
+        let sum_cfg = tardigrade.model.AnthropicConfig {
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            api_version: cfg.api_version.clone(),
+            max_tokens: cfg.max_tokens,
+            temperature: cfg.temperature,
+            thinking_budget_tokens: Option.None,
+            prompt_caching: false,
+            cache_ttl: Option.None,
+            response_format: tardigrade.agent.ResponseFormat.Text,
+            summarize_system: cfg.summarize_system.clone(),
+        }
+        let prompt = tardigrade.model.build_summarize_messages(cfg.summarize_system, prior_summary, messages)
+        let reply = anthropic_complete(sum_cfg, prompt, Vec.new<tardigrade.agent.ToolDef>(), timeout)?
+        reply.text
+    }
+}
