@@ -105,106 +105,6 @@ body {
   height: 72px;
   margin: 38px 0 22px;
 }
-.mascot button {
-  display: block;
-  width: 100%;
-  height: 100%;
-  background: transparent;
-  touch-action: manipulation;
-}
-.mascot button:focus-visible {
-  outline: 1px dashed var(--red);
-  outline-offset: 4px;
-}
-.mascot svg {
-  display: block;
-  width: 100%;
-  overflow: visible;
-  pointer-events: none;
-  transform-origin: 50% 90%;
-}
-.mascot .squint,
-.mascot.tickled .eyes,
-.mascot.tickled .mouth,
-.mascot.tickled .brows,
-.mascot .frown,
-.mascot.sad .brows,
-.mascot.sad .mouth,
-.mascot .smile,
-.mascot.happy .mouth {
-  display: none;
-}
-.mascot.tickled .squint,
-.mascot.tickled .smile,
-.mascot.sad:not(.tickled) .frown,
-.mascot.happy:not(.sad) .smile {
-  display: block;
-}
-.mascot.sad .gaze {
-  translate: 0 6px;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .mascot.startled svg {
-    animation: recoil 380ms ease-out;
-  }
-  .mascot.startled .mouth {
-    rx: 5px;
-    ry: 7px;
-    fill: #350c10;
-  }
-  .mascot.startled .eyes {
-    animation: none;
-    transform: scale(1.18);
-  }
-  .mascot.startled .brows {
-    transform: translateY(-5px);
-  }
-  .mascot .face {
-    transform-origin: 218px 129px;
-    transition: transform 170ms ease-out;
-  }
-  .mascot .gaze {
-    transition:
-      transform 75ms ease-out,
-      translate 150ms ease-out;
-  }
-  .mascot .eyes {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: blink 6s infinite;
-  }
-  .mascot .brows {
-    transition: transform 160ms;
-  }
-  .mascot.curious .brows {
-    transform: translateY(-3px);
-  }
-}
-@keyframes recoil {
-  35% {
-    translate: -6px -7px;
-  }
-  70% {
-    translate: -2px 0;
-  }
-}
-@keyframes blink {
-  0%,
-  30%,
-  33%,
-  88%,
-  91%,
-  93%,
-  96%,
-  100% {
-    transform: scaleY(1);
-  }
-  31.5%,
-  89.5%,
-  94.5% {
-    transform: scaleY(0.08);
-  }
-}
 small {
   color: var(--grey);
 }
@@ -568,7 +468,17 @@ details p {
 .actor-controls {
   margin-top: 30px;
 }
-[role="tabpanel"] {
+.actor-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.actor-panels > [hidden] {
+  display: block;
+  visibility: hidden;
+}
+.actor-panels > [role="tabpanel"] {
+  grid-area: 1 / 1;
+  min-width: 0;
   padding-bottom: 100px;
   scroll-margin-top: 190px;
 }
@@ -668,34 +578,34 @@ details p {
     display: block;
   }
   .agent-graph pre {
-    font-size: clamp(12px, 2.5vw, 14px);
+    padding-right: 52px;
+    font-size: clamp(10px, 3.35vw, 14px);
   }
   .service {
     display: inline-block;
-    line-height: 2.6em;
   }
   .services {
-    position: absolute;
-    right: 0;
-    top: 0;
+    display: flex;
+    flex-direction: row-reverse;
+    justify-content: space-evenly;
+    padding: 72px 40px 0 0;
     gap: 0;
   }
   .service-art {
-    font-size: clamp(12px, 2.5vw, 14px);
-    height: 2.6em;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
   }
   .service-art svg {
-    width: 2em;
+    width: min(14vw, 84px);
   }
-  .service-art span {
-    display: none;
+  .connections .hit {
+    stroke-width: 8;
   }
 }
-
-@media (max-width: 360px) {
-  .agent-graph pre,
-  .service-art {
-    font-size: 3.25vw;
+@media (max-width: 460px) {
+  .service-art span {
+    display: none;
   }
 }
 

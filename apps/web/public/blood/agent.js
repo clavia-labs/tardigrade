@@ -94,18 +94,24 @@ function wireServices(graph) {
   }
   function layout() {
     const bounds = graph.getBoundingClientRect();
-    const first = tokens[0].getBoundingClientRect();
-    const mobile = getComputedStyle(rail).position === "absolute";
-    rail.style.top = mobile ? first.top - bounds.top + "px" : "";
-    for (const { token, art, link } of links) {
+    const below = getComputedStyle(rail).flexDirection === "row-reverse";
+    for (const [index, { token, art, link }] of links.entries()) {
       const a = token.getBoundingClientRect(),
         b = art.firstChild.getBoundingClientRect();
       const x = a.right - bounds.left + 9,
         y = a.top - bounds.top + a.height / 2;
-      const u = b.left - bounds.left + (mobile ? -5 : b.width * 0.08),
-        v = b.top - bounds.top + b.height / 2;
-      const bend = mobile ? (x + u) / 2 : u - 0.095 * bounds.width;
-      const d = `M${x} ${y} H${mobile ? x : Math.max(x, bounds.width * 0.36)} C${bend} ${y} ${bend} ${v} ${u} ${v}`;
+      const u = b.left - bounds.left + b.width * (below ? 0.5 : 0.08),
+        v = b.top - bounds.top + (below ? -6 : b.height / 2);
+      let d;
+      if (below) {
+        const lane = bounds.width - 4 - index * 8;
+        const turn = v - 14 - index * 8;
+        const r = Math.min(10, (lane - x) / 2, (lane - u) / 2);
+        d = `M${x} ${y} H${lane-r} Q${lane} ${y} ${lane} ${y+r} V${turn-r} Q${lane} ${turn} ${lane-r} ${turn} H${u+r} Q${u} ${turn} ${u} ${turn+r} V${v}`;
+      } else {
+        const bend = u - 0.095 * bounds.width;
+        d = `M${x} ${y} H${Math.max(x, bounds.width * 0.36)} C${bend} ${y} ${bend} ${v} ${u} ${v}`;
+      }
       link.firstChild.setAttribute("d", d);
       link.lastChild.setAttribute("d", d);
       link.children[1].setAttribute("transform", `translate(${x} ${y})`);

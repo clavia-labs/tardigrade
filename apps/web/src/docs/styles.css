@@ -1421,3 +1421,15 @@
 .library-context-diagram .context-body { fill: var(--ink); font-size: 14px; }
 .library-context-diagram .context-history { fill: none; stroke: var(--hair); stroke-width: 1; stroke-dasharray: 4 4; }
 :root[data-theme="dark"] .library-context-diagram { --context-blue: #8ea5e8; --context-fill: rgb(142 165 232 / 6%); }
+
+.introduction-article .mascot { width: 120px; aspect-ratio: 217 / 130; margin-bottom: 20px; }
+.introduction-article .mascot + .introduction-mascot { display: none; }
+.introduction-article .mascot svg { stroke: #38294f; }
+.introduction-article .mascot #tardie-leg path:first-child { fill: #a694cc; }
+.introduction-article .mascot use[fill="url(#tardie-red)"] { fill: #c7b9e9; }
+.introduction-article .mascot use[fill="url(#tardie-dots)"] { display: none; }
+.introduction-article .mascot .face > ellipse:first-child { fill: #aa8acb; }
+.introduction-article .mascot :is(.eyes, .smile, .mouth) { fill: #38294f; }
+@media (max-width: 800px) {
+  .introduction-article .mascot { width: 110px; }
+}
