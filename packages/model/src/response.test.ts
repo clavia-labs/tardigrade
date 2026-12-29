@@ -24,8 +24,8 @@ test("responseEvidence snapshots interleaved parts and keeps opaque reasoning se
 })
 
 test("responseEvidence merges response fields and replaces colliding provider records as a whole", () => {
-  const first: Record<string, Record<string, boolean>> = { provider: { old: true }, other: { retained: true } }
-  const last: Record<string, Record<string, boolean>> = { provider: { current: true } }
+  const first: Record<"provider" | "other", Record<string, boolean>> = { provider: { old: true }, other: { retained: true } }
+  const last: Record<"provider", Record<string, boolean>> = { provider: { current: true } }
   const evidence = responseEvidence([
     Response.makePart("response-metadata", { id: "first", modelId: "model", metadata: first }),
     Response.makePart("response-metadata", { id: "last", metadata: last })
