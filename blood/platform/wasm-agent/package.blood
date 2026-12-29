@@ -1,0 +1,13 @@
+Package {
+    name: "tardigrade.wasm.agent"
+    entry: "tardigrade.wasm.agent.root"
+    deps: [
+        Dep { name: "tardigrade", source: .Path { path: "../../core" }, caps: [] }
+        Dep { name: "tardigrade.agent", source: .Path { path: "../../agent" }, caps: [] }
+        Dep { name: "tardigrade.libraries", source: .Path { path: "../../libraries" }, caps: [] }
+        Dep { name: "tardigrade.wasm", source: .Path { path: "../wasm" }, caps: [] }
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["tdg_*"] }
+}
