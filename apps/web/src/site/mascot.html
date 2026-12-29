@@ -1,0 +1,87 @@
+<button type="button" aria-label="Tickle Tardie">
+  <svg
+    viewBox="41 83 217 130"
+    aria-hidden="true"
+    fill="none"
+    stroke="#350c10"
+    stroke-width="2.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  >
+    <defs>
+      <linearGradient id="tardie-red" x2=".24" y2="1">
+        <stop stop-color="#ff5646" />
+        <stop offset=".65" stop-color="#ff4138" />
+        <stop offset="1" stop-color="#af1c20" />
+      </linearGradient>
+      <pattern
+        id="tardie-dots"
+        width="5.4"
+        height="5.4"
+        patternUnits="userSpaceOnUse"
+      >
+        <circle cx="2" cy="2" r="1.25" fill="#25080a" stroke="none" />
+      </pattern>
+      <path
+        id="tardie-body"
+        d="M47 160 Q39 137 56 125 Q53 105 80 104 Q89 86 117 94 Q134 78 157 91 Q179 77 197 96 Q226 90 241 116 Q258 141 241 162 Q237 174 220 178 Q222 197 211 202 Q197 208 191 197 L189 185 Q178 190 169 187 Q172 202 159 206 Q146 210 141 198 L139 185 Q129 191 123 188 Q125 203 113 207 Q100 210 95 198 L94 181 Q84 182 80 177 Q83 195 70 201 Q56 206 50 192 Q43 178 47 160Z"
+      />
+      <g id="tardie-leg">
+        <path
+          fill="#951d1c"
+          d="M-12 -8 Q-20 6 -12 21 Q-5 28 5 23 Q15 17 9 -8Z"
+        />
+        <path d="M-10 24l-2 6m9-4v6m7-7 3 5" />
+      </g>
+      <path id="tardie-toes" d="M-6 0l-1 5m7-4v5m6-6 2 4" />
+    </defs>
+    <g>
+      <use href="#tardie-leg" x="79" y="177" />
+      <use href="#tardie-leg" x="123" y="177" />
+      <use href="#tardie-leg" x="169" y="177" />
+      <use href="#tardie-leg" x="219" y="177" />
+    </g>
+    <use href="#tardie-body" fill="url(#tardie-red)" stroke-width="3" />
+    <use
+      href="#tardie-body"
+      fill="url(#tardie-dots)"
+      opacity=".34"
+      stroke="none"
+    />
+    <path
+      opacity=".42"
+      d="M80 109Q64 141 85 170 M118 99Q99 139 118 174 M156 97Q140 137 156 177 M195 105Q178 136 188 171"
+    />
+    <g>
+      <use href="#tardie-toes" x="64" y="202" />
+      <use href="#tardie-toes" x="109" y="207" />
+      <use href="#tardie-toes" x="155" y="206" />
+      <use href="#tardie-toes" x="206" y="204" />
+    </g>
+    <g class="face">
+      <ellipse
+        cx="209"
+        cy="138"
+        rx="6"
+        ry="3"
+        fill="#ff9887"
+        stroke="none"
+        opacity=".6"
+      />
+      <g class="gaze">
+        <path class="squint" d="M209 123q5-8 10 0 M231 123q4-7 8 0" />
+        <g class="eyes" fill="#25080a" stroke="none">
+          <circle cx="214" cy="121" r="5" />
+          <circle cx="235" cy="121" r="4" />
+        </g>
+      </g>
+      <path
+        class="frown"
+        d="M205 116q7 1 13-5 M229 112q5 6 11 5 M225 151q7-9 14 0"
+      />
+      <path class="brows" d="M205 108q7-6 14-2 M231 108q5-3 9 0" />
+      <ellipse class="mouth" cx="234" cy="144" rx="3" ry="2.5" />
+      <path class="smile" fill="#350c10" d="M225 143q9 16 15 0Z" />
+    </g>
+  </svg>
+</button>

@@ -30,6 +30,8 @@ export const Route = createRootRoute({
       { title: "Tardigrade" }
     ],
     links: [
+      { rel: "stylesheet", href: "/mascot.css" },
+      { rel: "stylesheet", href: "/framework-switch.css" },
       { rel: "icon", href: "/favicon.svg", type: "image/svg+xml", sizes: "any" },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },

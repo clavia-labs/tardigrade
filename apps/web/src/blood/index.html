@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="/favicon.svg" />
+  <meta name="description" content="Build durable, event-driven actors with Tardigrade in Blood. Explore benchmarks and interactive examples." />
+  <title>Tardigrade / Blood</title>
+  <link rel="stylesheet" href="/blood/style.css" />
+  <link rel="stylesheet" href="/framework-switch.css" />
+  <link rel="stylesheet" href="/mascot.css" />
+  <header>
+    <nav class="framework-switch" aria-label="Framework language">
+      <a href="/">TypeScript</a>
+      <a href="/blood" aria-current="page">Blood</a>
+    </nav>
+    <div class="mascot">
+      <!-- mascot -->
+    </div>
+  </header>
+  <main>
+    <h1>
+      Tardigrade is a <a href="https://blood-lang.org/">Blood</a> framework for
+      building <mark>durable</mark>, <mark>event-driven</mark> actors.
+    </h1>
+    <section class="setup" aria-label="Get started">
+      <p>
+        <span>For the brave and adventurous.</span> Early pre-alpha. APIs may
+        change. Not safe for production.
+      </p>
+      <div class="prompt">
+        <code id="agent-prompt">Set up Tardigrade using the Blood skill at <a href="https://github.com/clavia-labs/tardigrade/blob/main/blood/SKILL.md">https://github.com/clavia-labs/tardigrade/blob/main/blood/SKILL.md</a></code>
+        <button id="copy" aria-live="polite">copy</button>
+      </div>
+      <nav class="community" aria-label="Community">
+        <a
+          href="https://github.com/clavia-labs/tardigrade"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="#ff4138"
+              d="M12 1 15.4 8 23 9 17.5 14.5 19 22 12 18.4 5 22 6.5 14.5 1 9 8.6 8Z"
+            />
+            <path
+              fill="#ff9385"
+              d="M12 1V12L8.6 8ZM1 9 12 12 6.5 14.5ZM12 12 23 9 15.4 8Z"
+            />
+            <path fill="#b31720" d="M5 22 12 12V18.4ZM12 12 17.5 14.5 19 22Z" />
+          </svg>
+          Star on GitHub
+          <span id="star-count"></span>
+        </a>
+        <a
+          href="https://discord.gg/Z74jwRxz4k"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M19.5 5.3A17.2 17.2 0 0 0 15.3 4l-.5 1a16 16 0 0 0-5.6 0l-.5-1a17.1 17.1 0 0 0-4.2 1.3C1.8 9.3 1 13.2 1.4 17a17 17 0 0 0 5.2 2.6l1.3-1.8-1.8-.9.4-.3a12.2 12.2 0 0 0 11 0l.4.3-1.8.9 1.3 1.8a17 17 0 0 0 5.2-2.6c.5-4.4-.8-8.2-3.1-11.7ZM8.5 15.1c-1.3 0-2.3-1.2-2.3-2.6 0-1.5 1-2.6 2.3-2.6 1.3 0 2.3 1.2 2.3 2.6 0 1.5-1 2.6-2.3 2.6Zm7 0c-1.3 0-2.3-1.2-2.3-2.6 0-1.5 1-2.6 2.3-2.6 1.3 0 2.3 1.2 2.3 2.6 0 1.5-1 2.6-2.3 2.6Z"
+            />
+          </svg>
+          Discord
+        </a>
+      </nav>
+    </section>
+    <script type="module" src="/blood/setup.js"></script>
+    <div id="benchmarks">
+      <p class="section-intro">
+        <a href="https://github.com/clavia-labs/tardigrade/tree/main/blood/benchmarks">We <span>benchmarked</span> a durable agent built with Tardigrade in Blood.</a>
+      </p>
+      <template id="bench-tabs">
+        <div
+          class="tabs bench-controls"
+          role="group"
+          aria-label="Compare Blood with"
+        >
+          <button data-target="tardie">Tardigrade TS</button>
+          <button data-target="pi">pi-durable</button>
+        </div>
+      </template>
+      <section class="bench" id="latency" aria-labelledby="bench-title">
+        <aside>
+          <h2 id="bench-title">Stupidly fast.</h2>
+          <p class="takeaway" id="takeaway" aria-live="polite"></p>
+        </aside>
+        <div class="results">
+          <div class="comparison columns">
+            <span>1M-token agent</span>
+            <div class="scale"><span>Blood</span><span data-other></span></div>
+            <span></span><span>Blood</span><span data-other></span>
+          </div>
+          <div id="metrics" class="metric-rows"></div>
+        </div>
+      </section>
+      <section class="bench" id="memory" aria-labelledby="memory-title">
+        <aside>
+          <h2 id="memory-title">Stupidly light.</h2>
+          <p class="takeaway" id="memory-takeaway" aria-live="polite"></p>
+        </aside>
+        <div class="growth">
+          <p>
+            Allocated V8 heap plus Wasm linear memory. Turn 200 reaches 1M
+            tokens.
+          </p>
+          <div class="readout">
+            <output for="turn" id="turn-number"></output
+            ><span id="blood-memory"></span><span id="other-memory"></span>
+          </div>
+          <div class="turn-plot">
+            <svg
+              viewBox="0 0 700 230"
+              role="img"
+              aria-label="Per-isolate memory in MiB by completed turn"
+            >
+              <g id="grid"></g>
+              <path id="other-curve"></path>
+              <path id="blood-curve"></path>
+              <line id="probe" y1="10" y2="210"></line>
+              <g id="limit-icon" aria-hidden="true">
+                <g transform="rotate(25)">
+                  <circle
+                    r="10"
+                    fill="#0c0b0b"
+                    stroke="#efece5"
+                    stroke-width="1.6"
+                  />
+                  <rect x="-4" y="-13" width="8" height="4" fill="#efece5" />
+                  <path d="M-6 0Q-6 -5 -2 -6 M0 -13Q-1 -21 7 -18" />
+                  <path
+                    class="spark"
+                    d="M10 -18h6 M9 -21l3 -4 M9 -15l3 4 M6 -21l-1 -4"
+                  />
+                </g>
+              </g>
+            </svg>
+            <input
+              type="range"
+              id="turn"
+              min="0"
+              max="210"
+              value="210"
+              aria-label="Completed turns"
+              aria-describedby="blood-memory other-memory"
+            />
+          </div>
+          <div class="memory-note">
+            <span
+              ><button id="cross-turn" type="button"></button
+              ><span id="peak-note"></span
+            ></span>
+            <a href="/blood/isolate.json">All samples</a>
+          </div>
+        </div>
+      </section>
+      <section class="bench" id="size" aria-labelledby="size-title">
+        <aside>
+          <h2 id="size-title">Stupidly small.</h2>
+          <p class="takeaway" id="size-takeaway" aria-live="polite"></p>
+          <details>
+            <summary>build details</summary>
+            <p>
+              We counted the benchmark Workers’ unminified JavaScript and
+              imported Wasm modules. Gzip uses level 9 on each file. The runtime
+              and seed data are excluded.
+            </p>
+            <p>
+              We built the standalone Blood agent example with
+              <code>blood build agent.main --release</code> using Blood 0.0.23.
+              <a href="/blood/size.json">File sizes</a>
+            </p>
+            <p>
+              Blood includes 1,476 lines in <code>blood/core</code> and 214 in
+              <code>blood/atoms</code> at revision <code>43008310</code>. Tardie
+              TS 0.61.0 includes atoms in <code>src/core</code>. Counts exclude
+              blank lines, comment-only lines and package manifests. The two
+              cores cover different features.
+            </p>
+          </details>
+        </aside>
+        <div class="results">
+          <div class="comparison columns">
+            <span>Worker</span>
+            <div class="scale"><span>Blood</span><span data-other></span></div>
+            <span></span><span>Blood</span><span data-other></span>
+          </div>
+          <div id="sizes" class="metric-rows"></div>
+          <p class="section-intro native-size">
+            Native Blood agent · macOS arm64 · <span id="native-size"></span>
+          </p>
+          <p class="section-intro core-size">
+            Blood core · <span>1,690 LOC</span> including atoms<span
+              id="ts-loc"
+              hidden
+            >
+              · Tardigrade TS · <span>6,252 LOC</span></span
+            >
+          </p>
+        </div>
+      </section>
+    </div>
+    <script type="module" src="/blood/bench.js"></script>
+    <section id="loop" aria-labelledby="loop-title">
+      <h2 id="loop-title">How it works</h2>
+      <p class="section-intro">
+        An actor reads an event, updates its state, and can request an effect.
+        The result goes back into the log.
+      </p>
+      <div id="scene">
+        <div class="station">
+          <ol id="entries">
+            <li>
+              <em>01</em><strong>MessageReceived</strong
+              ><span>What’s the meaning of life?</span>
+            </li>
+            <li>
+              <em>02</em><strong>ModelReturned</strong
+              ><span>calculator(7 × 6)</span>
+            </li>
+            <li>
+              <em>03</em><strong>ToolReturned</strong><span id="call">42</span>
+            </li>
+            <li>
+              <em>04</em><strong>ModelReturned</strong
+              ><span id="result">The answer is 42.</span>
+            </li>
+          </ol>
+        </div>
+        <div class="station">
+          <canvas
+            id="atom"
+            width="400"
+            height="400"
+            role="img"
+            aria-label="Atom, a pure function of event and state"
+          ></canvas>
+        </div>
+        <div class="station earth">
+          <div id="globe">
+            <canvas width="520" height="520" aria-hidden="true"></canvas>
+          </div>
+        </div>
+        <div class="boundary"><span>Pure</span><span>Effectful</span></div>
+        <canvas id="signal" aria-hidden="true"></canvas>
+      </div>
+    </section>
+    <section aria-labelledby="actors-title">
+      <h2 id="actors-title">From simple to complex actors</h2>
+      <p class="section-intro">
+        Track a count, give an agent tools, or resume a workflow with a signal.
+      </p>
+      <div class="actor-controls">
+        <svg
+          id="service-defs"
+          width="0"
+          height="0"
+          aria-hidden="true"
+          style="position: absolute"
+        ></svg>
+        <div class="tabs" role="tablist" aria-label="Actor examples">
+          <button
+            role="tab"
+            id="counter-title"
+            aria-controls="counter-demo"
+            aria-selected="true"
+          >
+            Counter
+          </button>
+          <button
+            role="tab"
+            id="agent-title"
+            aria-controls="agent-demo"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Agent
+          </button>
+          <button
+            role="tab"
+            id="workflow-title"
+            aria-controls="workflow-demo"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Workflow
+          </button>
+          <button role="tab" id="own-title" aria-controls="own-demo" aria-label="Build your own actor" aria-selected="false" tabindex="-1">?</button>
+        </div>
+      </div>
+      <div class="actor-panels">
+        <section
+          id="counter-demo"
+          role="tabpanel"
+          tabindex="0"
+          aria-labelledby="counter-title"
+        >
+          <div class="agent-graph">
+            <pre><code id="counter-function"><b>fn</b> count_up() -&gt; <i>i64</i>
+  <b>needs</b> {
+    <span class="service">tardigrade.services.EventLog</span>
+  }
+  <b>fails</b> { tardigrade.services.EventLogError, atoms.ReadError }
+{
+  <b>let</b> actor = tardigrade.Actor.wake(Counter {})?
+  increment(<b>mut</b> actor)?
+}</code></pre>
+            <div class="services"></div>
+            <svg class="connections" aria-hidden="true"></svg>
+          </div>
+          <details>
+            <summary>reduce() source</summary>
+            <pre id="source-code">
+pub struct Count {}
+
+impl tardigrade.Reduce&lt;i64, CounterEvent&gt; for Count {
+    fn reduce(count: i64, ev: CounterEvent) -&gt; i64 {
+        match ev {
+            .Incremented =&gt; count + 1,
+            .Decremented =&gt; count - 1,
+        }
+    }
+}</pre>
+          </details>
+        </section>
+        <section
+          id="agent-demo"
+          role="tabpanel"
+          tabindex="0"
+          aria-labelledby="agent-title"
+          hidden
+        >
+          <div class="agent-graph">
+            <pre><code id="agent-function"><b>fn</b> ask(text: <i>str</i>) -&gt; <i>tardigrade.agent.MessageReply</i>
+  <b>needs</b> {
+    <span class="service">std.tasks.Tasks,</span>
+    <span class="service">tardigrade.services.EventLog,</span>
+    <span class="service">tardigrade.agent.Model,</span>
+    <span class="service">tardigrade.agent.Tools</span>
+  }
+  <b>fails</b> {
+    tardigrade.services.EventLogError,
+    atoms.ReadError,
+    tardigrade.agent.ModelError
+  }
+{
+  <b>let</b> program = tardigrade.agent.Program {
+    system: <i>"You are Meeseeks. Take two strokes off Jerry's golf game."</i>,
+    tools: tardigrade.agent.tools(analyze_swing()),
+  }
+  <b>let</b> agent = tardigrade.Actor.wake(program)?
+  tardigrade.agent.message(<b>mut</b> agent, text)?
+}</code></pre>
+            <div class="services"></div>
+            <svg class="connections" aria-hidden="true"></svg>
+          </div>
+        </section>
+        <section
+          id="workflow-demo"
+          role="tabpanel"
+          tabindex="0"
+          aria-labelledby="workflow-title"
+          hidden
+        >
+          <div class="agent-graph">
+            <pre><code id="workflow-function"><b>fn</b> resume_workflow(name: <i>str</i>, payload: <i>str</i>) <span style="white-space: nowrap">-&gt;</span> <i>tardigrade.DrainReport</i>
+  <b>needs</b> {
+    <span class="service">std.tasks.Tasks,</span>
+    <span class="service">tardigrade.services.EventLog,</span>
+    <span class="service">tardigrade.services.Clock,</span>
+    <span class="service">tardigrade.workflow.Sandbox,</span>
+    <span class="service">tardigrade.libraries.Host</span>
+  }
+  <b>fails</b> { tardigrade.services.EventLogError }
+{
+  <b>let</b> actor = tardigrade.Actor.wake(<wbr>tardigrade.workflow.Program {})?
+  tardigrade.workflow.signal(<b>mut</b> actor, name, payload)?
+  tardigrade.workflow.run(<b>mut</b> actor)?
+}</code></pre>
+            <div class="services"></div>
+            <svg class="connections" aria-hidden="true"></svg>
+          </div>
+        </section>
+        <section id="own-demo" role="tabpanel" tabindex="0" aria-labelledby="own-title" hidden>
+          <div class="prompt">
+            <code id="actor-prompt">Help me build an actor using the Blood skill at <a href="https://github.com/clavia-labs/tardigrade/blob/main/blood/SKILL.md">https://github.com/clavia-labs/tardigrade/blob/main/blood/SKILL.md</a></code>
+            <button id="copy-idea" type="button" aria-live="polite">copy</button>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+  <script type="module">
+    import { animateMascot } from "/mascot.js";
+    animateMascot(document.querySelector(".mascot"), document.querySelector("h1"));
+  </script>
+  <script type="module" src="/blood/agent.js"></script>
+  <script type="module" src="/blood/earth.js"></script>
+  <script type="module" src="/blood/scene.js"></script>
+  <script type="module" src="/blood/molecule.js"></script>
+</html>
