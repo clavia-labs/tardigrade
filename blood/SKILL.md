@@ -39,7 +39,6 @@ blood/
 | Effect | `tardigrade.Effect<In, V>` | `g.effect(name, deps, e)` | Derives a view and proposes typed commands |
 | Program | `tardigrade.Program<A>` | `tardigrade.Actor.wake(p)` | Wires atoms onto `Graph` and returns handles |
 | Catalog | `tardigrade.libraries.Catalog` | `tardigrade.agent.tools(c)` | Typed capability contracts shared by any actor |
-| Continuation | `tardigrade.agent.Continuation` | `(provider, protocol, model, payload)` | Opaque provider replay state across turns |
 | RetryPolicy | `tardigrade.RetryPolicy` | `tardigrade.retry_decision(...)` | Effect-level retry budget, inline sleep cap, alarm deferral |
 
 Install Blood (`0.0.23+`):
