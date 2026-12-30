@@ -178,7 +178,7 @@ Effect layers supply model configuration, inference, and tool implementations. F
 
 ## Hosting
 
-Host each actor instance with an ActorDO for its supervisor directory and a separate SQLite-backed ThreadDO for each thread on Cloudflare or a self-hosted [Celld fleet](https://github.com/denoland/celld/blob/main/docs/README.md). The same Worker entrypoint runs on both.
+Host each actor instance with an ActorDO for its supervisor directory and a separate SQLite-backed ThreadDO for each thread on Cloudflare. The same Worker entrypoint runs on both.
 
 ```ts
 import { host } from "tardie/platform/cloudflare"
@@ -215,13 +215,7 @@ Run locally with `bunx wrangler dev`; see [local setup](docs/agent.mdx#deploy).
 bunx wrangler deploy
 ```
 
-Or deploy to a Celld fleet, using its storage bucket:
-
-```sh
-celld deploy --config celld.jsonc --bucket s3://actors
-```
-
-See the [Cloudflare](docs/agent.mdx#deploy) and [Celld](docs/platforms/celld.mdx) guides for configuration and credentials. For a Bun process, see the [Bun example](packages/examples/bun.ts) and [service wiring](packages/examples/services.ts). For a Node process, see the [Node guide](docs/platforms/node.mdx).
+See the [Cloudflare](docs/agent.mdx#deploy) guide for configuration and credentials. For a Bun process, see the [Bun example](packages/examples/bun.ts) and [service wiring](packages/examples/services.ts). For a Node process, see the [Node guide](docs/platforms/node.mdx).
 
 ## Contributing
 
