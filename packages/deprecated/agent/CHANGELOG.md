@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.62.0](https://github.com/clavia-labs/tardigrade/compare/v0.61.0...v0.62.0) (2026-12-30)
+
+
+### Features
+
+* **blood:** add anthropic and openai responses ([#916](https://github.com/clavia-labs/tardigrade/issues/916)) ([2626d26](https://github.com/clavia-labs/tardigrade/commit/2626d26791d289e1a383f1ad9768cf8aadcf2fd4))
+* **blood:** add cloudflare agent starter ([#920](https://github.com/clavia-labs/tardigrade/issues/920)) ([a8665f5](https://github.com/clavia-labs/tardigrade/commit/a8665f565441d982c4fa49f705d55a913ae3773e))
+* **blood:** add code mode sandbox ([#922](https://github.com/clavia-labs/tardigrade/issues/922)) ([f734d41](https://github.com/clavia-labs/tardigrade/commit/f734d41f31caa9527339a277daa0c6811a0da23c))
+* **blood:** add durable effect retry ([#921](https://github.com/clavia-labs/tardigrade/issues/921)) ([fb83264](https://github.com/clavia-labs/tardigrade/commit/fb83264e9b7a2b4c159b32533d95ce1a45539fdb))
+* **blood:** add durable workflow actor ([#906](https://github.com/clavia-labs/tardigrade/issues/906)) ([2933173](https://github.com/clavia-labs/tardigrade/commit/2933173d63f06212cb461d9d6620a1b7f442fe5a))
+* **blood:** add experimental blood framework ([#904](https://github.com/clavia-labs/tardigrade/issues/904)) ([103220d](https://github.com/clavia-labs/tardigrade/commit/103220d02494fb77795a6f5f47966bfe24a6bb3b))
+* **blood:** add opaque model continuation ([#918](https://github.com/clavia-labs/tardigrade/issues/918)) ([a023ab4](https://github.com/clavia-labs/tardigrade/commit/a023ab4c14d5ac86cd26f4b78b7ecae9bf511a12))
+* **blood:** add projection clipping & read ([#909](https://github.com/clavia-labs/tardigrade/issues/909)) ([32936a3](https://github.com/clavia-labs/tardigrade/commit/32936a3687da0afa64878ab43148dd0f14971455))
+* **blood:** add threads query library ([#907](https://github.com/clavia-labs/tardigrade/issues/907)) ([a33bb3a](https://github.com/clavia-labs/tardigrade/commit/a33bb3ad4c85742da67dd8da5f7ec95f41ca9a0c))
+* **blood:** add token-budgeted compaction ([#910](https://github.com/clavia-labs/tardigrade/issues/910)) ([59f62a3](https://github.com/clavia-labs/tardigrade/commit/59f62a3f43b0b1faab8d6a0424e3ff1635f4daef))
+* **blood:** add turn cancellation ([#923](https://github.com/clavia-labs/tardigrade/issues/923)) ([b494a13](https://github.com/clavia-labs/tardigrade/commit/b494a134f0df01cd881e812d61b5d57df9ea5570))
+* **blood:** add typed schema and tools ([#912](https://github.com/clavia-labs/tardigrade/issues/912)) ([d1e7a2d](https://github.com/clavia-labs/tardigrade/commit/d1e7a2d120db08a316cc3516ca5ba9d0fdc1e542))
+* **blood:** add wasm HostIo driver ([#908](https://github.com/clavia-labs/tardigrade/issues/908)) ([7ae73f7](https://github.com/clavia-labs/tardigrade/commit/7ae73f7c272d2d8c4096230ec6eec66ad56571c2))
+* **blood:** add wasm sse streaming ([#917](https://github.com/clavia-labs/tardigrade/issues/917)) ([37e967e](https://github.com/clavia-labs/tardigrade/commit/37e967e69518fc07297fdac944dfde8edeccbcff))
+* **blood:** add workspace library ([#925](https://github.com/clavia-labs/tardigrade/issues/925)) ([58acd5c](https://github.com/clavia-labs/tardigrade/commit/58acd5c0c640e41fc75cb7ab32b45bc05e4a869e))
+
 ## [0.61.0](https://github.com/clavia-labs/tardigrade/compare/v0.60.0...v0.61.0) (2026-12-09)
 
 
