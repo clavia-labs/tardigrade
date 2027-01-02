@@ -4,7 +4,8 @@ import { modelRetry } from "./model-retry"
 import type { RetryOptions } from "@clavia/tardigrade-core/services/effect-execution"
 import { isDeepStrictEqual } from "node:util"
 import { ModelInfo, ToolCatalog } from "../actor/context"
-import { RuntimeError, type ExecutionHandle, type ActCancellation, durablePromise, EffectExecution } from "@clavia/tardigrade-core"
+import { RuntimeError, type ExecutionHandle, type ActCancellation, durablePromise, EffectAttempt, EffectExecution, effectKey } from "@clavia/tardigrade-core"
+import { EventLog, eventLogContext } from "@clavia/tardigrade-core/services/event-log"
 import { Effect, Layer, Context, JsonSchema, Schema, SchemaRepresentation, Cause, Exit, Option, Stream } from "effect"
 import { ModelLock } from "@clavia/tardigrade-model/lock"
 import { ObjectStorage, objectKeyOf } from "@clavia/tardigrade-model/object"
@@ -12,10 +13,10 @@ import { AiError, LanguageModel, Prompt, type Response, Tool as AiTool, Toolkit 
 import { ResponseFormat } from "@tardie/ai"
 import { modelLayer, type ModelBindingOptions } from "@clavia/tardigrade-model/host"
 import { reportedCostOf } from "@clavia/tardigrade-model/providers/usage"
-import { BindingSettings, CurrentModel, ModelSelection } from "@clavia/tardigrade-model/settings"
+import { BindingSettings, CurrentModel, ModelCallContext as ModelCallIdentityContext, ModelSelection, type ModelCallIdentity } from "@clavia/tardigrade-model/settings"
 import { type ModelRef } from "@clavia/tardigrade-model/reference"
 import { DEFAULT_METHOD_EXECUTION, type ToolSpec } from "@clavia/tardigrade-libraries"
-import { type Conversation, MessageContentPart, ModelReply as ModelReplySchema } from "../contracts/events"
+import { type Conversation, MessageContentPart, ModelCalled, ModelReply as ModelReplySchema } from "../contracts/events"
 import type { OutputContract } from "../contracts/acts"
 import { Generate, Summarize } from "../contracts/acts"
 import { PreparedModelContext } from "../contracts/model-context"
@@ -247,6 +248,7 @@ export function modelServices(options: ModelServiceOptions = {}) {
           : languageModel.generateText(request).pipe(Effect.provideService(ResponseFormat, responseFormat), Effect.map(response => ({ response, continuation: Prompt.fromResponseParts(response.content) })))
       const collected = yield* generated.pipe(
         Effect.provideService(CurrentModel, resolved.model),
+        effect => context?.identity === undefined ? effect : Effect.provideService(effect, ModelCallIdentityContext, Object.freeze({ ...context.identity, model: resolved.model })),
         Effect.mapError(error => AiError.isAiError(error) ? modelError(error) : RuntimeError.from(error)),
       )
       const { response } = collected
@@ -284,14 +286,54 @@ export function liveModelServices(options: Omit<ModelBindingOptions, "observer">
   return modelServices({ ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(promiseTimeoutMs === undefined ? {} : { promiseTimeoutMs }), ...(imageTransport === undefined ? {} : { imageTransport }) }).pipe(Layer.provideMerge(modelLayer(binding)))
 }
 
+const recordedModelCall = (execution: typeof EffectExecution.Service, purpose: ModelCallIdentity["purpose"]): { readonly callId: string; readonly turnId?: string } => {
+  const context = execution.get(eventLogContext)
+  if (!context) throw new RuntimeError("Model call journal is unavailable")
+  const snapshot = Context.get(context, EventLog).snapshot()
+  const at = execution.ref.seq + 1
+  if (at > snapshot.position) throw new RuntimeError("Model request is outside the journal snapshot")
+  if (at === snapshot.position) return { callId: effectKey(execution.ref) }
+  const record = snapshot.read(at, at + 1)[0]
+  if (!record) throw new RuntimeError("Model call journal record is unavailable")
+  const event = record.event
+  if (Schema.is(ModelCalled)(event) && event.purpose === purpose) {
+    return event.purpose === "inference" ? { callId: event.callId, turnId: event.turnId } : { callId: event.callId }
+  }
+  return { callId: effectKey(execution.ref) }
+}
+
 const durableModelCall = (input: ModelInput, purpose: ModelCallContext["purpose"]) => Effect.gen(function* () {
   const model = yield* Model
   const execution = yield* EffectExecution
   const retry = yield* inferenceRetry(model, input)
   const configured = typeof model.promiseTimeoutMs === "function" ? yield* model.promiseTimeoutMs(input) : model.promiseTimeoutMs
   const timeoutMs = configured !== undefined ? configured : retry.attemptTimeoutMs === undefined ? DEFAULT_MODEL_TIMEOUT_MS : retry.attemptTimeoutMs
-  if (purpose === "inference" && model.submit) return yield* execution.submit(execution.retry(model.submit(input, execution), retry), { timeoutMs })
-  const call = model.call(input, { publish: execution.publish, purpose })
+  const recorded = yield* Effect.try(() => recordedModelCall(execution, purpose))
+  const address = execution.address
+  const threadNamespace = address && JSON.stringify([address.actor, address.instance, address.thread])
+  const ref = Object.freeze({ seq: execution.ref.seq, atom: execution.ref.atom, act: execution.ref.act })
+  const identityFor = (attempt: number): ModelCallIdentity => Object.freeze({
+    ...(threadNamespace === undefined ? {} : { threadNamespace }),
+    callId: recorded.callId,
+    attempt,
+    purpose,
+    model: input.model,
+    ref,
+    ...(recorded.turnId === undefined ? {} : { turnId: recorded.turnId }),
+  })
+  if (purpose === "inference" && model.submit) {
+    const submit = Effect.flatMap(EffectAttempt, attempt => {
+      const identity = identityFor(attempt)
+      return model.submit!(input, execution).pipe(Effect.provideService(ModelCallIdentityContext, identity))
+    })
+    return yield* execution.submit(execution.retry(submit, retry), { timeoutMs })
+  }
+  const call = Effect.flatMap(EffectAttempt, attempt => {
+    const identity = identityFor(attempt)
+    return model.call(input, { publish: execution.publish, purpose, identity }).pipe(
+      Effect.provideService(ModelCallIdentityContext, identity),
+    )
+  })
   const reply = durablePromise(execution.ref, { success: ModelReplySchema, error: Schema.String })
   return yield* execution.fork(execution.retry(call, retry).pipe(
     Effect.flatMap(reply => purpose === "compaction" && !reply.text.trim() ? Effect.fail("Compaction returned an empty summary") : Effect.succeed(reply)),
