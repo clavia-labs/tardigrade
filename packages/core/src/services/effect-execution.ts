@@ -1,4 +1,5 @@
 import { Context, Effect, type Schema } from "effect"
+import type { ThreadCoordinate } from "../actor/thread"
 import type { Getter, Atom } from "../atoms/atom"
 import type { AttemptTimedOut, FiberHandle, ExecutionHandle, EffectRef } from "../runtime/effects"
 import type { ExecutionUpdatePayload } from "./execution-stream"
@@ -19,8 +20,12 @@ export interface RetryOptions<Failure, Services = never> extends AttemptOptions 
   readonly decide: (failure: Failure | AttemptTimedOut, attempt: number) => Effect.Effect<RetryDecision | undefined, Error, Services>
 }
 
+// EffectAttempt carries the zero-based durable retry attempt for an execution boundary. It stays constant on crash recovery prior to a committed RetryScheduled record and increments by one for each committed RetryScheduled record (packages/platform/test/bun/model-call-context.test.ts).
+export const EffectAttempt = Context.Reference<number>("experimental/EffectAttempt", { defaultValue: () => 0 })
+
 // EffectExecution supplies the current reference, cancellation signal, and execution capabilities.
 export class EffectExecution extends Context.Service<EffectExecution, {
+  readonly address?: ThreadCoordinate
   readonly ref: EffectRef
   readonly signal: AbortSignal
   // retry owns the invocation's attempt sequence; a second retry boundary in the same execution rejects.

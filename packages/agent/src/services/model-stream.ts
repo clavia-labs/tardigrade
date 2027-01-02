@@ -1,5 +1,6 @@
 import { RuntimeError, withStreamTimeout, type EffectExecution, type ExecutionUpdatePayload } from "@clavia/tardigrade-core"
 import type { ModelRef } from "@clavia/tardigrade-model/reference"
+import type { ModelCallIdentity } from "@clavia/tardigrade-model/settings"
 import { StreamIncomplete } from "@clavia/tardigrade-model/stream/request"
 import type { StreamBounds } from "@clavia/tardigrade-model/stream/policy"
 import { Effect, Stream } from "effect"
@@ -8,6 +9,7 @@ import { LanguageModel, Prompt, Response, type Tool } from "effect/ai"
 export interface ModelCallContext {
   readonly publish: typeof EffectExecution.Service.publish
   readonly purpose: "inference" | "compaction"
+  readonly identity?: ModelCallIdentity
 }
 
 // ModelDelta carries text or reasoning from a provider stream.

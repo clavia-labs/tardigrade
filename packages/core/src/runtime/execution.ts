@@ -9,7 +9,7 @@ import { EventLog, ReplayContext, executionDefect, eventLogService } from "../se
 import { Scheduler } from "../services/scheduler"
 import { createInvocationLookup, selectInvocationRecords } from "../services/journal/invocation"
 import { operationSettlement, cleanupRunnable, cleanupSucceeded } from "./operation"
-import { EffectExecution, DEFAULT_ATTEMPT_TIMEOUT_MS, type AttemptOptions, type RetryOptions } from "../services/effect-execution"
+import { EffectAttempt, EffectExecution, DEFAULT_ATTEMPT_TIMEOUT_MS, type AttemptOptions, type RetryOptions } from "../services/effect-execution"
 import { createExecutionStream, type ExecutionStream, type ExecutionStreamPolicy } from "../services/execution-stream"
 import { CoreEvent, ObservedCoreEvent, EffectRequested, EffectSettled, EffectDied, PromiseSettled, hasCoreEventType, type RetryScheduled, type InvocationIdentity } from "./events"
 import { cancelAct, type ActCancellation } from "../atoms/act"
@@ -615,6 +615,7 @@ function createRuntime<Event extends object, const Atoms extends Readonly<Record
             promiseTimeouts.set(key, timeoutMs)
           }, catch: RuntimeError.from })
           const execution: typeof EffectExecution.Service = {
+            ...(options.delivery ? { address: options.delivery.address } : {}),
             ref: work.ref,
             signal: signal,
             retry: (operation, retryOptions) => Effect.gen(function* () {
@@ -1011,7 +1012,7 @@ function retryOperation<Value, Failure, Services, DecisionServices>(operation: E
       yield* recovery.beforeAttempt
       if (dueAt !== undefined) yield* recovery.wait(dueAt).pipe(Effect.interruptible)
       yield* recovery.beforeAttempt
-      const result = yield* Effect.result(work)
+      const result = yield* Effect.result(work.pipe(Effect.provideService(EffectAttempt, attempt)))
       if (result._tag === "Success") return result.success
       const decision = yield* options.decide(result.failure, attempt)
       if (!decision) return yield* Effect.fail(result.failure)

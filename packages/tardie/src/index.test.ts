@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
 import { createActor } from "tardie/agent"
-import { AtomState, createEventLog, Actor, defineActor, initialiseState } from "tardie/core"
+import { AtomState, createEventLog, Actor, defineActor, EffectAttempt, initialiseState } from "tardie/core"
+import { ModelCallContext } from "tardie/model"
+import { ModelCallContext as SettingsModelCallContext } from "tardie/model/settings"
 import { actor } from "tardie/deprecated"
 import { codeMode } from "tardie/deprecated/component/code"
 import * as legacyAgent from "tardie/deprecated/agent"
@@ -29,4 +31,10 @@ test("public Cloudflare retry entrypoint exposes binding helpers", () => {
   }
   const options: CloudflareRetryOptions = { retry: false }
   expect(typeof makeRetryingRpc(options).call).toBe("function")
+})
+
+test("public entrypoints expose durable model call context and attempt references", () => {
+  expect(ModelCallContext).toBe(SettingsModelCallContext)
+  expect(ModelCallContext.key).toBe("tardie/model/ModelCallContext")
+  expect(EffectAttempt.key).toBe("experimental/EffectAttempt")
 })

@@ -5,7 +5,7 @@ import { type EffectRef, type ExecutionResult, EffectCancelled } from "../runtim
 import type { EffectRequest } from "../runtime/events"
 import { atom, type Atom, type Getter } from "./atom"
 
-export { EffectExecution, DEFAULT_ATTEMPT_TIMEOUT_MS, type AttemptOptions, type PromiseOptions, type RetryOptions, type RetryDecision } from "../services/effect-execution"
+export { EffectAttempt, EffectExecution, DEFAULT_ATTEMPT_TIMEOUT_MS, type AttemptOptions, type PromiseOptions, type RetryOptions, type RetryDecision } from "../services/effect-execution"
 
 // EventValue proposes a domain event for direct journal delivery.
 export interface EventValue<Event> {
